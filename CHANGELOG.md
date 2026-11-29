@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.1.1] - 2026-11-30
+
+- **Pi 1.7.0 compatibility (`1.5.x–1.7.x`)**:
+  - Updated terminal TUI renderers (`Heading`, `Preview`) for Pi 1.6.0's `readonly string[]` `Component.render()` contract and added width caching to `Heading` for fullscreen scroll reuse.
+  - Synced Pi 1.6.0's streaming `read` abort fix so cancelling during stream creation no longer emits an uncaught `AbortError`, and verified pass-through of Pi 1.6.0's `details.imageUnsupportedByModel` on non-vision models.
+  - Updated `@earendil-works/pi-coding-agent` devDependency to `1.7.0` and added Simplified Chinese documentation (`README.zh-CN.md`).
+
 ## [0.1.0] - 2026-11-20
 
 Initial public release of `pi-prime` (π').
