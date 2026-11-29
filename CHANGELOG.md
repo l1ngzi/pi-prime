@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.1.3] - 2026-11-30
+
+- **Terminal bridge isolation**: Reject unpaired UTF-16 surrogates in `exec_command` (`cmd`, `cwd`) and `write_stdin` (`chars`) before sending JSON to the native helper, and make the Rust bridge report malformed stdin requests per-request without terminating unrelated live sessions.
+- **Long-line truncation & ECMA-48 CSI stripping**: Keep visible fragments when line-boundary alignment would otherwise empty a truncated head or tail in both terminal output and `codemode`; strip all ECMA-48 CSI sequences (such as ConPTY erase-character `\x1b[<n>X`) before `stripVTControlCharacters`.
+- **UTF-8 BOM editing**: Allow `edit` `oldText` copied verbatim from `read` (starting with `\uFEFF`) to match anchored at byte 0 of BOM files while preserving the BOM on disk.
+- **Ergonomics**: Normalize `exec_command` `workdir` with `resolveFilePath` (`~/...`, `/c/...`, `/mnt/c/...`, `@...`), reconcile evicted/exited sessions in `codemode` nested outcomes after `terminal_sessions` snapshots, scope `searchTools(..., { namespace })` missing-tool warnings to the namespace, and omit the read-file hint on `EISDIR` write errors.
+
 ## [0.1.2] - 2026-11-30
 
 - **Terminal progress redraw folding**: Fold bare `\r` carriage-return redraws in pipe mode (both native Rust capture buffer and TypeScript `OutputBuffer`) before applying head/tail truncation budgets, while preserving split CRLF across chunks, pending trailing `\r` output, ConPTY/VT row moves, raw `original_token_count`, and full raw session logs.
