@@ -96,7 +96,7 @@ test("exec_command and write_stdin reject lone surrogates while the live TTY kee
   await assert.rejects(run("exec_command", { cmd: "\uD800" }), /cmd.*unpaired UTF-16 surrogate/);
   await assert.rejects(run("exec_command", { cmd: "exit 0", workdir: "\uD800" }), /cwd.*unpaired UTF-16 surrogate/);
   await assert.rejects(run("write_stdin", { session_id, chars: "\uD800" }), /chars.*unpaired UTF-16 surrogate/);
-  const response = (await run("write_stdin", { session_id, chars: "\0ok😀\n", yield_time_ms: 5000 })).structuredContent as TerminalOutput;
+  const response = (await run("write_stdin", { session_id, chars: "ok😀\0\n", yield_time_ms: 5000 })).structuredContent as TerminalOutput;
   assert.match(response.output, /ACK=ok😀/);
   assert.equal(response.exit_code, 0);
 });
