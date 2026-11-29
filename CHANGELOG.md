@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.1.2] - 2026-11-30
+
+- **Terminal progress redraw folding**: Fold bare `\r` carriage-return redraws in pipe mode (both native Rust capture buffer and TypeScript `OutputBuffer`) before applying head/tail truncation budgets, while preserving split CRLF across chunks, pending trailing `\r` output, ConPTY/VT row moves, raw `original_token_count`, and full raw session logs.
+- **Terminal child environment**: Inject `PAGER=cat` and `GIT_PAGER=cat` into terminal subprocesses so commands like `git log` do not hang on interactive pagers in TTY mode, and default `PYTHONUTF8=1` on Windows (respecting explicit overrides).
+- **Codemode documentation**: Explicitly document in the `codemode` tool description that `describeTool(name)` throws when a tool is unavailable.
+
 ## [0.1.1] - 2026-11-30
 
 - **Pi 1.7.0 compatibility (`1.5.x–1.7.x`)**:

@@ -1,6 +1,6 @@
 {
   "name": "pi-prime",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "description": "A sharpened, reliable core harness package for Pi: native PTY terminal, strict UTF-8 file tools, adaptive codemode & tool search, post-compaction session recall, OpenRouter fixes, and TUI polish.",
   "type": "module",
   "license": "Apache-2.0",

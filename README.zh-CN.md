@@ -53,7 +53,7 @@ pi install npm:pi-prime
 或固定到 GitHub Release 标签：
 
 ```bash
-pi install git:github.com/l1ngzi/pi-prime@v0.1.1
+pi install git:github.com/l1ngzi/pi-prime@v0.1.2
 ```
 
 临时试用（不写入配置）：
