@@ -83,7 +83,7 @@ pi -e npm:pi-prime
 
 ## 环境要求
 
-- **Pi**：`@earendil-works/pi-coding-agent` `1.5.x`
+- **Pi**：`@earendil-works/pi-coding-agent` `1.5.x–1.7.x`
 - **Node.js**：`>=22.19.0`
 - **Shell**：Windows 需要 PowerShell 7（`pwsh.exe` 在 `PATH` 中，可用 `winget install Microsoft.PowerShell` 安装）；Linux/macOS 需要 `bash`
 - **Rust / Cargo**：可选，仅在从源码编译或平台无预编译产物时需要

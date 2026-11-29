@@ -52,7 +52,7 @@
     "typebox": "*"
   },
   "devDependencies": {
-    "@earendil-works/pi-coding-agent": "1.5.2",
+    "@earendil-works/pi-coding-agent": "1.7.0",
     "@types/node": "^24.0.0",
     "@types/ssh2": "^1.15.5",
     "ssh2": "^1.17.0",

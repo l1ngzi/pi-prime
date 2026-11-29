@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { Check } from "typebox/value";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, open, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -72,13 +72,30 @@ test("long lines give a shell-independent paging hint", async t => {
 	assert.doesNotMatch(result.structuredContent as string, /node -e|sed -n/);
 });
 
+test("read aborts before stream creation without an uncaught AbortError", async t => {
+	const path = import.meta.filename;
+	const handle = await open(path);
+	const { createReadStream } = handle;
+	await handle.close();
+	const controller = new AbortController();
+	let closed!: Promise<void>;
+	t.mock.method(Object.getPrototypeOf(handle), "createReadStream", function (this: typeof handle, ...args: Parameters<typeof createReadStream>) {
+		controller.abort();
+		const stream = createReadStream.apply(this, args);
+		closed = new Promise(resolve => stream.once("close", resolve));
+		return stream;
+	});
+	await assert.rejects(execute({ path }, { cwd: import.meta.dirname } as ExtensionToolContext, controller.signal), /Operation aborted/);
+	await closed; // Pi rejects before the file stream closes.
+});
+
 test("ordinary text, line paging and images retain native read results", async t => {
 	const directory = await mkdtemp(join(tmpdir(), "pi-prime-read-"));
 	t.after(() => {
 		assert.ok(directory.startsWith(join(tmpdir(), "pi-prime-read-")));
 		return rm(directory, { recursive: true, force: true });
 	});
-	const ctx = { cwd: directory } as ExtensionToolContext;
+	const ctx = { cwd: directory, model: { id: "text-only", input: ["text"] } } as ExtensionToolContext;
 	const builtin = createReadToolDefinition(directory);
 	await writeFile(join(directory, "text.txt"), "first\r\nsecond\r\nthird\n");
 	await writeFile(join(directory, "image.png"), Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+j8l0AAAAASUVORK5CYII=", "base64"));
@@ -90,7 +107,9 @@ test("ordinary text, line paging and images retain native read results", async t
 	const wide = "iVBORw0KGgoAAAANSUhEUgAAEAAAAAABCAAAAAB7SjSgAAAAGklEQVR4nO3BAQ0AAADCoPdPbQ8HFAAAAHBvEAEAAWmM9GMAAAAASUVORK5CYII=";
 	await writeFile(join(directory, "wide.png"), Buffer.from(wide, "base64"));
 	t.mock.method(api, "getSettings", () => ({ images: { autoResize: false } }));
-	assert.equal((await execute({ path: "wide.png" }, ctx)).content.find(part => part.type === "image")?.data, wide);
+	const image = await execute({ path: "wide.png" }, ctx);
+	assert.equal(image.content.find(part => part.type === "image")?.data, wide);
+	assert.deepEqual(image.details, { imageUnsupportedByModel: "text-only" });
 	const aborted = AbortSignal.abort();
 	await assert.rejects(execute({ path: "text.txt" }, ctx, aborted), /aborted/i);
 	await assert.rejects(execute({ path: "missing.txt" }, ctx), /ENOENT/);

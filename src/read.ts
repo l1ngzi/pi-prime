@@ -56,12 +56,13 @@ export default function read(pi: ExtensionAPI): void {
 					}
 					return buffer;
 				},
-				async *createReadStream(path, { signal }) {
+				async *createReadStream(path) {
 					const handle = await open(path, "r");
 					try {
 						const stats = await handle.stat();
 						const end = stats.isFile() && stats.size > 0 ? stats.size - 1 : undefined;
-						for await (const chunk of handle.createReadStream({ end, signal, autoClose: false })) {
+						// A stream signal can fire before the iterator listens for errors. Pi checks it between chunks.
+						for await (const chunk of handle.createReadStream({ end, autoClose: false })) {
 							scanText(path, chunk);
 							yield chunk;
 							// An explicit window needs a continuation offset, not an exact

@@ -9,21 +9,25 @@ interface Args { cmd?: string; workdir?: string; tty?: boolean; session_id?: num
 interface Context extends Pick<KeybindingHints, "keyHint"> { state: { call?: Box; tone?: Tone }; args: Args | undefined; isError: boolean }
 
 class Heading implements Component {
+  private cache?: { width: number; lines: readonly string[] };
   constructor(private readonly left: string, private readonly right: string) {}
-  render(width: number): string[] {
-    const [first = "", ...rest] = this.left.split("\n");
-    const gap = width - visibleWidth(first) - visibleWidth(this.right);
-    const top = !this.right ? first : first + " ".repeat(Math.max(2, gap)) + this.right;
-    return new Text([top, ...rest].join("\n"), 0, 0).render(width);
+  render(width: number): readonly string[] {
+    if (this.cache?.width !== width) {
+      const [first = "", ...rest] = this.left.split("\n");
+      const gap = width - visibleWidth(first) - visibleWidth(this.right);
+      const top = !this.right ? first : first + " ".repeat(Math.max(2, gap)) + this.right;
+      this.cache = { width, lines: new Text([top, ...rest].join("\n"), 0, 0).render(width) };
+    }
+    return this.cache.lines;
   }
-  invalidate(): void {}
+  invalidate(): void { this.cache = undefined; }
 }
 
 // Bound visual lines, including the hint: long single-line input and narrow panes stay compact.
 class Preview implements Component {
-  private cache?: { width: number; lines: string[] };
+  private cache?: { width: number; lines: readonly string[] };
   constructor(private readonly text: string, private readonly limit: number, private readonly keep: "start" | "end", private readonly theme: Theme, private readonly keyHint: Context["keyHint"]) {}
-  render(width: number): string[] {
+  render(width: number): readonly string[] {
     if (this.cache?.width !== width) {
       const { visualLines, skippedCount } = truncateToVisualLines(this.text, this.limit, width, 0, this.keep);
       const hint = truncateToWidth(this.theme.fg("dim", `${this.keep === "end" ? "↑" : "+"} ${skippedCount} ${this.keep === "end" ? "earlier" : "more"} lines, `) + this.keyHint("app.tools.expand", "to expand"), width);
