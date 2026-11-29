@@ -45,7 +45,8 @@ export async function writeTextFile(path: string, content: string): Promise<void
 	try {
 		await writeFile(path, content, "utf8");
 	} catch (error) {
-		throw new Error(`Could not finish writing ${path}: ${error instanceof Error ? error.message : String(error)}. Read the file to check its current contents before retrying.`, { cause: error });
+		const hint = (error as NodeJS.ErrnoException)?.code === "EISDIR" ? "" : " Read the file to check its current contents before retrying.";
+		throw new Error(`Could not finish writing ${path}: ${error instanceof Error ? error.message : String(error)}.${hint}`, { cause: error });
 	}
 }
 

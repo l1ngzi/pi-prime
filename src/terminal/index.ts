@@ -3,9 +3,9 @@ import {
   createPowerShellToolDefinition,
   type ExtensionAPI, type ExtensionContext,
 } from "@earendil-works/pi-coding-agent";
-import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { Type } from "typebox";
+import { resolveFilePath } from "../file-contract.ts";
 import { terminalOutputSchema } from "./output.ts";
 import { execRenderers, writeRenderers } from "./render.ts";
 import { MAX_WAIT_MS, resolveBinaryPath, shellPath, TerminalRuntime, type TerminalOutput } from "./runtime.ts";
@@ -129,7 +129,7 @@ export default function betterTerminal(pi: ExtensionAPI): void {
       const active = await get();
       const output = await explainEarlyCancel(active.exec({
         ...params,
-        cwd: resolve(ctx.cwd, params.workdir ?? "."),
+        cwd: params.workdir === undefined ? ctx.cwd : resolveFilePath(params.workdir, ctx.cwd),
         signal,
         update: onUpdate ? output => onUpdate(result(output)) : undefined,
       }), signal, "Cancelled before launch; the command did not start.");

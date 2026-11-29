@@ -1,7 +1,7 @@
 import { stripVTControlCharacters } from "node:util";
 import { createCodemodeExtension, type CodemodeToolDetails, type ExtensionAPI, type ExtensionToolContext, type Theme, type ToolDefinition } from "@earendil-works/pi-coding-agent";
 import { Check } from "typebox/value";
-import { terminalOutputSchema } from "./terminal/output.ts";
+import { stripTerminalControls, terminalOutputSchema } from "./terminal/output.ts";
 import { formatKeys, isOutput, sessionTag, statusLine, styleOutput } from "./terminal/render.ts";
 import type { TerminalOutput } from "./terminal/runtime.ts";
 import { closestToolNames, compactArgumentError, scriptDiagnostic, toolErrorHint } from "./tool-diagnostics.ts";
@@ -13,7 +13,7 @@ import type { FileMutationOutcome } from "./file-contract.ts";
 type Call = CodemodeToolDetails["calls"][number];
 const DEFAULT_SCRIPT_OUTPUT_TOKENS = 10000;
 
-const clean = (text: string) => stripVTControlCharacters(text).replace(/\r/g, "").replace(/[\x00-\x08\x0b\x0c\x0e-\x1f￹-￻]/g, "");
+const clean = (text: string) => stripTerminalControls(text).replace(/\r/g, "").replace(/[\x00-\x08\x0b\x0c\x0e-\x1f￹-￻]/g, "");
 
 // Call previews are compact JSON cut at 200 characters, so recover the leading fields leniently.
 function parseArgs(args: string): Record<string, unknown> {
@@ -168,7 +168,8 @@ const searchScope = `(index, knownNames, rank, identifier, parseQuery) => async 
 	if (!explicit) return rank(query, options);
 	const exact = [...new Set(names.flatMap(term => candidates.filter(tool => tool.name === term || tool.id === term).map(tool => tool.id)))];
 	const unavailable = names.filter(term => !candidates.some(tool => tool.name === term || tool.id === term));
-	if (unavailable.length) globalThis.console.warn("Tools unavailable in this script: " + unavailable.join(", ") + ". Check the names or search for the capability separately.");
+	const scope = options?.namespace ? "namespace " + JSON.stringify(options.namespace) : "this script";
+	if (unavailable.length) globalThis.console.warn("Tools unavailable in " + scope + ": " + unavailable.join(", ") + ". Check the names or search for the capability separately.");
 	return Promise.all(exact.slice(0, options?.limit ?? 8).map(async name => ({ name, description: await globalThis.describeTool(name) })));
 }`.replace(/\n\s*/g, " ");
 
@@ -333,8 +334,8 @@ function alignTruncation(text: string): string {
 		const footer = footerAt < 0 ? "" : tail.slice(footerAt);
 		if (footerAt >= 0) tail = tail.slice(0, footerAt);
 		const end = head.lastIndexOf("\n"), start = tail.indexOf("\n");
-		if (end >= bodyStart) head = head.slice(0, end + 1);
-		if (start >= 0) tail = tail.slice(start + 1);
+		if (end >= bodyStart && head.slice(bodyStart, end + 1).trim()) head = head.slice(0, end + 1);
+		if (start >= 0 && tail.slice(start + 1).trim()) tail = tail.slice(start + 1);
 		return `${head.trimEnd()}\n... output truncated ...\n${tail}${footer}`;
 	});
 }
@@ -367,6 +368,8 @@ function discoveryContext(ctx: ExtensionToolContext, receipt: Receipt): Extensio
 		const summary = terminalTool
 			? `${UNKNOWN_OUTCOME}. ${terminalNextStep("terminal_sessions", '{action:"list"}', receipt.direct)}` : UNKNOWN_OUTCOME;
 		const call: NestedCall = { name, summary, sessionId };
+		// Reconcile only sessions already known when the snapshot was requested.
+		const trackedSessions = name === "terminal_sessions" ? receipt.calls.flatMap(call => call.sessionId ?? []) : undefined;
 		receipt.calls.push(call);
 		try {
 			const outcome = await ctx.executeTool(name, args, {
@@ -386,8 +389,13 @@ function discoveryContext(ctx: ExtensionToolContext, receipt: Receipt): Extensio
 			const terminal = recordTerminalResult(receipt, call, result);
 			call.status = isError ? "error" : "ok";
 			const state = result.structuredContent;
-			if (name === "terminal_sessions" && !isError && state && typeof state === "object"
-				&& "closed_session_id" in state && typeof state.closed_session_id === "number") receipt.completedSessions.add(state.closed_session_id);
+			if (trackedSessions && !isError && state && typeof state === "object") {
+				if ("closed_session_id" in state && typeof state.closed_session_id === "number") receipt.completedSessions.add(state.closed_session_id);
+				if ("sessions" in state && Array.isArray(state.sessions)) {
+					const running = new Set(state.sessions.filter(session => session.status === "running").map(session => session.session_id));
+					for (const id of trackedSessions) if (!running.has(id)) receipt.completedSessions.add(id);
+				}
+			}
 			// Cancellation can omit the recovery data already reported in a partial result.
 			if (!(isError && !state && call.terminal)) {
 				call.summary = nestedOutcome(name, outcome, receipt.direct);

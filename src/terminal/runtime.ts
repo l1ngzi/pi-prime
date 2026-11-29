@@ -37,6 +37,10 @@ export const MAX_WAIT_MS = 300_000;
 const DEFAULT_COLLECT_MS = 30_000;
 const MAX_SESSIONS = 64;
 
+function validateUnicode(text: string, field: string): void {
+  if (/[\uD800-\uDFFF]/u.test(text)) throw new Error(`${field} contains an unpaired UTF-16 surrogate.`);
+}
+
 type Request =
   | { op: "spawn"; session_id: number; cmd: string; cwd: string; tty: boolean }
   | { op: "write"; session_id: number; chars: string }
@@ -378,6 +382,8 @@ export class TerminalRuntime {
   /** An abort rejects with the signal's reason only before launch; afterwards it resolves with cancelled=true. */
   async exec(options: { cmd: string; cwd: string; tty?: boolean; yield_time_ms?: number; max_output_tokens?: number; signal?: AbortSignal; update?: (output: TerminalOutput) => void }): Promise<TerminalOutput> {
     const started = performance.now();
+    validateUnicode(options.cmd, "cmd");
+    validateUnicode(options.cwd, "cwd");
     const session = await this.open(options.cmd, options.cwd, options.tty ?? false, options.signal);
     try {
       options.update?.({
@@ -396,6 +402,7 @@ export class TerminalRuntime {
     options.signal?.throwIfAborted();
     if (options.interrupt && options.chars) throw new Error("Use interrupt=true without chars, or supply chars for input.");
     const chars = options.interrupt ? "\u0003" : options.chars ?? "";
+    validateUnicode(chars, "chars");
     const session = this.sessions.get(options.session_id);
     if (!session) return this.completedResult(options.session_id, started, chars);
     const interrupt = chars === "\u0003";

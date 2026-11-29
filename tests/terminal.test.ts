@@ -4,11 +4,11 @@ import childProcess, { spawnSync } from "node:child_process";
 import { existsSync, readFileSync, realpathSync } from "node:fs";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { syncBuiltinESMExports } from "node:module";
-import { tmpdir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { stripVTControlCharacters } from "node:util";
-import { after, test } from "node:test";
+import { after, test, type TestContext } from "node:test";
 import ssh2 from "ssh2";
 import { Type } from "typebox";
 import {
@@ -17,7 +17,7 @@ import {
 } from "@earendil-works/pi-coding-agent";
 import { artifactsRoot } from "../src/artifacts.ts";
 import { OutputBuffer } from "../src/terminal/output.ts";
-import { resolveBinaryPath, TerminalRuntime, type TerminalOutput } from "../src/terminal/runtime.ts";
+import { resolveBinaryPath, shellPath, TerminalRuntime, type TerminalOutput } from "../src/terminal/runtime.ts";
 import betterTerminal from "../src/terminal/index.ts";
 
 const { Server } = ssh2;
@@ -48,13 +48,19 @@ async function start(runtime: TerminalRuntime, cmd: string, tty: boolean, marker
   return output as TerminalOutput & { session_id: number };
 }
 
-test("a failed bridge rejects its current call and the next call starts a fresh bridge", async t => {
+function terminalTools(t: TestContext) {
   const tools = new Map<string, ToolDefinition>();
   let shutdown!: Function;
   betterTerminal({ registerTool(tool: ToolDefinition) { tools.set(tool.name, tool); }, registerCommand() {},
     on(name: string, handler: Function) { if (name === "session_shutdown") shutdown = handler; },
   } as unknown as ExtensionAPI);
   t.after(() => shutdown({ reason: "quit" }, {}));
+  return (name: string, args: Record<string, unknown>, update?: Parameters<ToolDefinition["execute"]>[3]) =>
+    tools.get(name)!.execute(name, args, undefined, update, { cwd } as never);
+}
+
+test("a failed bridge rejects its current call and the next call starts a fresh bridge", async t => {
+  const run = terminalTools(t);
   const spawns = t.mock.method(childProcess, "spawn");
   syncBuiltinESMExports();
   t.after(() => { spawns.mock.restore(); syncBuiltinESMExports(); });
@@ -64,7 +70,7 @@ test("a failed bridge rejects its current call and the next call starts a fresh 
     if (ms === 10_000) expire = fn;
     return schedule(fn, ms);
   });
-  const list = () => tools.get("terminal_sessions")!.execute("list", {}, undefined, undefined, { cwd } as never);
+  const list = () => run("terminal_sessions", {});
   const startup = list();
   expire();
   await assert.rejects(startup, /startup timed out/);
@@ -72,11 +78,58 @@ test("a failed bridge rejects its current call and the next call starts a fresh 
   await list();
   const bridge = spawns.mock.calls.at(-1)!.result!;
   const gone = new Promise<void>(resolve => bridge.once("close", () => resolve()));
-  const command = tools.get("exec_command")!.execute("crash", { cmd: "exit 0" }, undefined, () => bridge.kill(), { cwd } as never);
+  const command = run("exec_command", { cmd: "exit 0" }, () => bridge.kill());
   await assert.rejects(command, /native process exited|EPIPE|stream|pipe/i);
   await gone;
   assert.deepEqual((await list()).structuredContent, { sessions: [] });
   assert.equal(spawns.mock.callCount(), 3);
+});
+
+test("exec_command and write_stdin reject lone surrogates while the live TTY keeps accepting input", async t => {
+  const run = terminalTools(t);
+  const cmd = shell("'READY'; $line = [Console]::ReadLine(); Write-Output ('ACK=' + $line)",
+    "echo READY; IFS= read -r line; printf 'ACK=%s\\n' \"$line\"");
+  const started = (await run("exec_command", { cmd, tty: true })).structuredContent as TerminalOutput;
+  assert.match(started.output, /READY/);
+  const session_id = started.session_id;
+  assert.ok(session_id);
+  await assert.rejects(run("exec_command", { cmd: "\uD800" }), /cmd.*unpaired UTF-16 surrogate/);
+  await assert.rejects(run("exec_command", { cmd: "exit 0", workdir: "\uD800" }), /cwd.*unpaired UTF-16 surrogate/);
+  await assert.rejects(run("write_stdin", { session_id, chars: "\uD800" }), /chars.*unpaired UTF-16 surrogate/);
+  const response = (await run("write_stdin", { session_id, chars: "\0ok😀\n", yield_time_ms: 5000 })).structuredContent as TerminalOutput;
+  assert.match(response.output, /ACK=ok😀/);
+  assert.equal(response.exit_code, 0);
+});
+
+test("the native bridge reports malformed requests and keeps polling the same live session", () => {
+  const input = [
+    JSON.stringify({ id: 1, op: "spawn", session_id: 42, cmd: shell("Start-Sleep 30", "sleep 30"), cwd, tty: false }),
+    '{"id":2,"op":"write","session_id":42,"chars":"\\ud800"}',
+    "not JSON",
+    '{"id":3,"op":"poll","session_id":42}',
+  ].join("\n");
+  const bridge = spawnSync(resolveBinaryPath(), [shellPath(), cwd], { input, encoding: "utf8", timeout: 10000 });
+  assert.equal(bridge.status, 0, bridge.stderr);
+  const replies = bridge.stdout.trimEnd().split("\n").map(line => JSON.parse(line)).filter(reply => "id" in reply);
+  assert.deepEqual(replies.map(reply => reply.id), [1, 2, 3]);
+  assert.equal(replies[0].result, null);
+  assert.match(replies[1].error, /escape|surrogate/i);
+  assert.equal(replies[2].result.exit_code, null);
+  assert.match(bridge.stderr, /Invalid terminal request/);
+});
+
+test("exec_command resolves file-tool workdir spellings in the launched shell", async t => {
+  const run = terminalTools(t);
+  const paths = [["@.", cwd], ["~/.", homedir()]];
+  if (windows && /^[a-z]:/i.test(cwd)) {
+    const drivePath = "/" + cwd[0] + cwd.slice(2).replaceAll("\\", "/");
+    paths.push([drivePath, cwd], ["/mnt" + drivePath, cwd]);
+  }
+  for (const [workdir, expected] of paths) {
+    const result = (await run("exec_command", { cmd: shell("(Get-Location).Path", "pwd -P"), workdir })).structuredContent as TerminalOutput;
+    assert.equal(result.exit_code, 0);
+    assert.equal(realpathSync.native(result.output.trim()), realpathSync.native(expected));
+  }
 });
 
 for (const missing of ["helper", "shell", "helper and shell"]) {
@@ -157,6 +210,22 @@ test("head/tail budgets keep UTF-8 and line boundaries and support zero output",
   assert.match(lines.text, /^line-000 中文\n/);
   assert.match(lines.text, /line-019 中文\n$/);
   for (const line of lines.text.trimEnd().split("\n")) assert.match(line, /^(line-\d{3} 中文|\.\.\. output truncated \.\.\.)$/);
+});
+
+test("truncation keeps the visible ends of long lines next to blank lines", () => {
+  const output = new OutputBuffer(64);
+  output.append(Buffer.from(" \nHEAD" + "a".repeat(80) + "\nnormal\n" + "b".repeat(80) + "TAIL\n"));
+  assert.match(output.text, /^ \nHEADa+\n\.\.\. output truncated \.\.\.\nb+TAIL\n$/);
+});
+
+test("CSI erase, positioning and repeat controls leave no final bytes in plain output", () => {
+  for (const prefix of ["\x1b[", "\x9b"]) {
+    for (const sequence of ["12X", "44X", "12d", "5@", "3b", "?25l", "2 q"]) {
+      const output = new OutputBuffer(64);
+      output.append(Buffer.from("before" + prefix + sequence + "Xafter"));
+      assert.equal(output.text, "beforeXafter", sequence);
+    }
+  }
 });
 
 test("cancellation retains consumed EARLY output through exit and repeated polls", async () => {

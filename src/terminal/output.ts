@@ -34,6 +34,11 @@ function utf8(bytes: Buffer, trimStart: boolean, trimEnd: boolean): string {
   return bytes.subarray(start, end).toString("utf8");
 }
 
+export function stripTerminalControls(text: string): string {
+  // Node's stripper leaves the final byte of CSI sequences such as ConPTY's erase-character (X).
+  return stripVTControlCharacters(text.replace(/(?:\x1b\[|\x9b)[0-?]*[ -/]*[@-~]/g, ""));
+}
+
 export function plainText(text: string): string {
   // ConPTY also redraws via column-1 moves. Fold same-row updates while
   // preserving moves to other rows as log boundaries.
@@ -50,7 +55,7 @@ export function plainText(text: string): string {
       moved = true;
       continue;
     }
-    const plain = stripVTControlCharacters(part).replace(/\r\n/g, "\n").replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/g, "");
+    const plain = stripTerminalControls(part).replace(/\r\n/g, "\n").replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/g, "");
     if (!plain) continue;
     if (moved && output && !output.endsWith("\n") && !plain.startsWith("\n")) output += row === outputRow ? "\r" : "\n";
     output += plain;
@@ -157,8 +162,8 @@ export class OutputBuffer {
     let tail = plainText(utf8(this.tail, true, false));
     const headBreak = head.lastIndexOf("\n");
     const tailBreak = tail.indexOf("\n");
-    if (headBreak >= 0) head = head.slice(0, headBreak + 1);
-    if (tailBreak >= 0) tail = tail.slice(tailBreak + 1);
+    if (headBreak >= 0 && head.slice(0, headBreak + 1).trim()) head = head.slice(0, headBreak + 1);
+    if (tailBreak >= 0 && tail.slice(tailBreak + 1).trim()) tail = tail.slice(tailBreak + 1);
     return `${head}${head && !head.endsWith("\n") ? "\n" : ""}... output truncated ...\n${tail}`;
   }
 }

@@ -6,15 +6,20 @@ import { decodeUtf8Text, mutateFile, resolveFilePath, validateWritePath, validat
 export type Edit = EditToolInput["edits"][number];
 const toLF = (text: string) => text.replace(/\r\n?/g, "\n");
 
-function replaceExact(original: string, edits: Edit[], path: string): string {
+function replaceExact(original: string, edits: Edit[], path: string, hasBom: boolean): string {
 	const normalized = toLF(original);
 	if (!edits.length) throw new Error("Supply at least one replacement.");
 	const matches = edits.map(({ oldText, newText }, i) => {
+		const anchored = hasBom && oldText.startsWith("\uFEFF");
+		if (anchored) {
+			oldText = oldText.slice(1);
+			newText = newText.replace(/^\uFEFF/, "");
+		}
 		const needle = toLF(oldText);
 		if (!needle) throw new Error(`edits[${i}].oldText is empty.`);
-		const start = normalized.indexOf(needle);
-		if (start < 0) throw new Error(`No exact match for edits[${i}].oldText in ${path}. Read the file again and copy the current text including whitespace.`);
-		if (normalized.indexOf(needle, start + 1) >= 0) throw new Error(`edits[${i}].oldText is not unique in ${path}. Include more surrounding context.`);
+		const start = anchored ? 0 : normalized.indexOf(needle);
+		if (start < 0 || (anchored && !normalized.startsWith(needle))) throw new Error(`No exact match for edits[${i}].oldText in ${path}. Read the file again and copy the current text including whitespace.`);
+		if (!anchored && normalized.indexOf(needle, start + 1) >= 0) throw new Error(`edits[${i}].oldText is not unique in ${path}. Include more surrounding context.`);
 		return { start, end: start + needle.length, newText: toLF(newText) };
 	}).sort((a, b) => a.start - b.start);
 
@@ -76,7 +81,7 @@ export default function edit(pi: ExtensionAPI): void {
 				const bom = bytes.subarray(0, 3).equals(Buffer.from([0xef, 0xbb, 0xbf])) ? "\uFEFF" : "";
 				try {
 					before = decodeUtf8Text(bytes, path).slice(bom.length);
-					after = replaceExact(before, edits, path);
+					after = replaceExact(before, edits, path, !!bom);
 				} catch (error) {
 					throw new Error(`${(error as Error).message} This call made no changes.`, { cause: error });
 				}

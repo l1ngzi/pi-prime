@@ -108,7 +108,7 @@ test("capability queries containing tool names keep all ranked candidates in bot
 
 test("name lists with missing or hidden names keep exact matches in direct and script discovery", async () => {
   const tools = [
-    { name: "web_search", description: "Search the web." },
+    { name: "web_search", description: "Search the web.", namespace: { name: "web" } },
     { name: "web_fetch", description: "Fetch a page." },
     { name: "cu_act", description: "Operate a window." },
     { name: "mcp__db__run_query", description: "Query a database." },
@@ -139,8 +139,12 @@ test("name lists with missing or hidden names keep exact matches in direct and s
     const text = scripted.content.filter(part => part.type === "text").map(part => part.text).join("\n");
     assert.ok(text.includes(JSON.stringify(expected)), text);
     assert.ok(!text.includes("related_tool"), text);
-    if (missing) assert.ok(text.includes(missing), text);
+    if (missing) assert.ok(text.includes("Tools unavailable in this script: " + missing), text);
   }
+  const scoped = await script.execute("scoped-list", { code: 'text((await searchTools("web_search, web_fetch", {namespace:"web"})).map(t => t.name));' }, undefined, undefined, ctx as never);
+  const text = scoped.content.filter(part => part.type === "text").map(part => part.text).join("\n");
+  assert.ok(text.includes('["web_search"]'), text);
+  assert.ok(text.includes('Tools unavailable in namespace "web": web_fetch'), text);
 });
 
 test("a ready terminal ranks first without suppressing other relevant candidates", async () => {

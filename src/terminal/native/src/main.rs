@@ -11,8 +11,8 @@ use base64::{Engine, engine::general_purpose::STANDARD};
 #[cfg(windows)]
 use portable_pty::PtySystem;
 use portable_pty::{CommandBuilder, MasterPty, PtySize};
-use serde::Deserialize;
-use serde_json::{Value, json};
+use serde::{Deserialize, de::IgnoredAny};
+use serde_json::{Deserializer, Value, json};
 use std::collections::HashMap;
 #[cfg(windows)]
 use std::ffi::{OsStr, OsString};
@@ -429,6 +429,29 @@ struct Request {
     operation: Operation,
 }
 
+fn request_id(line: &str) -> Option<u64> {
+    // Read top-level fields only up to id. The remainder may be malformed.
+    let mut fields = line.trim_start().strip_prefix('{')?;
+    loop {
+        let mut keys = Deserializer::from_str(fields).into_iter::<String>();
+        let key = keys.next()?.ok()?;
+        let value = fields[keys.byte_offset()..]
+            .trim_start()
+            .strip_prefix(':')?;
+        if key == "id" {
+            return Deserializer::from_str(value)
+                .into_iter::<u64>()
+                .next()?
+                .ok();
+        }
+        let mut ignored = Deserializer::from_str(value).into_iter::<IgnoredAny>();
+        ignored.next()?.ok()?;
+        fields = value[ignored.byte_offset()..]
+            .trim_start()
+            .strip_prefix(',')?;
+    }
+}
+
 #[derive(Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 enum Operation {
@@ -560,7 +583,18 @@ async fn bridge_main() -> Result<()> {
     let mut sessions = HashMap::<u64, Session>::new();
     emit(json!({"event": "ready"}));
     for line in std::io::stdin().lock().lines() {
-        let request: Request = serde_json::from_str(&line?)?;
+        let line = line?;
+        let request = match serde_json::from_str::<Request>(&line) {
+            Ok(request) => request,
+            Err(error) => {
+                if let Some(id) = request_id(&line) {
+                    emit(json!({"id": id, "error": error.to_string()}));
+                } else {
+                    let _ = writeln!(std::io::stderr(), "Invalid terminal request: {error}");
+                }
+                continue;
+            }
+        };
         let result: Result<Value> = (|| match request.operation {
             Operation::Spawn {
                 session_id: id,
@@ -605,6 +639,14 @@ async fn bridge_main() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn recover_top_level_id_from_invalid_requests() {
+        assert_eq!(request_id(r#"{"chars":"\ud800","id":7}"#), Some(7));
+        assert_eq!(request_id(r#"{"nested":{"id":9},"id":8,"op":"#), Some(8));
+        assert_eq!(request_id(r#"{"nested":{"id":9}}"#), None);
+        assert_eq!(request_id("[42]"), None);
+    }
 
     #[test]
     fn preserved_tree_rejects_termination_before_exit_code_is_published() -> Result<()> {

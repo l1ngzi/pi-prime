@@ -51,6 +51,16 @@ test("write rejects NUL before creating directories or overwriting a file", asyn
 	assert.equal(await readFile(join(cwd, "existing.txt"), "utf8"), "original");
 });
 
+test("writing to a directory reports EISDIR without suggesting reading its contents", async t => {
+	const cwd = await mkdtemp(join(tmpdir(), "pi-prime-write-dir-"));
+	t.after(() => rm(cwd, { recursive: true, force: true }));
+	await assert.rejects(tool.execute("write", { path: ".", content: "x" }, undefined, undefined, { cwd } as ExtensionToolContext), (error: Error) => {
+		assert.match(error.message, /EISDIR/);
+		assert.doesNotMatch(error.message, /Read the file/);
+		return true;
+	});
+});
+
 test("first creation serializes case aliases on Windows", { skip: process.platform !== "win32" }, async t => {
 	const cwd = await mkdtemp(join(tmpdir(), "pi-prime-write-alias-"));
 	t.after(() => rm(cwd, { recursive: true, force: true }));

@@ -6,6 +6,7 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { createWriteToolDefinition, type ExtensionAPI, type ExtensionToolContext, type ToolDefinition } from "@earendil-works/pi-coding-agent";
 import edit, { type Edit } from "../src/edit.ts";
+import read from "../src/read.ts";
 
 let tool!: ToolDefinition;
 await edit({ registerTool: definition => { tool = definition as ToolDefinition; } } as ExtensionAPI);
@@ -41,6 +42,27 @@ test("an unchanged replacement spanning mixed line endings keeps its original by
 	assert.equal(await f.read(), "one\r\ntwo\nthree");
 });
 
+test("edits copied from read can include the BOM on a first line or a whole file", async t => {
+	let reader!: ToolDefinition;
+	read({ getSettings: () => ({}), registerTool: definition => { reader = definition as ToolDefinition; } } as ExtensionAPI);
+	const before = "\uFEFFfirst\r\nfirst";
+	for (const wholeFile of [false, true]) for (const prefix of ["", "\uFEFF"]) {
+		const f = await fixture(t, before);
+		const result = await reader.execute("read", { path: f.path }, undefined, undefined, f.ctx);
+		const text = result.structuredContent as string;
+		assert.equal(text, before);
+		const oldText = wholeFile ? text : text.split("\r\n")[0];
+		await f.run([{ oldText, newText: prefix + (wholeFile ? "new\nlast" : "new") }]);
+		assert.equal(await f.read(), wholeFile ? "\uFEFFnew\r\nlast" : "\uFEFFnew\r\nfirst");
+	}
+});
+
+test("an interior U+FEFF stays literal in a file without a BOM", async t => {
+	const f = await fixture(t, "first\n\uFEFFsecond");
+	await f.run([{ oldText: "\uFEFFsecond", newText: "\uFEFFupdated" }]);
+	assert.equal(await f.read(), "first\n\uFEFFupdated");
+});
+
 test("edits reject lossy encodings and binary files without changing any bytes", async t => {
 	const f = await fixture(t, "");
 	for (const before of [
@@ -68,6 +90,8 @@ test("invalid edits fail before any write, including overlapping exact occurrenc
 		["abc", [{ oldText: "abc", newText: "x" }, { oldText: "bc", newText: "y" }], /overlap/],
 		["abc", [{ oldText: "a", newText: "x" }, { oldText: "missing", newText: "y" }], /No exact match/],
 		["abc", [{ oldText: "", newText: "x" }], /empty/],
+		["\uFEFFfirst\nsecond\n\uFEFFsecond", [{ oldText: "\uFEFFsecond", newText: "x" }], /No exact match/],
+		["\uFEFFfirst", [{ oldText: "\uFEFF", newText: "x" }], /empty/],
 	] as const) {
 		const f = await fixture(t, before);
 		await assert.rejects(f.run([...edits]), (failure: Error) => {

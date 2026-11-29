@@ -18,11 +18,12 @@ initTheme("dark", false);
 
 let builtin!: ToolDefinition;
 let resolveRenderers!: ToolRendererResolver;
-const pi: Pick<ExtensionAPI, "registerTool" | "registerToolRenderer" | "getAllTools" | "on"> = {
+const pi: Pick<ExtensionAPI, "registerTool" | "registerToolRenderer" | "getAllTools" | "getActiveTools" | "on"> = {
   on: () => () => {},
   registerTool: tool => { builtin = tool as ToolDefinition; },
   registerToolRenderer: resolver => { resolveRenderers = resolver; },
   getAllTools: () => [],
+  getActiveTools: () => [],
 };
 await createCodemodeExtension()(pi as ExtensionAPI);
 const original = builtin;
@@ -89,7 +90,7 @@ test("nested terminal calls read like terminal cards", () => {
 test("numbered codemode output keeps terminal cards and the native timer", async () => {
   const items = [
     "Checking build",
-    JSON.parse(out({ output: "On branch main\r\nnothing to commit\n", exit_code: 0 })),
+    JSON.parse(out({ output: "On branch \x1b[12Xmain\r\nnothing to commit\n", exit_code: 0 })),
     [
       { status: "fulfilled", value: JSON.parse(out({ output: "boom", exit_code: 1 })) },
       { status: "rejected", reason: { name: "Error", message: "unknown session_id: 9" } },
@@ -252,6 +253,46 @@ test("large data output has a bounded preview and a complete recoverable log", a
   assert.match(body, /\n\.\.\. output truncated \.\.\.\n/);
   for (const line of body.split("\n").filter(line => line.startsWith("ROW_"))) assert.match(line, /^ROW_\d+_中{20}$/);
   assert.equal((await readFile(log, "utf8")).trim(), lines);
+});
+
+test("codemode truncation retains long boundary lines when only whitespace would survive alignment", async t => {
+  const text = " \nHEAD" + "a".repeat(500) + "\nshort\nshort\n" + "b".repeat(500) + "TAIL\n";
+  const code = '// @options: {"max_output_tokens":64}\ntext(' + JSON.stringify(text) + ');';
+  const result = await builtin.execute("long-lines", { code }, undefined, undefined, undefined as never);
+  assert.equal(result.isError, undefined);
+  const path = (result.details as { fullOutputPath: string }).fullOutputPath;
+  assert.ok(path);
+  t.after(() => rm(path, { force: true }));
+  const preview = (result.content[1] as { text: string }).text;
+  assert.match(preview, /HEADa+\n\.\.\. output truncated \.\.\.\nb+TAIL\n/);
+  assert.ok(preview.includes(`[Full output: ${path}`));
+});
+
+test("terminal session snapshots clear running hints for exited and evicted sessions", async () => {
+  const tools = ["exec_command", "terminal_sessions"].map(name => ({
+    name, description: name, parameters: Type.Object({}), outputSchema: Type.Any(),
+  }));
+  for (const action of ["list", "close"]) {
+    let id = 0;
+    const ctx = { tools, sessionManager: { getBranch: () => [] },
+      async executeTool(name: string) {
+        const structuredContent = name === "exec_command" ? JSON.parse(out({ session_id: ++id })) : {
+          ...(action === "close" ? { closed_session_id: 4 } : {}),
+          sessions: [{ session_id: 2, status: "exited" }, { session_id: 3, status: "running" }],
+        };
+        return { toolCall: { id: name + id }, result: { content: [], structuredContent }, isError: false };
+      },
+    };
+    const args = action === "list" ? { action } : { action, session_id: 4 };
+    const result = await builtin.execute("session-snapshot", { code: `
+      for (let i = 0; i < 3; i++) await tools.exec_command({ cmd: "job", yield_time_ms: 0 });
+      await tools.terminal_sessions(${JSON.stringify(args)});
+    ` }, undefined, undefined, ctx as never);
+    assert.equal(result.isError, undefined, JSON.stringify(result.content));
+    const report = result.content.filter(part => part.type === "text").map(part => part.text).join("\n");
+    assert.match(report, /process still running\..*session_id:3/);
+    assert.doesNotMatch(report, /session_id:[12]\b/);
+  }
 });
 
 test("codemode documents its actual runtime and preserves explicit JSON serialization", async () => {
