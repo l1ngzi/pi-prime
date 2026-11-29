@@ -352,7 +352,7 @@ function scriptDescription(description: string): string {
 		"Globals:",
 		"- `text(value)`, `image(imageBlockOrDataUrlOrBase64)`, `console.log(...)`, and `return` show results. Pass Errors and Promise.allSettled results directly to preserve error fields. Use `exit()` to end the script.",
 		"- `store(key, value)` and `load(key)` share JSON on this branch. Store changes are saved only when the script succeeds.",
-		"- `ALL_TOOLS`, `await searchTools(query, { limit?, namespace? })`, `await describeTool(name)`, and `await describeNamespace(name)` discover callable tools. Call them with `tools`.",
+		"- `ALL_TOOLS`, `await searchTools(query, { limit?, namespace? })`, `await describeTool(name)`, and `await describeNamespace(name)` discover callable tools. Call them with `tools`. `describeTool(name)` throws if the tool is unavailable.",
 		`- \`models\`: classifiers and image generation.${docsPath ? ` Models API reference: ${docsPath}.` : ""}`,
 	];
 	return lines.join("\n") + nested;

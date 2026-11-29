@@ -181,6 +181,7 @@ export class TerminalRuntime {
         // Python 3.13's Windows pyrepl loses non-BMP input. Limit this workaround
         // to terminal children and respect an explicitly selected REPL.
         PYTHON_BASIC_REPL: process.env.PYTHON_BASIC_REPL ?? "1",
+        PYTHONUTF8: process.env.PYTHONUTF8 ?? "1",
       } : {}) },
     });
     let resolveReady!: () => void;
@@ -338,7 +339,7 @@ export class TerminalRuntime {
         output.originalBytes += poll.original_bytes;
         output.append(Buffer.from(session.decoder.decode(head, { stream: true })));
         if (poll.omitted_bytes) {
-          output.omittedBytes += poll.omitted_bytes;
+          output.omit(poll.omitted_bytes);
           session.decoder = new TextDecoder();
           let start = 0;
           while (start < tail.length && (tail[start] & 0xc0) === 0x80) start++;

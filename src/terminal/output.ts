@@ -18,6 +18,7 @@ export const terminalOutputSchema = Type.Object({
 }, { additionalProperties: false });
 
 export const MAX_OUTPUT_BYTES = 1024 * 1024;
+const CR = Buffer.from("\r");
 
 function utf8(bytes: Buffer, trimStart: boolean, trimEnd: boolean): string {
   let start = 0;
@@ -67,12 +68,65 @@ export function plainText(text: string): string {
 export class OutputBuffer {
   private head = Buffer.alloc(0);
   private tail = Buffer.alloc(0);
+  // The editable line shares the bounded head and tail with committed output.
+  private lineStart: number | undefined = 0;
+  private lastByte = 0;
   omittedBytes = 0;
   originalBytes = 0;
 
   constructor(readonly maxBytes: number) {}
 
   append(bytes: Buffer): void {
+    let start = 0;
+    for (let cr = bytes.indexOf(13); cr >= 0; cr = bytes.indexOf(13, cr + 1)) {
+      if (bytes[cr + 1] === 10) continue;
+      this.appendRun(bytes.subarray(start, cr));
+      if (this.lineStart === undefined) this.retain(CR);
+      this.lastByte = 13;
+      start = cr + 1;
+    }
+    this.appendRun(bytes.subarray(start));
+  }
+
+  omit(count: number): void {
+    this.omittedBytes += count;
+    this.lineStart = undefined;
+    this.lastByte = 0;
+  }
+
+  private appendRun(bytes: Buffer): void {
+    if (!bytes.length) return;
+    if (this.lastByte === 13) {
+      const end = this.lineStart;
+      const first = bytes[0];
+      if (end === undefined) {
+        // The literal CR after a VT sequence starts a new editable span.
+        this.lineStart = this.retainedBytes + this.omittedBytes;
+      } else if (first === 9 || (first >= 0x20 && first !== 0x7f && (first !== 0xc2 || bytes[1] >= 0xa0))) {
+        this.head = this.head.subarray(0, end);
+        const rest = end - this.head.length;
+        this.omittedBytes = Math.min(this.omittedBytes, rest);
+        this.tail = this.tail.subarray(0, rest - this.omittedBytes);
+      } else this.retain(CR);
+    }
+    this.retain(bytes);
+    for (let i = bytes.length - 1; i >= 0; i--) {
+      const byte = bytes[i];
+      if (byte === 10) {
+        this.lineStart = this.retainedBytes + this.omittedBytes - (bytes.length - i - 1);
+        break;
+      }
+      // Leave VT controls, including split UTF-8 C1 sequences, to plainText.
+      const previous = i ? bytes[i - 1] : this.lastByte;
+      if (byte === 7 || byte === 0x1b || (previous === 0xc2 && byte >= 0x80 && byte <= 0x9f)) {
+        this.lineStart = undefined;
+        break;
+      }
+    }
+    this.lastByte = bytes[bytes.length - 1];
+  }
+
+  private retain(bytes: Buffer): void {
     const headBudget = Math.floor(this.maxBytes / 2);
     const fill = Math.min(bytes.length, headBudget - this.head.length);
     if (fill) this.head = Buffer.concat([this.head, bytes.subarray(0, fill)]);

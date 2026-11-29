@@ -49,7 +49,7 @@ impl State {
     fn push(state: &Arc<Mutex<Self>>, id: u64, bytes: &[u8]) {
         let notify = {
             let mut state = state.lock().unwrap();
-            let notify = state.pending.is_empty();
+            let notify = state.pending.original_bytes == 0;
             let available = MAX_LOG_BYTES - state.log_bytes;
             let to_write = bytes.len().min(available);
             if let Some(log) = &mut state.log {
@@ -138,13 +138,13 @@ impl Session {
 
     fn poll(&self) -> Value {
         let mut state = self.state.lock().unwrap();
-        let pending = std::mem::take(&mut state.pending);
+        let pending = state.pending.take();
         let tail: Vec<u8> = pending.tail.into_iter().collect();
         json!({
             "head": STANDARD.encode(&pending.head),
             "tail": STANDARD.encode(&tail),
             "omitted_bytes": pending.omitted_bytes,
-            "original_bytes": pending.head.len() + tail.len() + pending.omitted_bytes,
+            "original_bytes": pending.original_bytes,
             "exit_code": state.exit_code,
             "failure": state.failure,
             "output_closed": state.readers == 0,
@@ -217,6 +217,7 @@ fn spawn(
         cwd.display()
     );
     let state = Arc::new(Mutex::new(State {
+        pending: output::Output::new(!tty),
         log: Some(File::create(log_dir.join(format!("{id}.log")))?),
         readers: if tty { 1 } else { 2 },
         ..State::default()
@@ -254,6 +255,8 @@ fn spawn(
         command.cwd(cwd);
         command.env("TERM", "dumb");
         command.env("NO_COLOR", "1");
+        command.env("PAGER", "cat");
+        command.env("GIT_PAGER", "cat");
         let mut child = pair.slave.spawn_command(command)?;
         #[cfg(windows)]
         let job = {
@@ -373,7 +376,9 @@ fn spawn(
         command
             .current_dir(cwd)
             .env("TERM", "dumb")
-            .env("NO_COLOR", "1");
+            .env("NO_COLOR", "1")
+            .env("PAGER", "cat")
+            .env("GIT_PAGER", "cat");
         command
             .stdin(Stdio::null())
             .stdout(Stdio::piped())

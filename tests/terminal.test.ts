@@ -189,6 +189,69 @@ test("line redraws keep the latest update and preserve real newlines", () => {
   assert.equal(positioned.text, "before\nprogress 100%\ndone");
 });
 
+test("progress redraws fit the output budget before head/tail truncation", () => {
+  const raw = Buffer.from(Array.from({ length: 2000 }, (_, i) =>
+    `\rDownloading ${i + 1}/2000 [${Math.floor((i + 1) / 20)}%]`).join("") + "\nDONE\n");
+  const expected = "Downloading 2000/2000 [100%]\nDONE\n";
+  assert.ok(raw.length > 32_000);
+  for (const budget of [32_000, Buffer.byteLength(expected)]) {
+    const output = new OutputBuffer(budget);
+    for (let i = 0; i < raw.length; i += 97) output.append(raw.subarray(i, i + 97));
+    assert.equal(output.text, expected);
+    assert.equal(output.truncated, false);
+    assert.equal(output.retainedBytes, Buffer.byteLength(expected));
+  }
+});
+
+test("a split CRLF preserves the line and a redraw respects VT row moves", () => {
+  const output = new OutputBuffer(128);
+  output.append(Buffer.from("first\r"));
+  assert.equal(output.text, "first");
+  output.append(Buffer.from("\nsecond\r"));
+  assert.equal(output.text, "first\nsecond");
+  output.append(Buffer.from("\x1b[2;"));
+  output.append(Buffer.from("1Hthird\rupdated"));
+  assert.equal(output.text, "first\nsecond\nupdated");
+  output.append(Buffer.from("\rworking".repeat(2000) + "\rlatest"));
+  assert.equal(output.text, "first\nsecond\nlatest");
+  assert.equal(output.truncated, false);
+});
+
+test("UTF-8 redraws preserve a split C1 title sequence", () => {
+  const output = new OutputBuffer(32);
+  const raw = Buffer.from("\t20 °C\r".repeat(40) + "\t21 °C\r\u009dtitle\u009c");
+  for (const byte of raw) output.append(Buffer.of(byte));
+  assert.equal(output.text, "\t21 °C");
+  assert.equal(output.truncated, false);
+});
+
+test("pipe and TTY commands use noninteractive pagers", async t => {
+  const runtime = new TerminalRuntime();
+  t.after(() => runtime.dispose());
+  for (const tty of [false, true]) {
+    const result = await runtime.exec({ cwd, tty, yield_time_ms: 10_000, cmd: node("console.log(process.env.PAGER, process.env.GIT_PAGER)") });
+    assert.equal(result.exit_code, 0);
+    assert.equal(result.output.trim(), "cat cat");
+  }
+});
+
+test("Windows defaults PYTHONUTF8 to 1 and honors an explicit 0", { skip: !windows }, async t => {
+  const previous = process.env.PYTHONUTF8;
+  t.after(() => {
+    if (previous === undefined) delete process.env.PYTHONUTF8;
+    else process.env.PYTHONUTF8 = previous;
+  });
+  for (const value of [undefined, "0"]) {
+    if (value === undefined) delete process.env.PYTHONUTF8;
+    else process.env.PYTHONUTF8 = value;
+    const runtime = new TerminalRuntime();
+    t.after(() => runtime.dispose());
+    const result = await runtime.exec({ cwd, cmd: "$env:PYTHONUTF8" });
+    assert.equal(result.exit_code, 0);
+    assert.equal(result.output.trim(), value ?? "1");
+  }
+});
+
 test("PowerShell 7, Unicode/quoted cwd, stderr and exit codes", { skip: !windows }, async () => {
   const runtime = new TerminalRuntime();
   try {
@@ -679,6 +742,26 @@ test("Ctrl+C after exit collects unread output without claiming an interrupt", a
       assert.equal(repeated.interrupt_sent, undefined);
     }
   } finally { await runtime.dispose(); }
+});
+
+test("pipe redraws count raw bytes and retain the raw log on truncation", async t => {
+  const runtime = new TerminalRuntime();
+  t.after(() => runtime.dispose());
+  const raw = Buffer.from("\rworking".repeat(140_000) + "\rcomplete\r\nDONE\n");
+  await writeFile(join(cwd, "progress.bin"), raw);
+  const cmd = shell("$b=[IO.File]::ReadAllBytes('progress.bin'); [Console]::OpenStandardOutput().Write($b,0,$b.Length)", "cat progress.bin");
+  const result = await runtime.exec({ cwd, cmd });
+  assert.equal(result.exit_code, 0);
+  assert.equal(result.output, "complete\nDONE\n");
+  assert.equal(result.original_token_count, Math.ceil(raw.length / 4));
+  assert.equal(result.truncated, undefined);
+  assert.equal(result.full_output_path, undefined);
+
+  const clipped = await runtime.exec({ cwd, cmd, max_output_tokens: 1 });
+  assert.equal(clipped.truncated, true);
+  assert.ok(clipped.full_output_path);
+  t.after(() => rm(dirname(clipped.full_output_path!), { recursive: true, force: true }));
+  assert.ok((await readFile(clipped.full_output_path)).equals(raw));
 });
 
 test("unread flood is bounded and referenced evidence survives shutdown", async () => {
