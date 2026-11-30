@@ -141,7 +141,7 @@ test("large exec_command scripts match direct shell exit codes on pipes and TTYs
     for (const tty of [false, true]) {
       const result = (await run("exec_command", { cmd: padding + cmd, tty, yield_time_ms: 10_000 })).structuredContent as TerminalOutput;
       assert.equal(result.exit_code, direct.status, `tty=${tty}, ${cmd}: ${result.output}`);
-      if (marker) assert.ok(direct.stdout.includes(marker) && result.output.includes(marker), cmd);
+      if (marker) assert.ok(result.output.includes(marker), `tty=${tty}, ${cmd}: ${result.output}`);
     }
   }
 });
