@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.1.5] - 2026-11-30
+
+- **Clean extension display label**: Added a root `index.ts` re-export and updated `pi.extensions` to `["./index.ts"]` so Pi's startup header lists `pi-prime` instead of `pi-prime:src`.
+- **Terminal `close()` exit-event race fix**: Keep explicitly terminated sessions marked as closed (`exitCode = null`) even when a killed child's exit event arrives ahead of the native `close` reply.
+- **Faster CI and test suite**: Added `node_modules` and Cargo dependency caching in CI/Release workflows and split the monolithic terminal test suite into four parallel test files with concurrent shell cases.
+
 ## [0.1.4] - 2026-11-30
 
 - **Large `exec_command` script support**: Automatically spill oversized commands (above 8 KiB on Windows / 64 KiB on Unix) to per-session script files inside the terminal artifact directory (bypassing Win32's 32 KiB `CreateProcessW` limit and Unix `MAX_ARG_STRLEN`), preserving PowerShell `-Command` exit-code parity and cleaning up temporary scripts on exit, close, spawn failure, and bridge shutdown.
