@@ -107,15 +107,79 @@ test("the native bridge reports malformed requests and keeps polling the same li
     '{"id":2,"op":"write","session_id":42,"chars":"\\ud800"}',
     "not JSON",
     '{"id":3,"op":"poll","session_id":42}',
+    JSON.stringify({ id: 4, op: "中😀".repeat(20_000) }),
   ].join("\n");
   const bridge = spawnSync(resolveBinaryPath(), [shellPath(), cwd], { input, encoding: "utf8", timeout: 10000 });
   assert.equal(bridge.status, 0, bridge.stderr);
   const replies = bridge.stdout.trimEnd().split("\n").map(line => JSON.parse(line)).filter(reply => "id" in reply);
-  assert.deepEqual(replies.map(reply => reply.id), [1, 2, 3]);
+  assert.deepEqual(replies.map(reply => reply.id), [1, 2, 3, 4]);
   assert.equal(replies[0].result, null);
   assert.match(replies[1].error, /escape|surrogate/i);
   assert.equal(replies[2].result.exit_code, null);
+  assert.ok(Array.from(replies[3].error).length <= 2048);
+  assert.match(replies[3].error, /unknown variant.*\.\.\..*expected/s);
   assert.match(bridge.stderr, /Invalid terminal request/);
+});
+
+test("large exec_command scripts match direct shell exit codes on pipes and TTYs", async t => {
+  const run = terminalTools(t);
+  const missing = shell("Get-Item -LiteralPath './absent-script-fixture'", "false");
+  const nativeFailure = shell("cmd.exe /d /c exit 7", "bash -c 'exit 7'");
+  const cases: [string, number, string?][] = [
+    ["exit 0", 0], ["exit 42", 42], [`${missing}; exit 0`, 0],
+    [nativeFailure, windows ? 1 : 7], [nativeFailure + shell("; exit $LASTEXITCODE", "; exit $?"), 7],
+    ["if (", windows ? 1 : 2], [shell("throw 'failure'", "exit 1"), 1],
+    [missing, 1], [missing + shell("; 'recovered'", "; echo recovered"), 0, "recovered"],
+    [`${nativeFailure} # trailing comment`, windows ? 1 : 7],
+    [shell("@'\n中文 😀\n'@", "cat <<'TEXT'\n中文 😀\nTEXT"), 0, "中文 😀"],
+  ];
+  const padding = "#" + '"'.repeat(140 * 1024) + "\n";
+  for (const [cmd, expected, marker] of cases) {
+    const args = windows ? ["-NoLogo", "-NoProfile", "-NonInteractive", "-Command"] : ["--noprofile", "--norc", "-c"];
+    const direct = spawnSync(shellPath(), [...args, cmd], { cwd, encoding: "utf8", windowsHide: true });
+    assert.equal(direct.status, expected, cmd);
+    for (const tty of [false, true]) {
+      const result = (await run("exec_command", { cmd: padding + cmd, tty, yield_time_ms: 10_000 })).structuredContent as TerminalOutput;
+      assert.equal(result.exit_code, direct.status, `tty=${tty}, ${cmd}: ${result.output}`);
+      if (marker) assert.ok(direct.stdout.includes(marker) && result.output.includes(marker), cmd);
+    }
+  }
+});
+
+test("failed native spawns return a bounded error and leave the bridge usable", async t => {
+  const runtime = new TerminalRuntime();
+  t.after(() => runtime.dispose());
+  await assert.rejects(runtime.exec({ cmd: "exit 0", cwd: join(cwd, "中😀".repeat(8000) + "TAIL"), tty: true }), (err: Error) => {
+    assert.ok(Array.from(err.message).length <= 2048);
+    assert.match(err.message, /^workdir is not a directory: .*\.\.\..*TAIL$/s);
+    return true;
+  });
+  assert.equal((await runtime.exec({ cwd, cmd: "exit 0" })).exit_code, 0);
+});
+
+test("session scripts are removed on unpolled exit, close, and bridge cleanup while retained logs survive", async t => {
+  const runtime = new TerminalRuntime();
+  t.after(() => runtime.dispose());
+  const gate = join(cwd, "let-script-exit");
+  const prefix = "#" + "x".repeat(65_000) + "\n";
+  const cmd = prefix + node(`const timer=setInterval(()=>{if(require("fs").existsSync(${JSON.stringify(gate)})) clearInterval(timer)},20);console.log("READY")`);
+  const first = await start(runtime, cmd, false);
+  assert.ok(first.full_output_path);
+  const directory = dirname(first.full_output_path);
+  const path = (id: number) => join(directory, `${id}.${windows ? "ps1" : "sh"}`);
+  assert.equal(await readFile(path(first.session_id), "utf8"), cmd);
+  await writeFile(gate, "");
+  for (let i = 0; i < 100 && existsSync(path(first.session_id)); i++) await delay(25);
+  assert.equal(existsSync(path(first.session_id)), false);
+  const second = await start(runtime, prefix + node('console.log("READY"); setInterval(()=>{},1000)'), true);
+  assert.ok(existsSync(path(second.session_id)));
+  await runtime.close(second.session_id);
+  assert.equal(existsSync(path(second.session_id)), false);
+  for (const ext of ["ps1", "sh"]) await writeFile(join(directory, `42.${ext}`), "orphaned");
+  await runtime.dispose();
+  for (const ext of ["ps1", "sh"]) assert.equal(existsSync(join(directory, `42.${ext}`)), false);
+  assert.match(await readFile(first.full_output_path, "utf8"), /READY/);
+  await rm(directory, { recursive: true });
 });
 
 test("exec_command resolves file-tool workdir spellings in the launched shell", async t => {
@@ -651,6 +715,87 @@ test("TTY survives cancelled wait; native line endings and Unicode input are inc
     const spacing = await runtime.exec({ cwd, tty: true, yield_time_ms: 10_000, cmd: shell('[Console]::Write("`n`n  indented`n")', "printf '\\n\\n  indented\\n'") });
     assert.equal(spacing.output, "\n\n  indented\n");
   } finally { await runtime.dispose(); }
+});
+
+test("a backpressured TTY reports pending bytes and remains usable until a large write drains", { timeout: 30_000 }, async t => {
+  const run = terminalTools(t);
+  const gate = join(cwd, "start-stdin-reader");
+  // Place a four-byte UTF-8 character across each 1024-byte write boundary.
+  const chars = "xxx" + "中😀a".repeat(8191) + "xxxxx";
+  const size = Buffer.byteLength(chars);
+  const digest = crypto.createHash("sha256").update(chars).digest("hex");
+  const cmd = node(`
+    process.stdin.setRawMode(true);
+    const timer = setInterval(() => {
+      if (!require("fs").existsSync(${JSON.stringify(gate)})) return;
+      clearInterval(timer);
+      let bytes = 0;
+      const hash = require("crypto").createHash("sha256");
+      process.stdin.on("data", chunk => {
+        if (chunk.includes(33)) process.exit(0);
+        bytes += chunk.length;
+        hash.update(chunk);
+        if (bytes >= ${size}) console.log("READ=" + bytes + " " + hash.digest("hex"));
+      });
+    }, 20);
+    console.log("READY");
+  `);
+  const initial = (await run("exec_command", { cmd, tty: true })).structuredContent as TerminalOutput;
+  assert.match(initial.output, /READY/);
+  const session_id = initial.session_id;
+  assert.ok(session_id);
+  const write = await run("write_stdin", { session_id, chars, yield_time_ms: 0 });
+  let pending = (write.structuredContent as TerminalOutput).stdin_pending_bytes;
+  assert.ok(pending && pending <= size);
+  assert.ok(write.content.some(part => part.type === "text" && part.text.includes(`${pending} stdin bytes pending`)));
+  assert.equal(((await run("exec_command", { cmd: "exit 42" })).structuredContent as TerminalOutput).exit_code, 42);
+  await writeFile(gate, "");
+  let output = "";
+  const deadline = performance.now() + 20_000;
+  while (pending || !output.includes("READ=")) {
+    assert.ok(performance.now() < deadline, "the reader did not receive the queued input");
+    const poll = (await run("write_stdin", { session_id, yield_time_ms: 200 })).structuredContent as TerminalOutput;
+    assert.equal(poll.session_id, session_id);
+    assert.ok((poll.stdin_pending_bytes ?? 0) <= (pending ?? 0));
+    pending = poll.stdin_pending_bytes;
+    output += poll.output;
+  }
+  assert.ok(output.includes(`READ=${size} ${digest}`), output);
+  const end = (await run("write_stdin", { session_id, chars: "!", yield_time_ms: 5000 })).structuredContent as TerminalOutput;
+  assert.equal(end.exit_code, 0);
+  assert.equal(end.stdin_pending_bytes, undefined);
+});
+
+test("TTY waits respect the deadline and report pending input even if cancelled after enqueue", async t => {
+  const runtime = new TerminalRuntime();
+  t.after(() => runtime.dispose());
+  await runtime.ready;
+  let writing = false, shown = false;
+  let cancelOnWrite: AbortController | undefined;
+  Object.assign(runtime, { async request({ op }: { op: string }) {
+    if (op === "spawn") return;
+    if (op === "write") {
+      writing = true;
+      cancelOnWrite?.abort();
+      return true;
+    }
+    assert.equal(op, "poll");
+    const bytes = Buffer.from(writing && !shown ? "prompt" : "");
+    shown ||= writing;
+    return { head: bytes.toString("base64"), tail: "", original_bytes: bytes.length, omitted_bytes: 0,
+      pending_stdin_bytes: writing ? 1024 : 0, exit_code: null, output_closed: false, log_available: false, failure: null };
+  } });
+  const { session_id } = await runtime.exec({ cwd, cmd: "interactive", tty: true, yield_time_ms: 0 });
+  assert.ok(session_id);
+  const started = performance.now();
+  const result = await runtime.write({ session_id, chars: "x".repeat(1024) });
+  assert.ok(performance.now() - started >= 200, "the 100ms TTY quiet period cut short the 250ms write wait");
+  assert.equal(result.output, "prompt");
+  assert.equal(result.stdin_pending_bytes, 1024);
+  cancelOnWrite = new AbortController();
+  const cancelled = await runtime.write({ session_id, chars: "x", signal: cancelOnWrite.signal });
+  assert.equal(cancelled.cancelled, true);
+  assert.equal(cancelled.stdin_pending_bytes, 1024);
 });
 
 test("cancelled queued writer cannot unlock an active collector", async () => {
@@ -1305,6 +1450,8 @@ await tools.exec_command({cmd:${JSON.stringify(node('setTimeout(() => console.lo
       const route = selected === model ? /In codemode, use tools\.write_stdin\(\{session_id:(\d+)\}\)/ : /Call write_stdin\(\{session_id:(\d+)\}\)/;
       const sessionId = route.exec(summary)?.[1];
       assert.ok(sessionId, JSON.stringify(timed.content));
+      const closeRoute = selected === model ? "In codemode, use tools." : "Call ";
+      assert.ok(summary.includes(`${closeRoute}terminal_sessions({action:"close",session_id:${sessionId}})`), summary);
       assert.ok((await sessionsTool.execute("after-timeout", {})).content.some(item => item.type === "text" && item.text.includes(sessionId)));
       const poll = session.agent.state.tools.find(tool => tool.name === "write_stdin")!;
       const collected = await poll.execute("collect-timeout", { session_id: Number(sessionId), yield_time_ms: 5000 });

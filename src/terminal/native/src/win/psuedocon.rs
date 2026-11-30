@@ -199,12 +199,7 @@ impl PsuedoCon {
         };
         if res == 0 {
             let err = IoError::last_os_error();
-            let msg = format!(
-                "CreateProcessW `{:?}` in cwd `{:?}` failed: {}",
-                cmd_os,
-                cwd.as_ref().map(|c| OsString::from_wide(c)),
-                err
-            );
+            let msg = create_process_error(&cmd_os, cwd.as_deref(), &err);
             log::error!("{msg}");
             bail!("{msg}");
         }
@@ -225,6 +220,18 @@ impl PsuedoCon {
 
         Ok(WinChild::new(proc, job))
     }
+}
+
+fn create_process_error(cmd: &OsStr, cwd: Option<&[u16]>, error: &IoError) -> String {
+    let cmd = cmd.to_string_lossy();
+    let cwd = cwd
+        .map(String::from_utf16_lossy)
+        .unwrap_or_else(|| "<inherited>".into());
+    format!(
+        "CreateProcessW `{}` in cwd `{}` failed: {error}",
+        crate::bounded(cmd.trim_end_matches('\0'), 240),
+        crate::bounded(cwd.trim_end_matches('\0'), 240),
+    )
 }
 
 fn resolve_current_directory(cmd: &CommandBuilder) -> Option<Vec<u16>> {
@@ -360,4 +367,27 @@ fn append_quoted(arg: &OsStr, cmdline: &mut Vec<u16>) {
         i += 1;
     }
     cmdline.push('"' as u16);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn launch_error_bounds_command_and_strips_wide_terminators() {
+        let cmd = format!("HEAD{}TAIL\0", "中😀".repeat(5000));
+        let cwd: Vec<_> = "test dir\0".encode_utf16().collect();
+        let error = IoError::from_raw_os_error(206);
+        let message = create_process_error(OsStr::new(&cmd), Some(&cwd), &error);
+        let preview = message
+            .strip_prefix("CreateProcessW `")
+            .unwrap()
+            .strip_suffix(&format!("` in cwd `test dir` failed: {error}"))
+            .unwrap();
+        assert_eq!(preview.chars().count(), 240);
+        assert!(
+            preview.starts_with("HEAD") && preview.contains("...") && preview.ends_with("TAIL")
+        );
+        assert!(!message.contains('\0'));
+    }
 }

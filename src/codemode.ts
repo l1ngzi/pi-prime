@@ -62,6 +62,7 @@ function terminalBlock(output: TerminalOutput, theme: Theme, label?: string): st
 function isTerminalOutput(value: unknown): value is TerminalOutput {
 	return Check(terminalOutputSchema, value)
 		&& (value.session_id !== undefined) !== (value.exit_code !== undefined)
+		&& (value.stdin_pending_bytes === undefined || value.session_id !== undefined)
 		&& (value.termination_reason === undefined || value.exit_code !== undefined);
 }
 
@@ -175,7 +176,12 @@ const searchScope = `(index, knownNames, rank, identifier, parseQuery) => async 
 
 const outputScope = `return await (async (__piPrimeSerializeOutput, searchTools) => {
 	let storeChanged = false;
-	const store = (key, value) => { const result = globalThis.store(key, value); storeChanged = true; return result; };
+	const store = (key, value) => {
+		if (key === "__proto__") throw new Error('store() key "__proto__" is not supported.');
+		const result = globalThis.store(key, value);
+		storeChanged = true;
+		return result;
+	};
 	const image = value => {
 		if (value && typeof value === "object" && !("type" in value) && Array.isArray(value.content)) {
 			const blocks = value.content.filter(part => part && typeof part === "object" && part.type === "image");
@@ -251,8 +257,9 @@ function awaitPendingCalls(receipt: Receipt): Promise<void> {
 	});
 }
 
-function terminalNextStep(name: "write_stdin" | "terminal_sessions", args: string, direct: ReadonlySet<string>): string {
-	return direct.has(name) ? `Call ${name}(${args}).` : `In codemode, use tools.${name}(${args}).`;
+function terminalNextStep(name: "write_stdin" | "terminal_sessions", args: string, direct: ReadonlySet<string>, purpose = ""): string {
+	const call = direct.has(name) ? `Call ${name}` : `In codemode, use tools.${name}`;
+	return `${call}(${args})${purpose}.`;
 }
 
 function terminalOutput(name: string, result: { structuredContent?: unknown }): TerminalOutput | undefined {
@@ -315,7 +322,9 @@ function nestedOutcome(name: string, outcome: Pick<NestedOutcome, "result" | "is
 	if (terminal) {
 		if (terminal.session_id !== undefined) {
 			const state = terminal.cancelled ? "wait stopped; process may still be running" : "process still running";
-			return `${state}. ${terminalNextStep("write_stdin", `{session_id:${terminal.session_id}}`, direct)}${terminal.full_output_path ? ` ${terminal.log_truncated ? "Partial log" : "Full output"}: ${terminal.full_output_path}` : ""}`;
+			const poll = terminalNextStep("write_stdin", `{session_id:${terminal.session_id}}`, direct);
+			const close = terminal.cancelled ? " " + terminalNextStep("terminal_sessions", `{action:"close",session_id:${terminal.session_id}}`, direct, " if you no longer need this session") : "";
+			return `${state}. ${poll}${close}${terminal.full_output_path ? ` ${terminal.log_truncated ? "Partial log" : "Full output"}: ${terminal.full_output_path}` : ""}`;
 		}
 		if (terminal.exit_code === 0) return;
 		return `command ${terminal.termination_reason === "ctrl_c" ? "interrupted, " : ""}exited with code ${terminal.exit_code}${terminal.full_output_path ? `. Full output: ${terminal.full_output_path}` : ""}`;

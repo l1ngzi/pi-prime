@@ -1,13 +1,42 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdtemp, readFile, realpath, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, open, readFile, readdir, realpath, rm, utimes } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { dirname, isAbsolute, join, relative, sep } from "node:path";
+import { basename, dirname, isAbsolute, join, relative, sep } from "node:path";
 import { test } from "node:test";
 
 const artifactsUrl = new URL("../src/artifacts.ts", import.meta.url).href;
 const loader = import.meta.resolve("tsx");
 const content = "Retained output: 中文 😀\n";
+
+test("total-size GC evicts the oldest inactive directories and counts live terminal logs", async t => {
+	const root = await mkdtemp(join(tmpdir(), "pi-prime-artifacts-test-"));
+	t.after(() => rm(root, { recursive: true, force: true }));
+	async function seed(name: string, mib: number, days: number, childDays = days) {
+		const dir = join(root, name);
+		await mkdir(dir);
+		const path = join(dir, "retained.log");
+		const file = await open(path, "w");
+		try { await file.truncate(mib * 1024 * 1024); } finally { await file.close(); }
+		const age = (d: number) => new Date(Date.now() - d * 86_400_000);
+		await utimes(path, age(childDays), age(childDays));
+		await utimes(dir, age(days), age(days));
+	}
+	const live = `terminal-${process.pid}-active`;
+	await seed(live, 128, 15);
+	await seed("codemode-1-oldest", 70, 4);
+	await seed("codemode-1-second", 40, 3);
+	await seed("codemode-1-recent", 100, 6, 1);
+	const result = spawnSync(process.execPath, ["--import", loader, "--input-type=module", "-e", `
+		import { artifactDirectory } from ${JSON.stringify(artifactsUrl)};
+		import { utimesSync } from "node:fs";
+		const created = artifactDirectory("codemode");
+		utimesSync(created, 1, 1);
+		console.log(created);
+	`], { env: { ...process.env, PI_PRIME_ARTIFACTS_DIR: root }, encoding: "utf8", timeout: 15_000 });
+	assert.equal(result.status, 0, result.stderr || String(result.error));
+	assert.deepEqual((await readdir(root)).sort(), [live, "codemode-1-recent", basename(result.stdout.trim())].sort());
+});
 
 for (const location of ["default", "absolute", "relative"] as const) {
 	test(`${location} artifact root retains all tool output kinds at resolvable paths`, async () => {

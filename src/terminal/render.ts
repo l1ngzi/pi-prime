@@ -65,6 +65,7 @@ export function statusLine(output: TerminalOutput, theme: Theme): string {
   let line = status + theme.fg("dim", ` · ${seconds(output.wall_time_seconds)}`);
   if (output.interrupt_sent && !output.termination_reason) line += theme.fg("dim", " · Ctrl+C sent");
   if (output.cancelled) line += theme.fg("dim", " · wait cancelled");
+  if (output.stdin_pending_bytes) line += theme.fg("dim", ` · ${output.stdin_pending_bytes} stdin bytes pending`);
   if (output.truncated) line += theme.fg("dim", ` · truncated (~${(output.original_token_count / 1000).toFixed(1)}k tokens)`);
   if (output.full_output_path) line += theme.fg("dim", output.log_truncated ? " · partial log " : " · full log ") + theme.fg("muted", output.full_output_path);
   return line;
@@ -135,7 +136,7 @@ export const writeRenderers = {
   renderResult(result: AgentToolResult<unknown>, options: ToolRenderResultOptions, theme: Theme, context: Context): Component {
     const output = result.details;
     const input = context.args?.chars ?? "";
-    if (!input && !options.isPartial && !context.isError && isOutput(output) && output.session_id !== undefined && !output.output.trim() && !output.interrupt_sent && !output.cancelled && !output.truncated && !output.full_output_path) {
+    if (!input && !options.isPartial && !context.isError && isOutput(output) && output.session_id !== undefined && !output.output.trim() && !output.stdin_pending_bytes && !output.interrupt_sent && !output.cancelled && !output.truncated && !output.full_output_path) {
       context.state.call?.clear();
       return new Text(sessionTag(theme, output.session_id) + theme.fg("dim", ` ⋯ no new output · ${seconds(output.wall_time_seconds)} · running`), 1, 0);
     }

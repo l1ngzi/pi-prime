@@ -110,6 +110,8 @@ test("only ordinary empty polls collapse; cancellation and log paths remain visi
   view.updateResult(done({ session_id: 3 }));
   assert.deepEqual(view.render(80).map(stripVTControlCharacters).map(line => line.trimEnd()), ["", " #3 ⋯ no new output · 1.0s · running"]);
   assert.equal(background(view), undefined);
+  view.updateResult(done({ session_id: 3, stdin_pending_bytes: 1234 }));
+  assert.match(plain(view), /#3 running.*1234 stdin bytes pending/);
   const interrupt = component("write_stdin", { session_id: 3, interrupt: true });
   interrupt.updateResult(done({ session_id: 3, interrupt_sent: true }));
   assert.match(plain(interrupt), /Ctrl\+C sent/);

@@ -15,24 +15,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "72b3254f16251a8381aa12e40e3c4d2f0199f8c6508fbecb9d91f575e0fbb8c6"
 
 [[package]]
-name = "pi-prime-terminal"
-version = "0.1.3"
-dependencies = [
- "anyhow",
- "base64",
- "filedescriptor",
- "lazy_static",
- "libc",
- "log",
- "portable-pty",
- "serde",
- "serde_json",
- "shared_library",
- "tokio",
- "winapi",
-]
-
-[[package]]
 name = "bitflags"
 version = "1.3.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -140,6 +122,24 @@ dependencies = [
  "cfg-if",
  "cfg_aliases",
  "libc",
+]
+
+[[package]]
+name = "pi-prime-terminal"
+version = "0.1.4"
+dependencies = [
+ "anyhow",
+ "base64",
+ "filedescriptor",
+ "lazy_static",
+ "libc",
+ "log",
+ "portable-pty",
+ "serde",
+ "serde_json",
+ "shared_library",
+ "tokio",
+ "winapi",
 ]
 
 [[package]]

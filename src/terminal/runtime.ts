@@ -51,6 +51,7 @@ interface Poll {
   tail: string;
   omitted_bytes: number;
   original_bytes: number;
+  pending_stdin_bytes?: number;
   exit_code: number | null;
   failure: string | null;
   output_closed: boolean;
@@ -62,6 +63,7 @@ export type TerminalOutput = {
   wall_time_seconds: number;
   output: string;
   session_id?: number;
+  stdin_pending_bytes?: number;
   exit_code?: number;
   original_token_count: number;
   truncated?: boolean;
@@ -302,6 +304,7 @@ export class TerminalRuntime {
     const output = new OutputBuffer(Math.min(MAX_OUTPUT_BYTES, (maxTokens ?? DEFAULT_OUTPUT_TOKENS) * 4));
     const deadline = performance.now() + yieldMs;
     let quietDeadline: number | undefined;
+    let pendingStdinBytes = 0;
     let lastUpdate = -Infinity;
     let updatePending = false;
     let logAvailable = false;
@@ -318,6 +321,7 @@ export class TerminalRuntime {
         wall_time_seconds: Math.round((performance.now() - started) / 100) / 10,
         output: text,
         ...(exitCode === undefined ? { session_id: session.id } : { exit_code: exitCode }),
+        ...(exitCode === undefined && pendingStdinBytes > 0 ? { stdin_pending_bytes: pendingStdinBytes } : {}),
         original_token_count: Math.ceil(output.originalBytes / 4),
         ...(output.truncated ? { truncated: true } : {}),
         ...(session.keepLog && logAvailable ? { full_output_path: session.logPath } : {}),
@@ -328,7 +332,8 @@ export class TerminalRuntime {
       };
     };
     while (true) {
-      if (signal?.aborted) return result({ cancelled: true });
+      // Cancellation can arrive after the native TTY accepted input but before the first poll.
+      if (signal?.aborted && !session.tty) return result({ cancelled: true });
       if (this.sessions.get(session.id) !== session) return this.completedResult(session.id, started);
       // Subscribe before polling so an output notification cannot be lost
       // between draining the native buffer and starting the wait.
@@ -336,6 +341,8 @@ export class TerminalRuntime {
       const wait = this.wait(session, waitUntil - performance.now(), signal);
       try {
         const poll = await this.request<Poll>({ op: "poll", session_id: session.id });
+        const inputDrained = pendingStdinBytes > 0 && !poll.pending_stdin_bytes;
+        pendingStdinBytes = poll.pending_stdin_bytes ?? 0;
         logAvailable = poll.log_available;
         session.logTruncated ||= poll.log_truncated;
         const head = Buffer.from(poll.head, "base64");
@@ -364,7 +371,8 @@ export class TerminalRuntime {
         const now = performance.now();
         // Screen controls alone are not a prompt. Settle only visible TTY output;
         // an explicit yield window still collects slow or multi-burst responses.
-        if (settleOutput && poll.original_bytes > 0 && output.text.trim()) quietDeadline = now + 100;
+        if (pendingStdinBytes > 0) quietDeadline = undefined;
+        else if (settleOutput && (poll.original_bytes > 0 || inputDrained) && output.text.trim()) quietDeadline = now + 100;
         updatePending ||= poll.original_bytes > 0;
         if (update && updatePending && now - lastUpdate >= 100) {
           lastUpdate = now;
@@ -482,7 +490,7 @@ export class TerminalRuntime {
   private async finishLogs(): Promise<void> {
     for (const name of await readdir(this.outputDirectory)) {
       const path = join(this.outputDirectory, name);
-      if (/^\d+\.log$/.test(name) && !this.retainedLogs.has(path)) await rm(path, { force: true });
+      if (/^\d+\.(?:log|ps1|sh)$/.test(name) && !this.retainedLogs.has(path)) await rm(path, { force: true });
     }
     if (this.retainedLogs.size) {
       const now = new Date();

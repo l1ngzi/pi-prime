@@ -7,6 +7,7 @@ export const terminalOutputSchema = Type.Object({
   wall_time_seconds: Type.Number({ minimum: 0 }),
   output: Type.String(),
   session_id: Type.Optional(Type.Integer({ minimum: 1 })),
+  stdin_pending_bytes: Type.Optional(Type.Integer({ minimum: 1 })),
   exit_code: Type.Optional(Type.Integer()),
   original_token_count: Type.Integer({ minimum: 0 }),
   truncated: Type.Optional(Type.Boolean()),

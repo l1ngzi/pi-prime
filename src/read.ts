@@ -5,6 +5,9 @@ import { createReadToolDefinition, detectSupportedImageMimeTypeFromFile, DEFAULT
 import { Type } from "typebox";
 import { hasUtf16Bom } from "./file-contract.ts";
 
+const resizeOmission = "[Image omitted: could not be resized below the inline image size limit.]";
+const decodeOmission = "[Image omitted: file could not be decoded or processed as a valid image.]";
+
 export default function read(pi: ExtensionAPI): void {
 	const builtin = createReadToolDefinition(process.cwd());
 	pi.registerTool({
@@ -17,6 +20,7 @@ export default function read(pi: ExtensionAPI): void {
 		}),
 		async execute(id, args, signal, onUpdate, ctx) {
 			let bytes = 0, newlines = 0, last = -1, isTextFile = false;
+			let imageBytes = 0;
 			let hasUnscannedLines = false;
 			const line = args.offset ?? 1, endLine = line + (args.limit ?? Infinity);
 			const totalLines = () => newlines + Number(bytes > 0 && last !== 10);
@@ -53,7 +57,7 @@ export default function read(pi: ExtensionAPI): void {
 					if (isTextFile) {
 						scanText(path, buffer);
 						checkOffset();
-					}
+					} else imageBytes = buffer.length;
 					return buffer;
 				},
 				async *createReadStream(path) {
@@ -77,7 +81,16 @@ export default function read(pi: ExtensionAPI): void {
 				},
 			} });
 			const result = await tool.execute(id, args, signal, onUpdate, ctx);
-			if (!isTextFile) return result;
+			if (!isTextFile) {
+				const maxBytes = ctx.model?.inputLimits?.images?.resize?.maxBytes ?? 4.5 * 1024 * 1024;
+				if (Math.ceil(imageBytes / 3) * 4 >= maxBytes || result.content.some(part => part.type === "image")
+					|| !result.content.some(part => part.type === "text" && part.text.includes(resizeOmission))) return result;
+				return {
+					...result,
+					content: result.content.map(part => part.type === "text" ? { ...part, text: part.text.replace(resizeOmission, decodeOmission) } : part),
+					structuredContent: typeof result.structuredContent === "string" ? result.structuredContent.replace(resizeOmission, decodeOmission) : result.structuredContent,
+				};
+			}
 			if (!bytes) return { ...result, content: [{ type: "text", text: "[Empty file: 0 bytes]" }], structuredContent: "" };
 			const truncation = result.details?.truncation;
 			const shownLines = truncation?.firstLineExceedsLimit ? 1 : truncation?.outputLines ?? Math.min(args.limit ?? Infinity, totalLines() - line + 1);

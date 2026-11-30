@@ -98,10 +98,11 @@ test("ordinary text, line paging and images retain native read results", async t
 	const ctx = { cwd: directory, model: { id: "text-only", input: ["text"] } } as ExtensionToolContext;
 	const builtin = createReadToolDefinition(directory);
 	await writeFile(join(directory, "text.txt"), "first\r\nsecond\r\nthird\n");
-	await writeFile(join(directory, "image.png"), Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+j8l0AAAAASUVORK5CYII=", "base64"));
+	await writeFile(join(directory, "image.png"), Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGMQMgkDAAD4AJ3MaiF4AAAAAElFTkSuQmCC", "base64"));
 	for (const args of [{ path: "text.txt" }, { path: "image.png" }]) {
-		assert.deepEqual(await execute(args, ctx),
-			await builtin.execute("read-native", args, undefined, undefined, ctx));
+		const result = await execute(args, ctx);
+		assert.deepEqual(result, await builtin.execute("read-native", args, undefined, undefined, ctx));
+		if (args.path === "image.png") assert.ok(result.content.some(part => part.type === "image"));
 	}
 	// A valid 4096-pixel-wide grayscale PNG exceeds Pi's default resizing threshold.
 	const wide = "iVBORw0KGgoAAAANSUhEUgAAEAAAAAABCAAAAAB7SjSgAAAAGklEQVR4nO3BAQ0AAADCoPdPbQ8HFAAAAHBvEAEAAWmM9GMAAAAASUVORK5CYII=";
@@ -113,6 +114,23 @@ test("ordinary text, line paging and images retain native read results", async t
 	const aborted = AbortSignal.abort();
 	await assert.rejects(execute({ path: "text.txt" }, ctx, aborted), /aborted/i);
 	await assert.rejects(execute({ path: "missing.txt" }, ctx), /ENOENT/);
+});
+
+test("an undecodable PNG below the encoded byte limit reports a decode failure", async t => {
+	const cwd = await mkdtemp(join(tmpdir(), "pi-prime-read-"));
+	t.after(() => rm(cwd, { recursive: true, force: true }));
+	const path = join(cwd, "truncated.png");
+	// PNG signature and IHDR dimensions, without the rest of IHDR or any pixel data.
+	await writeFile(path, Buffer.from("89504e470d0a1a0a0000000d494844520000000100000001", "hex"));
+	for (const maxBytes of [undefined, 33, 32]) {
+		const model = { input: ["image"], inputLimits: maxBytes === undefined ? undefined : { images: { resize: { maxBytes } } } };
+		const result = await execute({ path }, { cwd, model } as ExtensionToolContext);
+		const message = maxBytes === 32 ? "[Image omitted: could not be resized below the inline image size limit.]"
+			: "[Image omitted: file could not be decoded or processed as a valid image.]";
+		const text = `Read image file [image/png]\n${message}`;
+		assert.deepEqual(result.content, [{ type: "text", text }]);
+		assert.equal(result.structuredContent, text);
+	}
 });
 
 test("read reports lossy UTF-8 only in returned lines and keeps binary output concise", async t => {

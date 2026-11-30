@@ -13,9 +13,11 @@ use portable_pty::PtySystem;
 use portable_pty::{CommandBuilder, MasterPty, PtySize};
 use serde::{Deserialize, de::IgnoredAny};
 use serde_json::{Deserializer, Value, json};
+use std::borrow::Cow;
 use std::collections::HashMap;
 #[cfg(windows)]
-use std::ffi::{OsStr, OsString};
+use std::ffi::OsStr;
+use std::ffi::OsString;
 use std::fs::File;
 #[cfg(windows)]
 use std::io::Read;
@@ -28,15 +30,102 @@ use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
 const MAX_LOG_BYTES: usize = 16 * 1024 * 1024;
+const MAX_ERROR_CHARS: usize = 2048;
+const SCRIPT_THRESHOLD: usize = if cfg!(windows) { 8_192 } else { 64_000 };
+
+fn bounded(text: &str, limit: usize) -> Cow<'_, str> {
+    if text.chars().nth(limit).is_none() {
+        return Cow::Borrowed(text);
+    }
+    let keep = limit - 3;
+    let head = text.char_indices().nth(keep.div_ceil(2)).unwrap().0;
+    let tail = text.char_indices().rev().nth(keep / 2 - 1).unwrap().0;
+    format!("{}...{}", &text[..head], &text[tail..]).into()
+}
 
 fn emit(value: Value) {
     let mut stdout = std::io::stdout().lock();
     let _ = writeln!(stdout, "{value}");
 }
 
+fn wake(id: u64) {
+    emit(json!({"event": "output", "session_id": id}));
+}
+
+#[derive(Default)]
+struct ScriptFile(Option<PathBuf>);
+
+impl ScriptFile {
+    fn remove(&mut self) {
+        // A closing session can race ReadAllText on Windows. Retry after child exit.
+        self.0.take_if(|path| match std::fs::remove_file(path) {
+            Ok(()) => true,
+            Err(error) => error.kind() == std::io::ErrorKind::NotFound,
+        });
+    }
+}
+
+impl Drop for ScriptFile {
+    fn drop(&mut self) {
+        self.remove();
+    }
+}
+
+fn powershell_script_command(path: &Path) -> Result<OsString> {
+    let mut escaped = String::new();
+    for ch in path.to_str().context("script path is not Unicode")?.chars() {
+        // PowerShell also recognizes typographic single quotes as delimiters.
+        if matches!(ch, '\'' | '\u{2018}'..='\u{201b}') {
+            escaped.push('\'');
+        }
+        escaped.push(ch);
+    }
+    // End trailing comments and evaluate $? inside the scriptblock on fallthrough.
+    Ok(format!(r#". ([scriptblock]::Create([System.IO.File]::ReadAllText('{escaped}') + "`n;exit ([int](-not `$?))"))"#).into())
+}
+
+fn shell_args(
+    log_dir: &Path,
+    id: u64,
+    cmd: &str,
+    tty: bool,
+) -> Result<(Vec<OsString>, ScriptFile)> {
+    let script = if cmd.len() > SCRIPT_THRESHOLD {
+        let extension = if cfg!(windows) { "ps1" } else { "sh" };
+        let path = std::path::absolute(log_dir.join(format!("{id}.{extension}")))?;
+        let mut file = File::create_new(&path)?;
+        let script = ScriptFile(Some(path));
+        file.write_all(cmd.as_bytes())?;
+        script
+    } else {
+        ScriptFile::default()
+    };
+    let mut args = Vec::new();
+    if cfg!(windows) {
+        args.extend(["-NoLogo", "-NoProfile"].map(OsString::from));
+        if !tty {
+            args.push("-NonInteractive".into());
+        }
+        args.push("-Command".into());
+        args.push(match &script.0 {
+            Some(path) => powershell_script_command(path)?,
+            None => cmd.into(),
+        });
+    } else {
+        args.extend(["--noprofile", "--norc"].map(OsString::from));
+        match &script.0 {
+            Some(path) => args.push(path.as_os_str().to_owned()),
+            None => args.extend(["-c", cmd].map(OsString::from)),
+        }
+    }
+    Ok((args, script))
+}
+
 #[derive(Default)]
 struct State {
     pending: output::Output,
+    pending_stdin_bytes: usize,
+    script: ScriptFile,
     log: Option<File>,
     log_bytes: usize,
     log_truncated: bool,
@@ -66,18 +155,19 @@ impl State {
             notify && !bytes.is_empty()
         };
         if notify {
-            emit(json!({"event": "output", "session_id": id}));
+            wake(id);
         }
     }
 
     fn reader_closed(state: &Arc<Mutex<Self>>, id: u64) {
         state.lock().unwrap().readers -= 1;
-        emit(json!({"event": "output", "session_id": id}));
+        wake(id);
     }
 
     fn exited(state: &Arc<Mutex<Self>>, id: u64, result: Result<i32>) {
         {
             let mut state = state.lock().unwrap();
+            state.script.remove();
             match result {
                 Ok(code) => state.exit_code = Some(code),
                 Err(error) => {
@@ -89,6 +179,35 @@ impl State {
         emit(
             json!({"event": "output", "session_id": id, "exit_code": state.lock().unwrap().exit_code}),
         );
+    }
+}
+
+struct StdinWriter {
+    rx: mpsc::Receiver<Vec<u8>>,
+    state: Arc<Mutex<State>>,
+    id: u64,
+}
+
+impl StdinWriter {
+    fn written(&self, bytes: usize) {
+        let drained = {
+            let mut state = self.state.lock().unwrap();
+            state.pending_stdin_bytes -= bytes;
+            state.pending_stdin_bytes == 0
+        };
+        if drained {
+            wake(self.id);
+        }
+    }
+}
+
+impl Drop for StdinWriter {
+    fn drop(&mut self) {
+        // Refuse new writes before discarding the unwritten bytes, including on task abort.
+        self.rx.close();
+        if std::mem::take(&mut self.state.lock().unwrap().pending_stdin_bytes) != 0 {
+            wake(self.id);
+        }
     }
 }
 
@@ -125,7 +244,15 @@ impl Session {
             bail!("process has already exited");
         }
         match &mut self.backend {
-            Backend::Tty(tty) => tty.writer.try_send(chars.as_bytes().to_vec())?,
+            Backend::Tty(tty) => {
+                let bytes = chars.as_bytes().to_vec();
+                let mut state = self.state.lock().unwrap();
+                state.pending_stdin_bytes += bytes.len();
+                if let Err(error) = tty.writer.try_send(bytes) {
+                    state.pending_stdin_bytes -= chars.len();
+                    return Err(error.into());
+                }
+            }
             Backend::Pipe(job) if chars == "\u{3}" => return Ok(job.terminate()?),
             Backend::Pipe(_) => {
                 bail!(
@@ -145,8 +272,9 @@ impl Session {
             "tail": STANDARD.encode(&tail),
             "omitted_bytes": pending.omitted_bytes,
             "original_bytes": pending.original_bytes,
+            "pending_stdin_bytes": state.pending_stdin_bytes,
             "exit_code": state.exit_code,
-            "failure": state.failure,
+            "failure": state.failure.as_deref().map(|err| bounded(err, MAX_ERROR_CHARS)),
             "output_closed": state.readers == 0,
             "log_available": state.log.is_some(),
             "log_truncated": state.log_truncated,
@@ -173,6 +301,7 @@ impl Session {
         for reader in self.readers.drain(..) {
             reader.abort();
         }
+        self.state.lock().unwrap().script.remove();
         Ok(json!({"termination_requested": termination_requested, "exit_code": exit_code}))
     }
 }
@@ -216,7 +345,9 @@ fn spawn(
         "workdir is not a directory: {}",
         cwd.display()
     );
+    let (args, script) = shell_args(log_dir, id, cmd, tty)?;
     let state = Arc::new(Mutex::new(State {
+        script,
         pending: output::Output::new(!tty),
         log: Some(File::create(log_dir.join(format!("{id}.log")))?),
         readers: if tty { 1 } else { 2 },
@@ -245,13 +376,10 @@ fn spawn(
         {
             command.arg("--conpty-utf8-exec");
             command.arg(shell);
-            command.args(["-NoLogo", "-NoProfile", "-Command", cmd]);
         }
         #[cfg(unix)]
-        {
-            command.args(["--noprofile", "--norc", "-c", cmd]);
-            command.env_remove("BASH_ENV");
-        }
+        command.env_remove("BASH_ENV");
+        command.args(&args);
         command.cwd(cwd);
         command.env("TERM", "dumb");
         command.env("NO_COLOR", "1");
@@ -270,17 +398,26 @@ fn spawn(
         let group = Arc::new(unix::ProcessGroup::new(
             child.process_id().context("missing PTY child pid")?,
         )?);
-        let (writer_tx, mut writer_rx) = mpsc::channel::<Vec<u8>>(128);
+        let (writer_tx, rx) = mpsc::channel(128);
+        let mut stdin = StdinWriter {
+            rx,
+            state: Arc::clone(&state),
+            id,
+        };
         #[cfg(windows)]
         let (reader, writer_task) = {
             let mut reader = pair.master.try_clone_reader()?;
             let mut writer = pair.master.take_writer()?;
             let writer_task = tokio::task::spawn_blocking(move || {
                 let mut normalizer = windows_input::WindowsTtyInputNormalizer::default();
-                while let Some(bytes) = writer_rx.blocking_recv() {
-                    let bytes = normalizer.normalize(&bytes);
-                    if writer.write_all(&bytes).is_err() || writer.flush().is_err() {
-                        break;
+                while let Some(bytes) = stdin.rx.blocking_recv() {
+                    for chunk in bytes.chunks(1024) {
+                        if writer.write_all(&normalizer.normalize(chunk)).is_err()
+                            || writer.flush().is_err()
+                        {
+                            return;
+                        }
+                        stdin.written(chunk.len());
                     }
                 }
             });
@@ -310,9 +447,12 @@ fn spawn(
             let reader = ChildStdout::from_std(fd.try_clone_to_owned()?.into())?;
             let mut writer = ChildStdin::from_std(fd.try_clone_to_owned()?.into())?;
             let writer_task = tokio::spawn(async move {
-                while let Some(bytes) = writer_rx.recv().await {
-                    if writer.write_all(&bytes).await.is_err() {
-                        break;
+                while let Some(bytes) = stdin.rx.recv().await {
+                    for chunk in bytes.chunks(4096) {
+                        if writer.write_all(chunk).await.is_err() {
+                            return;
+                        }
+                        stdin.written(chunk.len());
                     }
                 }
             });
@@ -354,26 +494,17 @@ fn spawn(
             let mut command = tokio::process::Command::new(
                 std::env::current_exe().context("missing current executable path")?,
             );
-            command.args([
-                OsStr::new("--conpty-utf8-exec"),
-                shell.as_os_str(),
-                OsStr::new("-NoLogo"),
-                OsStr::new("-NoProfile"),
-                OsStr::new("-NonInteractive"),
-                OsStr::new("-Command"),
-                OsStr::new(cmd),
-            ]);
+            command.arg("--conpty-utf8-exec").arg(shell);
             command
         };
         #[cfg(unix)]
         let mut command = {
             let mut command = tokio::process::Command::new(shell);
-            command
-                .args(["--noprofile", "--norc", "-c", cmd])
-                .env_remove("BASH_ENV");
+            command.env_remove("BASH_ENV");
             command
         };
         command
+            .args(&args)
             .current_dir(cwd)
             .env("TERM", "dumb")
             .env("NO_COLOR", "1")
@@ -587,10 +718,12 @@ async fn bridge_main() -> Result<()> {
         let request = match serde_json::from_str::<Request>(&line) {
             Ok(request) => request,
             Err(error) => {
+                let error = error.to_string();
                 if let Some(id) = request_id(&line) {
-                    emit(json!({"id": id, "error": error.to_string()}));
+                    emit(json!({"id": id, "error": bounded(&error, MAX_ERROR_CHARS)}));
                 } else {
-                    let _ = writeln!(std::io::stderr(), "Invalid terminal request: {error}");
+                    let message = format!("Invalid terminal request: {error}");
+                    let _ = writeln!(std::io::stderr(), "{}", bounded(&message, MAX_ERROR_CHARS));
                 }
                 continue;
             }
@@ -626,7 +759,9 @@ async fn bridge_main() -> Result<()> {
         })();
         match result {
             Ok(value) => emit(json!({"id": request.id, "result": value})),
-            Err(error) => emit(json!({"id": request.id, "error": format!("{error:#}")})),
+            Err(error) => emit(
+                json!({"id": request.id, "error": bounded(&format!("{error:#}"), MAX_ERROR_CHARS)}),
+            ),
         }
     }
     for session in sessions.values_mut() {
@@ -639,6 +774,86 @@ async fn bridge_main() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn error_bound_counts_unicode_characters() {
+        let short = "中😀".repeat(MAX_ERROR_CHARS / 2);
+        assert_eq!(bounded(&short, MAX_ERROR_CHARS), short);
+        let long = format!("HEAD{short}TAIL");
+        let preview = bounded(&long, MAX_ERROR_CHARS);
+        assert_eq!(preview.chars().count(), MAX_ERROR_CHARS);
+        assert!(
+            preview.starts_with("HEAD") && preview.contains("...") && preview.ends_with("TAIL")
+        );
+    }
+
+    #[tokio::test]
+    async fn only_oversized_commands_create_a_session_script() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!("pi-prime-script-'中’-{}", std::process::id()));
+        let mut cmd = "😀".repeat(SCRIPT_THRESHOLD / 4);
+        let (args, script) = shell_args(&dir, 1, &cmd, false)?;
+        assert!(script.0.is_none());
+        assert_eq!(args.last(), Some(&OsString::from(&cmd)));
+
+        std::fs::create_dir(&dir)?;
+        cmd.push('x');
+        let (args, script) = shell_args(&dir, 1, &cmd, false)?;
+        let path = dir.join(if cfg!(windows) { "1.ps1" } else { "1.sh" });
+        assert_eq!(std::fs::read_to_string(&path)?, cmd);
+        assert!(!args.contains(&OsString::from(&cmd)));
+        #[cfg(windows)]
+        assert!(args.last().unwrap().to_string_lossy().contains("''中'’"));
+        drop(script);
+        assert!(!path.exists());
+
+        for tty in [false, true] {
+            assert!(spawn(Path::new("invalid\0shell"), &dir, 1, &cmd, &dir, tty).is_err());
+            assert!(!path.exists(), "failed spawn retained the script");
+        }
+        std::fs::remove_file(dir.join("1.log"))?;
+        std::fs::remove_dir(dir)?;
+        Ok(())
+    }
+
+    #[test]
+    fn tty_stdin_counts_accepted_bytes_until_written_or_discarded() -> Result<()> {
+        let (writer, rx) = mpsc::channel(1);
+        let mut session = Session {
+            backend: Backend::Tty(Tty {
+                _master: portable_pty::native_pty_system()
+                    .openpty(PtySize::default())?
+                    .master,
+                writer,
+                #[cfg(windows)]
+                job: Arc::new(win::JobObject::create()?),
+                #[cfg(unix)]
+                group: Arc::new(unix::ProcessGroup::new(i32::MAX as u32)?),
+            }),
+            state: Arc::default(),
+            readers: vec![],
+        };
+        let mut stdin = StdinWriter {
+            rx,
+            state: Arc::clone(&session.state),
+            id: 1,
+        };
+        session.write("中😀\r\n")?;
+        assert!(session.write("queue full").is_err());
+        assert_eq!(session.poll()["pending_stdin_bytes"], 9);
+        assert_eq!(stdin.rx.try_recv()?, "中😀\r\n".as_bytes());
+        stdin.written(7);
+        session.write("x")?;
+        assert_eq!(session.poll()["pending_stdin_bytes"], 3);
+        stdin.written(2);
+        stdin.rx.try_recv()?;
+        stdin.written(1);
+        assert_eq!(session.poll()["pending_stdin_bytes"], 0);
+        session.write("discard")?;
+        drop(stdin);
+        assert!(session.write("closed").is_err());
+        assert_eq!(session.poll()["pending_stdin_bytes"], 0);
+        Ok(())
+    }
 
     #[test]
     fn recover_top_level_id_from_invalid_requests() {

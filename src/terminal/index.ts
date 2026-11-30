@@ -27,11 +27,13 @@ const closeNotes = {
 
 
 function result(output: TerminalOutput) {
-  const status = output.session_id !== undefined
+  let status = output.session_id !== undefined
     ? `${output.cancelled ? "Wait cancelled; session available" : "Running"} · session_id=${output.session_id}`
     : output.termination_reason === "ctrl_c" ? `Terminated (Ctrl+C) · exit ${output.exit_code}` : `Exit ${output.exit_code}`;
+  if (output.interrupt_sent && !output.termination_reason) status += " · Ctrl+C sent";
+  if (output.stdin_pending_bytes) status += ` · ${output.stdin_pending_bytes} stdin bytes pending`;
   const text = [
-    `${status}${output.interrupt_sent && !output.termination_reason ? " · Ctrl+C sent" : ""}`,
+    status,
     output.truncated ? `Output truncated (~${output.original_token_count} tokens).` : "",
     output.full_output_path ? `${output.log_truncated ? "Partial log" : "Full output"}: ${output.full_output_path}` : "",
     output.output,

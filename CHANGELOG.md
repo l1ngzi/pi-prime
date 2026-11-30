@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.1.4] - 2026-11-30
+
+- **Large `exec_command` script support**: Automatically spill oversized commands (above 8 KiB on Windows / 64 KiB on Unix) to per-session script files inside the terminal artifact directory (bypassing Win32's 32 KiB `CreateProcessW` limit and Unix `MAX_ARG_STRLEN`), preserving PowerShell `-Command` exit-code parity and cleaning up temporary scripts on exit, close, spawn failure, and bridge shutdown.
+- **Bounded native launch & bridge errors**: Truncate long command previews and strip trailing NULs / `Some(...)` Debug wrappers in Windows ConPTY `CreateProcessW` errors, and cap all native bridge error replies at 2,048 Unicode characters.
+- **TTY stdin backpressure visibility**: Track `pending_stdin_bytes` in the native PTY writer across chunked writes, suppress premature TTY quiet-settle while input is still draining, and surface optional `stdin_pending_bytes` in `TerminalOutput`, tool status lines, and TUI cards.
+- **Corrupt image diagnostics in `read`**: Distinguish undecodable/truncated small images from inline size-limit failures instead of misreporting them as resize-limit omissions.
+- **Codemode & artifact hardening**: Explicitly reject unsupported `store("__proto__", ...)` keys in `codemode` rather than letting upstream serialization silently drop them across turns, include `terminal_sessions({action:"close", ...})` recovery guidance on cancelled terminal waits, and enforce a 256 MiB total-size cap (evicting oldest inactive directories) in `src/artifacts.ts`.
+
 ## [0.1.3] - 2026-11-30
 
 - **Terminal bridge isolation**: Reject unpaired UTF-16 surrogates in `exec_command` (`cmd`, `cwd`) and `write_stdin` (`chars`) before sending JSON to the native helper, and make the Rust bridge report malformed stdin requests per-request without terminating unrelated live sessions.

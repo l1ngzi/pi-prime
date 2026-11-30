@@ -126,6 +126,8 @@ test("terminal-like JSON keeps invalid states and extra metadata intact", () => 
     { ...result, exit_code: "0" },
     JSON.parse(out({ session_id: 0 })),
     { ...result, session_id: 3 },
+    { ...result, stdin_pending_bytes: 1 },
+    JSON.parse(out({ session_id: 3, stdin_pending_bytes: 0 })),
     [{ status: "fulfilled", value: result, metadata: "keep me" }],
     [{ status: "rejected", reason: { message: "failed" }, metadata: "keep me" }],
     [{ status: "rejected", reason: { message: "failed", code: 123 } }],
@@ -292,6 +294,7 @@ test("terminal session snapshots clear running hints for exited and evicted sess
     const report = result.content.filter(part => part.type === "text").map(part => part.text).join("\n");
     assert.match(report, /process still running\..*session_id:3/);
     assert.doesNotMatch(report, /session_id:[12]\b/);
+    assert.doesNotMatch(report, /terminal_sessions\(\{action:"close",session_id:3\}\)/);
   }
 });
 
@@ -458,6 +461,10 @@ test("script failures preserve file effects and prior store values; missing look
   };
   const text = (result: Pick<AgentToolResult<unknown>, "content">) => result.content.filter(c => c.type === "text").map(c => c.text).join("\n");
   assert.ok(!(await run('store("checkpoint", "before");')).isError);
+  const unsupported = await run('store("__proto__", { value: 1 });');
+  assert.equal(unsupported.isError, true);
+  assert.match(text(unsupported), /store\(\) key "__proto__" is not supported\./);
+  assert.doesNotMatch(text(unsupported), /Store changes from this script were not saved/);
   const path = join(directory, "effect.txt");
   const failed = await run(`await tools.write({path:${JSON.stringify(path)},content:"written"});
 store("checkpoint", "after"); store("path", ${JSON.stringify(path)});
@@ -567,6 +574,7 @@ throw new Error("sibling failed");` });
   assert.match(report, /slow_write \[[^\]]+\] \(ok\)/, report);
   assert.doesNotMatch(report, /Tool calls made before the failure/);
   assert.match(report, /wait stopped; process may still be running\. .*write_stdin\(\{session_id:4242\}\)/, report);
+  assert.match(report, /In codemode, use tools\.terminal_sessions\(\{action:"close",session_id:4242\}\) if you no longer need this session\./);
   assert.match(report, /the command did not start/, report);
   const finished = await script.execute("successful-unawaited", { code: `tools.exec_command({cmd:"queued"});
 tools.slow_write({hang:false});
