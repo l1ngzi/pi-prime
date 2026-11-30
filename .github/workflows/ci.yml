@@ -39,11 +39,15 @@ jobs:
       - name: Run Rust tests
         run: cargo test --locked --manifest-path src/terminal/native/Cargo.toml
 
+      - name: Hash locked dependencies
+        id: deps-hash
+        run: node -e "const fs = require('node:fs'), crypto = require('node:crypto'); const lock = JSON.parse(fs.readFileSync('package-lock.json', 'utf8')); const { '': root = {}, ...deps } = lock.packages ?? {}; const { version: _, ...rootMeta } = root; fs.appendFileSync(process.env.GITHUB_OUTPUT, 'hash=' + crypto.createHash('sha256').update(JSON.stringify({ rootMeta, deps })).digest('hex') + String.fromCharCode(10));"
+
       - uses: actions/cache@v4
         id: node-modules-cache
         with:
           path: node_modules
-          key: node-modules-${{ runner.os }}-node22-${{ hashFiles('package-lock.json') }}
+          key: node-modules-${{ runner.os }}-node22-${{ steps.deps-hash.outputs.hash }}
 
       - name: Install Node devDependencies
         if: steps.node-modules-cache.outputs.cache-hit != 'true'
