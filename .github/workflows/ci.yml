@@ -41,7 +41,8 @@ jobs:
 
       - name: Hash locked dependencies
         id: deps-hash
-        run: node -e "const fs = require('node:fs'), crypto = require('node:crypto'); const lock = JSON.parse(fs.readFileSync('package-lock.json', 'utf8')); const { '': root = {}, ...deps } = lock.packages ?? {}; const { version: _, ...rootMeta } = root; fs.appendFileSync(process.env.GITHUB_OUTPUT, 'hash=' + crypto.createHash('sha256').update(JSON.stringify({ rootMeta, deps })).digest('hex') + String.fromCharCode(10));"
+        run: |
+          node -e "const fs = require('node:fs'), crypto = require('node:crypto'); const lock = JSON.parse(fs.readFileSync('package-lock.json', 'utf8')); const { '': root = {}, ...deps } = lock.packages ?? {}; const { version: _, ...rootMeta } = root; fs.appendFileSync(process.env.GITHUB_OUTPUT, 'hash=' + crypto.createHash('sha256').update(JSON.stringify({ rootMeta, deps })).digest('hex') + String.fromCharCode(10));"
 
       - uses: actions/cache@v4
         id: node-modules-cache
