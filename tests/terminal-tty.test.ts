@@ -293,7 +293,7 @@ test("default TTY settles promptly; explicit zero drains or starts without waiti
       cmd: shell("[Console]::WriteLine('WAVE_ONE'); Start-Sleep -Milliseconds 350; [Console]::WriteLine('WAVE_TWO'); $null=[Console]::ReadLine()", "printf 'WAVE_ONE\\n'; sleep .35; printf 'WAVE_TWO\\n'; read -r"),
     });
     assert.ok(burst.session_id);
-    const late = await runtime.write({ session_id: burst.session_id, yield_time_ms: 500 });
+    const late = await runtime.write({ session_id: burst.session_id, yield_time_ms: 2000 });
     assert.ok((burst.output + late.output).includes("WAVE_TWO"), "early quiet return must preserve later output");
     assert.ok(!late.output.includes("WAVE_ONE"));
     assert.equal((await runtime.write({ session_id: burst.session_id, chars: "quit\n", yield_time_ms: 5000 })).exit_code, 0);

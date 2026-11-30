@@ -476,7 +476,8 @@ export class TerminalRuntime {
     const outcome = await this.request<{ termination_requested: boolean; exit_code: number | null } | null>({ op: "close", session_id: id });
     const session = this.sessions.get(id);
     if (!session) return "already_closed";
-    const exitCode = outcome?.exit_code ?? session.exitCode;
+    // A killed child's exit event can arrive before the close reply; explicit termination stays closed.
+    const exitCode = outcome?.termination_requested ? null : outcome?.exit_code ?? session.exitCode;
     this.completed.set(id, { exitCode, terminationReason: session.terminationReason,
       ...(session.keepLog ? { fullOutputPath: session.logPath, logTruncated: session.logTruncated } : {}) });
     if (this.completed.size > MAX_SESSIONS) this.completed.delete(this.completed.keys().next().value!);
