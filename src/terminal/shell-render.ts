@@ -565,7 +565,7 @@ export async function filterProcess(
   return new Promise((resolve, reject) => {
     const child = spawn(binary, args, {
       cwd,
-      stdio: "pipe",
+      stdio: [input ? "pipe" : "ignore", "pipe", "pipe"],
       windowsHide: true,
       signal,
       env: { ...process.env, NO_COLOR: "1", TERM: "dumb" },
@@ -573,21 +573,23 @@ export async function filterProcess(
     const stdout: Buffer[] = [];
     let bytes = 0,
       stderr = false;
-    child.stdout.on("data", (chunk: Buffer) => {
+    child.stdout!.on("data", (chunk: Buffer) => {
       bytes += chunk.length;
       if (bytes <= 32 * 1024 * 1024) stdout.push(chunk);
       else child.kill();
     });
-    child.stderr.on("data", () => {
+    child.stderr!.on("data", () => {
       stderr = true;
     });
     child.on("error", reject);
-    child.stdin.on("error", reject);
+    child.stdin?.on("error", (err: NodeJS.ErrnoException) => {
+      if (err.code !== "EPIPE") reject(err);
+    });
     child.on("close", (code) => {
       if (code === 0 && !stderr && bytes <= 32 * 1024 * 1024) resolve(Buffer.concat(stdout));
       else reject(new Error("Shell formatting failed"));
     });
-    child.stdin.end(input);
+    if (input) child.stdin!.end(input);
   });
 }
 
