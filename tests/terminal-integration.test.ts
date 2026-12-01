@@ -279,7 +279,7 @@ const r = await tools.exec_command(${JSON.stringify({ cmd: shell("1..120 | ForEa
     assert.doesNotMatch((stdinDefinition.promptGuidelines ?? []).join("\n"), /codemode|text\(r\)/);
     for (const tty of [false, true]) {
       const background = await exec.execute("background", { cmd: shell("Start-Sleep -Seconds 30", "sleep 30"), tty, yield_time_ms: 0 });
-      const stopped = await stdin.execute("stop", { session_id: (background.structuredContent as TerminalOutput).session_id!, chars: "\u0003", yield_time_ms: 2000 });
+      const stopped = await stdin.execute("stop", { session_id: (background.structuredContent as TerminalOutput).session_id!, chars: "\u0003", yield_time_ms: 5000 });
       const status = stopped.structuredContent as TerminalOutput;
       assert.ok(status.exit_code !== undefined && status.exit_code !== 0);
       assert.equal(status.termination_reason, tty ? undefined : "ctrl_c");

@@ -782,8 +782,10 @@ pub fn du(
 ) -> Result<Du> {
     let start = Instant::now();
     check_cancel(cancel)?;
-    // Preserve a symlink or junction at the root itself.
-    let absolute: std::path::PathBuf = std::path::absolute(path)?.components().collect();
+    // Preserve a symlink or junction at the root itself while expanding 8.3 short names.
+    let absolute: std::path::PathBuf = platform::long_path(&std::path::absolute(path)?)
+        .components()
+        .collect();
     #[cfg(windows)]
     if let Some(mut result) = super::win_service::du(&absolute, opts, cancel)? {
         result.path = path.to_string_lossy().into_owned();

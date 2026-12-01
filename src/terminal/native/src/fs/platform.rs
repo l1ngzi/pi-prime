@@ -159,7 +159,12 @@ pub fn scan_dir_entries(dir: &Path, need_metadata: bool) -> io::Result<Vec<DirEn
 }
 
 #[cfg(windows)]
-pub use windows::{entry_info, mtime_ns, ps_sort_key, scan_dir_entries, shell_culture};
+pub use windows::{entry_info, long_path, mtime_ns, ps_sort_key, scan_dir_entries, shell_culture};
+
+#[cfg(unix)]
+pub fn long_path(path: &Path) -> std::path::PathBuf {
+    path.to_path_buf()
+}
 
 #[cfg(unix)]
 pub fn ps_sort_key(name: &str) -> Vec<u8> {
@@ -295,6 +300,38 @@ mod windows {
         }
         units.push(0);
         Ok(units)
+    }
+
+    /// Expand Windows 8.3 short path segments (such as `RUNNER~1`) without resolving symlinks.
+    pub fn long_path(path: &Path) -> PathBuf {
+        let Ok(input) = wide(path) else {
+            return path.to_path_buf();
+        };
+        let added_verbatim = input.starts_with(&[92, 92, 63, 92])
+            && !path.as_os_str().encode_wide().take(4).eq([92, 92, 63, 92]);
+        let needed = unsafe { GetLongPathNameW(input.as_ptr(), null_mut(), 0) } as usize;
+        if needed == 0 {
+            return path.to_path_buf();
+        }
+        let mut buf = vec![0u16; needed];
+        let written =
+            unsafe { GetLongPathNameW(input.as_ptr(), buf.as_mut_ptr(), buf.len() as u32) }
+                as usize;
+        if written == 0 || written >= buf.len() {
+            return path.to_path_buf();
+        }
+        let mut slice = &buf[..written];
+        if added_verbatim {
+            if let Some(unc) = slice.strip_prefix(&[92, 92, 63, 92, 85, 78, 67, 92]) {
+                let mut restored = vec![92u16, 92];
+                restored.extend_from_slice(unc);
+                return PathBuf::from(OsString::from_wide(&restored));
+            }
+            if let Some(local) = slice.strip_prefix(&[92, 92, 63, 92]) {
+                slice = local;
+            }
+        }
+        PathBuf::from(OsString::from_wide(slice))
     }
 
     fn open(path: &Path, access: u32, flags: u32) -> io::Result<OwnedHandle> {

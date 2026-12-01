@@ -1,7 +1,7 @@
 import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { accessSync, constants, existsSync, statSync } from "node:fs";
-import { lstat, readdir, stat, writeFile } from "node:fs/promises";
+import { lstat, readdir, realpath, stat, writeFile } from "node:fs/promises";
 import { basename, delimiter, dirname, extname, join, matchesGlob, relative, resolve, sep } from "node:path";
 import type { FsRuntime } from "./fs-runtime.ts";
 import type { MeasureStats, ShellGrepOptions, TreeQueryEntry, TreeQueryOptions } from "./fs-types.ts";
@@ -398,20 +398,22 @@ async function tree(plan: ShellPlan, source: Extract<Source, { op: "tree" }>, st
             .map(scalar),
         );
       }
-    } else
+    } else {
+      const root = result.root || t.path;
       for (const e of result.entries) {
         if (source.style === "gci") {
           rows.push(
             source.names
-              ? scalar(e.rel_path ? e.rel_path.split("/").join(sep) : basename(t.path))
-              : fileRow(t.path, e),
+              ? scalar(e.rel_path ? e.rel_path.split("/").join(sep) : basename(root))
+              : fileRow(root, e),
           );
           continue;
         }
-        let value = source.absolute ? resolve(t.path, e.rel_path) : displayPath(t, e.rel_path, source.style);
+        let value = source.absolute ? resolve(root, e.rel_path) : displayPath(t, e.rel_path, source.style);
         if (source.style === "fd" && e.is_dir) value += sep;
         rows.push(scalar(value));
       }
+    }
   }
   let consumedMember = false;
   if (aggregate) {
@@ -880,11 +882,12 @@ async function outputRows(
       const files = stages[boundary].op === "sls" || stages[boundary].op === "rollup";
       const data = await render(rows, stages.slice(i, boundary), undefined, files);
       if (files) {
-        const inputs = new Map(rows.flatMap((r) => (r.kind === "entry" ? [[r.path, r] as const] : [])));
+        const key = (p: string) => (windows ? p.toLowerCase() : p);
+        const inputs = new Map(rows.flatMap((r) => (r.kind === "entry" ? [[key(r.path), r] as const] : [])));
         const names: unknown = JSON.parse(data);
         supported(Array.isArray(names));
         rows = names.map((path) => {
-          const row = inputs.get(path);
+          const row = typeof path === "string" ? inputs.get(key(path)) : undefined;
           supported(row);
           return row;
         });
@@ -934,6 +937,19 @@ export async function tryExecuteFastPath(
         !(await customIgnores(plan)),
     );
     for (const loc of plan.locations) supported((await stat(loc)).isDirectory());
+    if (windows) {
+      const expandShort = async (p: string) => {
+        if (!p.includes("~")) return p;
+        try {
+          if ((await lstat(p)).isSymbolicLink()) return p;
+          return await realpath(p);
+        } catch {
+          return p;
+        }
+      };
+      plan.cwd = await expandShort(plan.cwd);
+      for (const t of plan.targets) t.path = await expandShort(t.path);
+    }
     ctx.signal?.throwIfAborted();
     const stages = [...plan.stages];
     let rows: Row[],

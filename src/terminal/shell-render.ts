@@ -596,8 +596,10 @@ export async function filterProcess(
 // and numeric parameter slots; filenames, patterns and property labels are never code.
 const preamble = String.raw`
 $ErrorActionPreference='Stop'
+$u=[System.Text.UTF8Encoding]::new($false)
+[Console]::OutputEncoding=$u
 Import-Module Microsoft.PowerShell.Utility
-$d=ConvertFrom-Json -AsHashtable -InputObject ([Console]::In.ReadToEnd())
+$d=ConvertFrom-Json -AsHashtable -InputObject ([System.IO.StreamReader]::new([Console]::OpenStandardInput(),$u).ReadToEnd())
 function Rows {
   foreach($r in $d.rows){
     switch($r.kind){

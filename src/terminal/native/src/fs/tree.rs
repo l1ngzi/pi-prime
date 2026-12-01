@@ -713,7 +713,7 @@ pub fn tree_query(
     pool: &rayon::ThreadPool,
 ) -> Result<TreeQueryResult> {
     check_cancel(cancel)?;
-    let root = std::path::absolute(path)?;
+    let root = platform::long_path(&std::path::absolute(path)?);
     let info = platform::entry_info(&root)?;
     #[cfg(windows)]
     if !opts.respect_gitignore
