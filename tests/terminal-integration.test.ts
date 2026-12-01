@@ -278,8 +278,18 @@ const r = await tools.exec_command(${JSON.stringify({ cmd: shell("1..120 | ForEa
     const stdinDefinition = loader.getExtensions().extensions.flatMap(extension => [...extension.tools.values()]).find(tool => tool.definition.name === "write_stdin")!.definition;
     assert.doesNotMatch((stdinDefinition.promptGuidelines ?? []).join("\n"), /codemode|text\(r\)/);
     for (const tty of [false, true]) {
-      const background = await exec.execute("background", { cmd: shell("Start-Sleep -Seconds 30", "sleep 30"), tty, yield_time_ms: 0 });
-      const stopped = await stdin.execute("stop", { session_id: (background.structuredContent as TerminalOutput).session_id!, chars: "\u0003", yield_time_ms: 5000 });
+      const cmd = tty
+        ? shell("[Console]::WriteLine('READY'); Start-Sleep -Seconds 30", "printf 'READY\\n'; sleep 30")
+        : shell("Start-Sleep -Seconds 30", "sleep 30");
+      let started = (await exec.execute("background", { cmd, tty, yield_time_ms: tty ? 10_000 : 0 })).structuredContent as TerminalOutput;
+      if (tty) {
+        let seen = started.output;
+        while (started.session_id && !seen.includes("READY")) {
+          started = (await stdin.execute("ready", { session_id: started.session_id, yield_time_ms: 2000 })).structuredContent as TerminalOutput;
+          seen += started.output;
+        }
+      }
+      const stopped = await stdin.execute("stop", { session_id: started.session_id!, chars: "\u0003", yield_time_ms: 5000 });
       const status = stopped.structuredContent as TerminalOutput;
       assert.ok(status.exit_code !== undefined && status.exit_code !== 0);
       assert.equal(status.termination_reason, tty ? undefined : "ctrl_c");
