@@ -1,6 +1,7 @@
 import { contentText } from "@earendil-works/pi-ai";
-import { convertToLlm, sessionEntryToContextMessages, type ContextEditEntry, type ExtensionAPI, type ExtensionContext, type SessionEntry } from "@earendil-works/pi-coding-agent";
+import { convertToLlm, getLatestCompactionEntry, sessionEntryToContextMessages, type ContextEditEntry, type ExtensionAPI, type ExtensionContext, type SessionEntry } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
+import { savedConstraints } from "./constraint-memory.ts";
 import { toolResultText } from "./history-text.ts";
 
 // Session entry IDs already provide durable provenance. Reuse the branch log instead
@@ -47,14 +48,15 @@ function historyRows(entries: SessionEntry[]): HistoryRow[] {
 	});
 }
 
-function pageEntry(text: string, offset: number, header: string, entryId: string) {
+function pageEntry(text: string, offset: number, header: string, entryId?: string) {
 	// A code point starting just before the boundary spans it if it needs two code units.
 	const boundary = (index: number) => (text.codePointAt(index - 1) ?? 0) > 0xffff ? index - 1 : index;
 	offset = boundary(offset);
 	const end = boundary(Math.min(offset + 6000, text.length));
 	const nextOffset = end < text.length ? end : undefined;
-	const body = offset >= text.length ? `End of entry ${entryId} (${text.length} characters).`
-		: `${header} | chars ${offset}–${end} / ${text.length}\n${text.slice(offset, end)}${nextOffset !== undefined ? `\nContinue with entryId=${entryId}, offset=${nextOffset}.` : ""}`;
+	const args = entryId ? `entryId=${entryId}` : "constraints=true";
+	const body = offset >= text.length ? `End of ${entryId ? `entry ${entryId}` : header} (${text.length} characters).`
+		: `${header} | chars ${offset}–${end} / ${text.length}\n${text.slice(offset, end)}${nextOffset !== undefined ? `\nContinue with ${args}, offset=${nextOffset}.` : ""}`;
 	return { content: [{ type: "text" as const, text: body }], details: { entryId, nextOffset } };
 }
 
@@ -89,20 +91,29 @@ export default function sessionRecall(pi: ExtensionAPI): void {
 		exposure: "direct",
 		defaultActive: false,
 		promptGuidelines: ["Use session_recall to recover an earlier decision, correction, or exact wording omitted by compaction."],
-		description: "Recall this branch's history, including entries before compaction. Use {entryId} for visible text or {query, role?} to search. Later user corrections take precedence.",
+		description: "Recall this branch's history, including entries before compaction. Use {entryId} for visible text, {query, role?} to search, or {constraints:true} for the most recently saved user instructions. Later user corrections take precedence.",
 		parameters: Type.Object({
 			query: Type.Optional(Type.String({ description: "Space-separated words or quoted phrases. Any match can return an entry." })),
-			entryId: Type.Optional(Type.String({ description: "Exact ID from a citation or search result. Supply either entryId or query." })),
+			entryId: Type.Optional(Type.String({ description: "Exact ID from a citation or search result." })),
 			role: Type.Optional(Type.Enum(["user", "assistant", "toolResult", "custom", "compaction", "branch_summary"], { type: "string", description: "Filter query matches to one kind of entry." })),
-			offset: Type.Optional(Type.Integer({ minimum: 0, description: "Use the next offset shown in the previous response. Search offsets count entries and entry offsets count characters." })),
+			constraints: Type.Optional(Type.Boolean({ description: "Read the most recently saved user instructions on this branch." })),
+			offset: Type.Optional(Type.Integer({ minimum: 0, description: "Use the next offset shown in the previous response. Search offsets count entries. Other offsets count characters." })),
 		}, { additionalProperties: false }),
-		async execute(_id, { query, entryId, role, offset = 0 }, signal, _onUpdate, ctx) {
+		async execute(_id, { query, entryId, role, constraints, offset = 0 }, signal, _onUpdate, ctx) {
 			signal?.throwIfAborted();
-			if (entryId !== undefined && (query !== undefined || role !== undefined)) {
-				throw new Error("Use {entryId, offset?} or {query, role?, offset?}.");
+			if ((entryId !== undefined && (query !== undefined || role !== undefined))
+				|| (constraints && (entryId !== undefined || query !== undefined || role !== undefined))) {
+				throw new Error("Use {entryId, offset?}, {query, role?, offset?}, or {constraints:true, offset?}.");
 			}
 			if (entryId !== undefined && !entryId.trim()) throw new Error("Supply a cited or returned entryId.");
 			const branch = ctx.sessionManager.getBranch();
+			if (constraints) {
+				const saved = savedConstraints(branch);
+				const checkpoint = getLatestCompactionEntry(branch);
+				const text = saved.length ? saved.map(item => `- ${item}`).join("\n\n")
+					: `No separate user instructions were saved.${checkpoint ? ` Read the handoff with entryId=${checkpoint.id}.` : ""}`;
+				return pageEntry(text, offset, "Saved user instructions");
+			}
 			// Direct reads render only their target while retaining the branch's visibility edits.
 			const rows = historyRows(entryId ? branch.filter((entry) => entry.id === entryId || entry.type === "context_edit") : branch);
 			if (entryId) {

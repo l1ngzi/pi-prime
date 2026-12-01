@@ -53,7 +53,7 @@ pi install npm:pi-prime
 Or pin a GitHub release tag:
 
 ```bash
-pi install git:github.com/l1ngzi/pi-prime@v0.1.5
+pi install git:github.com/l1ngzi/pi-prime@v0.1.6
 ```
 
 Try once without modifying settings:
@@ -75,7 +75,7 @@ Installation downloads the prebuilt native terminal helper for your platform (`w
 - **Native Persistent Terminal (`exec_command`, `write_stdin`, `terminal_sessions`, `/terminal`)** — Backed by a small Rust helper using ConPTY + Job Objects on Windows (static CRT, UTF-8 console shim across non-UTF-8 locales) and PTY + process groups on Linux/macOS. Supports interactive TTYs, background jobs, `Ctrl+C` interrupts, and session survival across `/reload`. Defaults to an 8,000-token head/tail output budget with 16 MiB session logs. Falls back gracefully to Pi's built-in shell tools if the helper or shell is unavailable.
 - **Lossless File I/O (`read`, `edit`, `write`)** — Drop-in replacements with strict UTF-8 validation, UTF-16/NUL binary guards, exact-match editing that preserves mixed line endings and UTF-8 BOMs, Windows reserved-name checks, and image `autoResize` support.
 - **Adaptive Code Mode & Tool Search** — Seamlessly replaces Pi's built-in `codemode` and `tool-search`. Automatically routes GPT models to `codemode: only` and other models to direct native tools + optional `codemode`, adding line-mapped QuickJS diagnostics, compact schema validation errors, nested-call recovery logs, and compact terminal cards.
-- **Post-Compaction Session Recall (`session_recall`)** — Stays hidden until Pi's built-in compaction occurs, then activates automatically for BM25 branch search and UTF-16-safe paginated entry reads while honoring `context_edit` replacements.
+- **Lean Compaction & Constraint Memory** — A short handoff carries the goal, decisions and next action. User instructions are saved per branch and can be updated or retired when the user corrects them. After compaction, `session_recall({constraints:true})` reads the full list. Use `{entryId}` for cited evidence or `{query, role?}` for BM25 search. Paged reads respect `context_edit` and Unicode character boundaries.
 - **Provider & Environment Reliability** — Injects cgroup-aware CPU parallelism and memory limits into the system prompt; enables Anthropic inline tool support and bounded transient `402` reservation retries on OpenRouter Claude routes; wraps OpenRouter Gemini tool receipts to prevent partial JSON mangling.
 - **TUI Ergonomics** — Upgrades `/model` (`Ctrl+L`) with root global search, background catalog refresh, favorites (`Ctrl+D`), drag / `Alt+↑`/`↓` reordering, per-model thinking-level persistence (`→` then `↑`/`↓`), and quick default saving (`Ctrl+S`), stored in `~/.pi/agent/pi-prime-models.json`. Adds a live/final `≈ tok/s` footer status indicator.
 
@@ -92,11 +92,26 @@ Installation downloads the prebuilt native terminal helper for your platform (`w
 
 ## Configuration & Development
 
+### Lean compaction
+
+Pi's usual thresholds still decide when compaction runs. By default, pi-prime uses the active session model with `medium` thinking, adjusted to a level the model supports. For a dedicated compactor, we recommend the following optional configuration in `~/.pi/agent/pi-prime-compact.json`. Pi resolves credentials, headers and custom endpoints through its model registry.
+
+```json
+{
+  "provider": "openai",
+  "model": "gpt-6.2-sol",
+  "thinking": "medium"
+}
+```
+
+Set `provider` and `model` together. `thinking` accepts `off`, `minimal`, `low`, `medium`, `high`, `xhigh` or `max`. Optionally set `serviceTier` to a tier your provider supports, such as `"ultrafast"` or `"flex"`. For OpenRouter models, `openRouterRouting` accepts a provider routing object such as `{"zdr":true}`. Set `"enabled": false` to use Pi's native compactor. If configuration or generation fails, Pi uses native compaction and previously saved instructions remain available on the branch.
+
 <details>
 <summary>Environment variables (all optional)</summary>
 
 | Variable | Purpose |
 |---|---|
+| `PI_PRIME_COMPACT_CONFIG` | Path to an alternate lean compaction JSON configuration file. |
 | `PI_PRIME_ARTIFACTS_DIR` | Directory for terminal logs and codemode nested-call recovery reports. Defaults to `<tmpdir>/pi-prime-artifacts-<uid>` on Unix and `<tmpdir>/pi-prime-artifacts` on Windows. Inactive artifacts are reaped after 14 days. |
 | `PI_PRIME_TERMINAL_BIN` | Path to an existing `pi-prime-terminal` executable (skips native installation; fails if missing). |
 | `PI_PRIME_RELEASE_BASE_URL` | Custom HTTPS release mirror (or loopback HTTP for local tests) containing binaries and `SHA256SUMS.txt`. |

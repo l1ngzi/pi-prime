@@ -91,7 +91,7 @@ test('pi-prime registers core tools, replaces built-in codemode/tool-search with
     new Set(['session_recall', 'tool_search', 'codemode', 'read', 'edit', 'write', ...terminalTools]),
   );
   assert.equal(extension.toolRenderers.length, 1);
-  assert.equal(extension.handlers.get('session_before_compact'), undefined);
+  assert.equal(extension.handlers.get('session_before_compact')?.length, 1);
 
   const cwd = await mkdtemp(join(tmpdir(), 'pi-prime-loader-'));
   t.after(() => rm(cwd, { recursive: true, force: true }));

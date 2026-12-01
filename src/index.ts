@@ -9,6 +9,7 @@ import toolSearch from "./tool-search.ts";
 import openRouter from "./openrouter.ts";
 import toolResultContent from "./tool-result-content.ts";
 import sessionRecall from "./session-recall.ts";
+import compact from "./compact.ts";
 import terminal from "./terminal/index.ts";
 import executionResources from "./execution-resources.ts";
 
@@ -25,6 +26,7 @@ export default async function piPrime(pi: ExtensionAPI): Promise<void> {
 	});
 	modelSelector(pi);
 	sessionRecall(pi);
+	compact(pi);
 	await openRouter(pi).catch(error => {
 		console.warn("[pi-prime] OpenRouter transport enhancements could not initialize. Pi's provider remains available:", error);
 	});

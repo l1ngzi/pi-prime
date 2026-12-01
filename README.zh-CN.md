@@ -53,7 +53,7 @@ pi install npm:pi-prime
 或固定到 GitHub Release 标签：
 
 ```bash
-pi install git:github.com/l1ngzi/pi-prime@v0.1.5
+pi install git:github.com/l1ngzi/pi-prime@v0.1.6
 ```
 
 临时试用（不写入配置）：
@@ -75,7 +75,7 @@ pi -e npm:pi-prime
 - **原生持久终端（`exec_command`、`write_stdin`、`terminal_sessions`、`/terminal`）** — 底层由轻量 Rust 辅助进程驱动，Windows 使用 ConPTY + Job Objects（静态 CRT，并在非 UTF-8 系统区域下自动切齐 UTF-8 控制台），Linux/macOS 使用 PTY + 进程组。支持交互式 TTY、后台常驻任务、`Ctrl+C` 中断以及跨 `/reload` 保持会话存活；单次输出默认 8,000 token 首尾预算，单会话日志最高保留 16 MiB。若缺少 helper 或 shell，会自动保留 Pi 原生终端工具不中断使用。
 - **无损严格文件 I/O（`read`、`edit`、`write`）** — 原位替换原生文件工具：严格 UTF-8 校验、UTF-16/NUL 二进制拦截、拒绝模糊匹配以保留原有混合换行符与 UTF-8 BOM、Windows 保留设备名/路径安全校验，并完整兼容图片 `autoResize`。
 - **自适应 Code Mode 与 Tool Search** — 自动接管内置 `codemode` 与 `tool-search`，针对 GPT 系模型自动切换为 `codemode: only`（收敛工具调用轮次），其他模型保留原生直调工具 + 可选 `codemode`；提供源码行号映射的 QuickJS 报错诊断、紧凑参数校验提示、脚本中途失败时的嵌套调用结果恢复以及精简终端卡片渲染。
-- **压缩后会话召回（`session_recall`）** — 正常对话时保持隐藏不占上下文；触发 Pi 原生 compaction 后自动激活，支持对当前分支做 BM25 检索与 UTF-16 代理对安全的分页读取，并严格遵循 `context_edit` 替换结果。
+- **精简压缩与约束记忆** — 用一份简短的交接摘要保留目标、已做的决定和下一步。用户指令按分支保存，用户更正要求时可更新或撤销。压缩后用 `session_recall({constraints:true})` 分页读取完整指令，用 `{entryId}` 回看引用的原文，或用 `{query, role?}` 做 BM25 检索。分页遵循 `context_edit` 的替换结果和 Unicode 字符边界。
 - **上游协议与运行环境适配** — 向系统提示词注入 cgroup 感知的 CPU 并行度与内存上限；为 OpenRouter 上的 Claude 路由补全 Anthropic inline tools 支持及临时 `402` 额度退避重试；为 OpenRouter Gemini 路由保护工具回执文本不被上游误解析。
 - **TUI 交互升级** — 增强 `/model`（`Ctrl+L`），支持根目录全局模糊搜索、后台目录刷新、收藏（`Ctrl+D`）、拖拽或 `Alt+↑`/`↓` 排序、按模型持久化 thinking level（`→` 后 `↑`/`↓`）与 `Ctrl+S` 快速设为默认（配置保存在 `~/.pi/agent/pi-prime-models.json`）；底部状态栏新增实时与最终估算输出速率（`≈ tok/s`）。
 
@@ -92,11 +92,26 @@ pi -e npm:pi-prime
 
 ## 进阶配置与本地开发
 
+### 精简压缩
+
+压缩时机仍由 Pi 原有的阈值决定。默认使用当前会话模型，思考级别为 `medium`，并自动适配模型支持的级别。如需专用压缩模型，推荐将以下配置写入可选文件 `~/.pi/agent/pi-prime-compact.json`。凭据、请求头和自定义端点均由 Pi 的模型注册表处理。
+
+```json
+{
+  "provider": "openai",
+  "model": "gpt-6.2-sol",
+  "thinking": "medium"
+}
+```
+
+`provider` 和 `model` 需成对设置。`thinking` 支持 `off`、`minimal`、`low`、`medium`、`high`、`xhigh`、`max`。可选的 `serviceTier` 接受服务商支持的档位，例如 `"ultrafast"` 或 `"flex"`。使用 OpenRouter 模型时，可通过 `openRouterRouting` 传入路由配置，例如 `{"zdr":true}`。设置 `"enabled": false` 即可使用 Pi 原生压缩。配置或生成失败时也会回退到原生压缩，当前分支仍可读取此前保存的指令。
+
 <details>
 <summary>可选环境变量</summary>
 
 | 变量 | 说明 |
 |---|---|
+| `PI_PRIME_COMPACT_CONFIG` | 指定精简压缩的 JSON 配置文件路径。 |
 | `PI_PRIME_ARTIFACTS_DIR` | 终端完整日志与 codemode 恢复报告的存放目录。Unix 默认 `<tmpdir>/pi-prime-artifacts-<uid>`，Windows 默认 `<tmpdir>/pi-prime-artifacts`，非活跃文件 14 天后自动清理。 |
 | `PI_PRIME_TERMINAL_BIN` | 指定已有 `pi-prime-terminal` 可执行文件路径（跳过安装步骤；路径不存在时报错）。 |
 | `PI_PRIME_RELEASE_BASE_URL` | 自定义二进制与 `SHA256SUMS.txt` 下载镜像（要求 HTTPS；本地测试允许 loopback HTTP）。 |

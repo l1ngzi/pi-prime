@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.1.6] - 2026-12-01
+
+- **Lean Compaction & Constraint Memory**: Added a configurable `session_before_compact` hook (`src/compact.ts`, `src/constraint-memory.ts`) that produces compact ≤6,000-character working-state handoffs with a single automatic tighten pass, 240 KiB input-budget packing, 16 KiB head/tail tool-receipt excerpts, `context_edit`-aware citation and file-inventory tracking, bounded exponential retries (without retrying auth errors), unused-usage accounting, and graceful fallback to Pi's native compactor.
+- **Multi-provider structured output & optional dedicated compactor**: Defaults to the active session model at `medium` thinking (clamped to model capabilities) while preserving Pi's built-in compaction thresholds. Optionally configured via `~/.pi/agent/pi-prime-compact.json` (or `PI_PRIME_COMPACT_CONFIG`) with dedicated `provider`/`model` (recommended: `openai/gpt-6.2-sol` + `medium`), `serviceTier`, `openRouterRouting`, or `"enabled": false`, adapting strict JSON Schema wire formats across OpenAI Responses (`text.format`), Chat Completions (`response_format`), Google (`config.responseJsonSchema`), and fenced-JSON fallback.
+- **Branch-scoped instruction recall**: Extended `session_recall` with `{constraints: true, offset?}` for UTF-16-safe paginated reads of saved user instructions across compactions and native fallbacks.
+
 ## [0.1.5] - 2026-11-30
 
 - **Clean extension display label**: Added a root `index.ts` re-export and updated `pi.extensions` to `["./index.ts"]` so Pi's startup header lists `pi-prime` instead of `pi-prime:src`.

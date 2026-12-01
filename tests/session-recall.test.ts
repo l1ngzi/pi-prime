@@ -143,3 +143,26 @@ test("entry pages keep surrogate pairs intact at both boundaries", async () => {
 	assert.deepEqual(next.details, { entryId, nextOffset: undefined });
 	assert.deepEqual(await page(6000), next);
 });
+
+test("constraint pages use branch checkpoints, enforce exclusive modes and preserve surrogate pairs", async () => {
+	const { tool } = setupRecall();
+	const session = SessionManager.inMemory();
+	const call = (args: Record<string, unknown>) => tool.execute("recall", args, undefined, undefined, { sessionManager: session } as never);
+	assert.match(textOf(await call({ constraints: true })), /No separate user instructions were saved\.$/);
+	for (const args of [{ entryId: "id" }, { query: "term" }, { role: "user" }]) {
+		await assert.rejects(call({ ...args, constraints: true }), {
+			message: "Use {entryId, offset?}, {query, role?, offset?}, or {constraints:true, offset?}.",
+		});
+	}
+	const kept = session.appendMessage({ role: "user", content: "Continue", timestamp: 0 });
+	const long = "a".repeat(5997) + "😀tail";
+	session.appendCompaction("Saved instructions", kept, 100, { constraints: [long] }, true);
+	session.appendCompaction("Unrelated extension metadata", kept, 100, { constraints: [42] }, true);
+	const first = await call({ constraints: true });
+	assert.match(textOf(first), /chars 0–5999 .*Continue with constraints=true, offset=5999\./s);
+	const next = await call({ constraints: true, offset: 5999 });
+	assert.match(textOf(next), /chars 5999–6005 \/ 6005\n😀tail$/);
+	assert.deepEqual(await call({ constraints: true, offset: 6000 }), next);
+	assert.match(textOf(await call({ constraints: true, offset: 6005 })), /End of Saved user instructions/);
+	assert.equal((await call({ query: "Continue", constraints: false })).content[0].type, "text");
+});
