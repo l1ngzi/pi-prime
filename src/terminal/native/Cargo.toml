@@ -1,13 +1,21 @@
 [package]
 name = "pi-prime-terminal"
-version = "0.1.6"
+version = "0.1.7"
 edition = "2024"
 license = "Apache-2.0"
 
 [dependencies]
 anyhow = "1"
 base64 = "0.22.1"
+globset = "0.4"
+ignore = "0.4"
+memchr = "2"
+# Later 8.2 releases depend on Apple bindings without packaged license files.
+notify = { version = "=8.2.0", default-features = false, features = ["macos_fsevent"] }
 portable-pty = "0.9.0"
+rayon = "1"
+regex = "1"
+regex-syntax = "0.8"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tokio = { version = "1", features = ["io-util", "macros", "process", "rt-multi-thread", "sync"] }
@@ -20,7 +28,7 @@ filedescriptor = "0.8.3"
 lazy_static = "1"
 log = "0.4"
 shared_library = "0.1.9"
-winapi = { version = "0.3.9", features = ["std", "handleapi", "jobapi", "jobapi2", "libloaderapi", "minwinbase", "processenv", "processthreadsapi", "synchapi", "winbase", "wincon", "winerror", "winnt"] }
+winapi = { version = "0.3.9", features = ["std", "aclapi", "fileapi", "handleapi", "ioapiset", "jobapi", "jobapi2", "libloaderapi", "minwinbase", "namedpipeapi", "processenv", "processthreadsapi", "sddl", "securitybaseapi", "shellapi", "shlobj", "stringapiset", "synchapi", "winbase", "wincon", "winerror", "winioctl", "winnt", "winsvc", "winuser"] }
 
 [profile.release]
 strip = true

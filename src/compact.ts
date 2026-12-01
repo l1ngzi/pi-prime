@@ -93,11 +93,13 @@ function compactionPayload(payload: unknown, api: Api, tighten: boolean, service
 			result = { ...result, text: { ...payload.text as object, format: { type: "json_schema", ...format } } };
 		} else if (api === "openai-completions") {
 			result = { ...result, response_format: { type: "json_schema", json_schema: format } };
+		} else if (api === "google-interactions") {
+			result = { ...result, response_format: { type: "text", mime_type: "application/json", schema: HANDOFF_SCHEMA } };
 		} else if (api === "google-generative-ai" || api === "google-vertex") {
 			result = { ...result, config: { ...payload.config as object, responseMimeType: "application/json", responseJsonSchema: HANDOFF_SCHEMA } };
 		}
 	}
-	if (serviceTier && (responses || api === "openai-completions") && payload.service_tier === undefined) {
+	if (serviceTier && (responses || api === "openai-completions" || api === "google-interactions") && payload.service_tier === undefined) {
 		result = { ...result, service_tier: serviceTier };
 	}
 	return routing ? { ...result, provider: { ...routing } } : result;

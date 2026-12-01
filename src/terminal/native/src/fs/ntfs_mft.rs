@@ -1,0 +1,2247 @@
+//! A read-only NTFS snapshot. Record numbers address nodes, while directory edges
+//! address individual FILE_NAME attributes so every hard link retains its spelling.
+use super::check_cancel;
+use super::ops::{Du, DuOptions, DuRows, Totals};
+use super::platform::DirEntryInfo;
+use super::tree::{Excludes, Query, TreeQueryOptions, TreeQueryResult};
+use anyhow::{Context, Result, bail, ensure};
+use rayon::prelude::*;
+use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::ffi::OsString;
+use std::fs::File;
+use std::io;
+use std::os::windows::ffi::{OsStrExt, OsStringExt};
+use std::os::windows::fs::FileExt;
+use std::os::windows::io::{AsRawHandle, FromRawHandle};
+use std::path::{Component, Path, PathBuf, Prefix};
+use std::ptr::null_mut;
+use std::sync::{
+    Arc, Mutex, OnceLock,
+    atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
+};
+use std::time::{Duration, Instant};
+use winapi::um::{
+    fileapi::*, handleapi::INVALID_HANDLE_VALUE, ioapiset::DeviceIoControl,
+    stringapiset::CompareStringOrdinal, winbase::FILE_FLAG_SEQUENTIAL_SCAN, winioctl::*, winnt::*,
+};
+
+const ROOT: u32 = 5;
+const CHUNK: usize = 4 * 1024 * 1024;
+const REF_MASK: u64 = (1 << 48) - 1;
+const ATTR_LIST: u32 = 0x20;
+const DATA: u32 = 0x80;
+const IDLE: Duration = Duration::from_secs(30 * 60);
+
+fn field<const N: usize>(buf: &[u8], at: usize) -> Result<[u8; N]> {
+    buf.get(at..)
+        .and_then(|s| s.first_chunk())
+        .copied()
+        .context("Truncated NTFS structure")
+}
+fn word(b: &[u8], at: usize) -> Result<u16> {
+    Ok(u16::from_le_bytes(field(b, at)?))
+}
+fn dword(b: &[u8], at: usize) -> Result<u32> {
+    Ok(u32::from_le_bytes(field(b, at)?))
+}
+fn quad(b: &[u8], at: usize) -> Result<u64> {
+    Ok(u64::from_le_bytes(field(b, at)?))
+}
+fn index(reference: u64) -> Result<u32> {
+    Ok(u32::try_from(reference & REF_MASK)?)
+}
+fn slice(b: &[u8], at: usize, len: usize) -> Result<&[u8]> {
+    b.get(at..)
+        .and_then(|s| s.get(..len))
+        .context("Invalid NTFS attribute bounds")
+}
+
+#[derive(Debug)]
+pub(super) struct UnsupportedVolume;
+impl std::fmt::Display for UnsupportedVolume {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Unsupported NTFS volume or path")
+    }
+}
+impl std::error::Error for UnsupportedVolume {}
+
+fn drive(path: &Path) -> Result<u8> {
+    let mut components = path.components();
+    if let Some(Component::Prefix(prefix)) = components.next()
+        && let Prefix::Disk(letter) | Prefix::VerbatimDisk(letter) = prefix.kind()
+        && letter.is_ascii_alphabetic()
+        && components.next() == Some(Component::RootDir)
+    {
+        return Ok(letter.to_ascii_uppercase());
+    }
+    Err(UnsupportedVolume.into())
+}
+
+fn ordinal(a: &[u16], b: &[u16]) -> bool {
+    // CompareStringOrdinal uses the Windows uppercase table without linguistic expansions.
+    unsafe { CompareStringOrdinal(a.as_ptr(), a.len() as i32, b.as_ptr(), b.len() as i32, 1) == 2 }
+}
+pub(super) fn same_route(path: &Path, resolved: &Path) -> bool {
+    let Ok(path) = std::path::absolute(path) else {
+        return false;
+    };
+    if drive(&path)
+        .ok()
+        .is_none_or(|d| Some(d) != drive(resolved).ok())
+    {
+        return false;
+    }
+    let mut a = path.components().skip(2);
+    let mut b = resolved.components().skip(2);
+    loop {
+        match (a.next(), b.next()) {
+            (None, None) => return true,
+            (Some(Component::Normal(x)), Some(Component::Normal(y)))
+                if x == y
+                    || ordinal(
+                        &x.encode_wide().collect::<Vec<_>>(),
+                        &y.encode_wide().collect::<Vec<_>>(),
+                    ) => {}
+            _ => return false,
+        }
+    }
+}
+
+// Raw disk records must have the update sequence number in *every* trailer.
+// FSCTL_GET_NTFS_FILE_RECORD returns live cache-manager records whose trailers are
+// already restored and may diverge from stale USA backup slots while dirty in RAM.
+fn fixup(record: &mut [u8], sector: usize, from_driver: bool) -> Result<()> {
+    let offset = word(record, 4)? as usize;
+    let count = word(record, 6)? as usize;
+    ensure!(
+        count >= 2 && offset >= 8,
+        "Invalid NTFS update sequence array"
+    );
+    let stride = if (count - 1) * 512 == record.len() {
+        512
+    } else {
+        sector
+    };
+    ensure!(
+        stride >= 512 && (count - 1) * stride == record.len() && offset + count * 2 <= stride - 2,
+        "Invalid NTFS sector stride"
+    );
+    let marker = word(record, offset)?;
+    let mut encoded = true;
+    for n in 1..count {
+        let trailer = word(record, n * stride - 2)?;
+        encoded &= trailer == marker;
+    }
+    if from_driver {
+        // Only apply fixup if a driver/test fixture returned a raw USA-encoded buffer.
+        if encoded && (1..count).any(|n| word(record, offset + n * 2).ok() != Some(marker)) {
+            for n in 1..count {
+                let value = word(record, offset + n * 2)?.to_le_bytes();
+                record[n * stride - 2..n * stride].copy_from_slice(&value);
+            }
+        }
+        return Ok(());
+    }
+    ensure!(encoded, "Torn NTFS file record");
+    for n in 1..count {
+        let value = word(record, offset + n * 2)?.to_le_bytes();
+        record[n * stride - 2..n * stride].copy_from_slice(&value);
+    }
+    Ok(())
+}
+
+fn attributes(record: &[u8], mut visit: impl FnMut(u32, &[u8]) -> Result<()>) -> Result<()> {
+    let used = dword(record, 24)? as usize;
+    let mut p = word(record, 20)? as usize;
+    ensure!(
+        p >= 42 && used <= record.len(),
+        "Invalid NTFS file record header"
+    );
+    let record = &record[..used];
+    loop {
+        let kind = dword(record, p)?;
+        if kind == u32::MAX {
+            return Ok(());
+        }
+        let len = dword(record, p + 4)? as usize;
+        ensure!(
+            len >= 24 && len.is_multiple_of(8),
+            "Invalid NTFS attribute length"
+        );
+        let attr = slice(record, p, len)?;
+        ensure!(attr[8] <= 1, "Invalid NTFS attribute form");
+        visit(kind, attr)?;
+        p += len;
+    }
+}
+fn resident(attr: &[u8]) -> Result<&[u8]> {
+    ensure!(attr[8] == 0, "Expected resident NTFS attribute");
+    slice(attr, word(attr, 20)? as usize, dword(attr, 16)? as usize)
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct Mapping {
+    lcn: Option<u64>,
+    clusters: u64,
+}
+fn mapping_pairs(mut data: &[u8]) -> Result<Vec<Mapping>> {
+    let mut runs = Vec::new();
+    let mut lcn = 0i64;
+    loop {
+        let (&header, tail) = data.split_first().context("Unterminated NTFS runlist")?;
+        if header == 0 {
+            return Ok(runs);
+        }
+        let (n, d) = ((header & 15) as usize, (header >> 4) as usize);
+        ensure!(
+            (1..=8).contains(&n) && d <= 8 && n + d <= tail.len(),
+            "Invalid NTFS mapping pair"
+        );
+        let mut length = [0; 8];
+        length[..n].copy_from_slice(&tail[..n]);
+        let clusters = u64::from_le_bytes(length);
+        ensure!(clusters != 0, "Empty NTFS run");
+        let location = if d == 0 {
+            None
+        } else {
+            let mut delta = [if tail[n + d - 1] & 128 != 0 { 255 } else { 0 }; 8];
+            delta[..d].copy_from_slice(&tail[n..n + d]);
+            lcn = lcn
+                .checked_add(i64::from_le_bytes(delta))
+                .context("NTFS run offset overflow")?;
+            Some(u64::try_from(lcn)?)
+        };
+        runs.push(Mapping {
+            lcn: location,
+            clusters,
+        });
+        data = &tail[n + d..];
+    }
+}
+
+#[derive(Default, Debug, PartialEq, Eq)]
+struct Link {
+    parent: u64,
+    name: Box<[u16]>,
+}
+#[derive(Default, Debug)]
+struct MftNode {
+    sequence: u16,
+    is_dir: bool,
+    attributes: u32,
+    modified: i64,
+    sizes: Option<(u64, u64)>,
+    tag: Option<u32>,
+    links: Vec<Link>,
+}
+impl MftNode {
+    fn merge(&mut self, ext: Self) {
+        self.links.extend(ext.links);
+        self.sizes = self.sizes.or(ext.sizes);
+        self.tag = self.tag.or(ext.tag);
+        self.attributes |= ext.attributes;
+    }
+    fn reparse(&self) -> bool {
+        self.tag.is_some() || self.attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0
+    }
+    fn directory(&self) -> bool {
+        self.is_dir && !self.reparse()
+    }
+    fn totals(&self) -> Totals {
+        let (logical_bytes, allocated_bytes) = self.sizes.unwrap_or_default();
+        Totals {
+            logical_bytes,
+            allocated_bytes,
+            dir_count: self.directory() as u64,
+            file_count: (!self.directory()) as u64,
+            error_count: 0,
+            multiple_links: !self.directory() && self.links.len() > 1,
+        }
+    }
+    fn entry(&self, name: &[u16], id: u32, serial: u64) -> DirEntryInfo {
+        let (logical_size, allocated_size) = self.sizes.unwrap_or_default();
+        DirEntryInfo {
+            name: OsString::from_wide(name),
+            attributes: Some(self.attributes),
+            is_hidden: self.attributes & (FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM) != 0,
+            is_dir: self.is_dir,
+            is_file: !self.is_dir,
+            is_symlink: matches!(
+                self.tag,
+                Some(IO_REPARSE_TAG_SYMLINK | IO_REPARSE_TAG_MOUNT_POINT)
+            ),
+            is_reparse_point: self.reparse(),
+            logical_size,
+            allocated_size,
+            mtime_ns: (i128::from(self.modified) - 116_444_736_000_000_000) * 100,
+            file_id: Some((serial, (u64::from(self.sequence) << 48) | u64::from(id))),
+            nlink: Some(self.links.len() as u64),
+        }
+    }
+}
+struct Parsed {
+    base: u64,
+    node: MftNode,
+}
+fn parse_record(record: &mut [u8], sector: usize, driver: bool) -> Result<Option<Parsed>> {
+    if record.get(..4) != Some(b"FILE") || word(record, 22)? & 1 == 0 {
+        return Ok(None);
+    }
+    fixup(record, sector, driver)?;
+    let mut node = MftNode {
+        sequence: word(record, 16)?,
+        is_dir: word(record, 22)? & 2 != 0,
+        ..Default::default()
+    };
+    attributes(record, |ty, attr| {
+        match ty {
+            0x10 => {
+                let v = resident(attr)?;
+                node.modified = quad(v, 8)? as i64;
+                node.attributes = dword(v, 32)?;
+            }
+            0x30 => {
+                let v = resident(attr)?;
+                let header = slice(v, 0, 66)?;
+                if header[65] != 2 {
+                    let bytes = slice(v, 66, header[64] as usize * 2)?;
+                    let name: Box<[_]> = bytes
+                        .as_chunks::<2>()
+                        .0
+                        .iter()
+                        .copied()
+                        .map(u16::from_le_bytes)
+                        .collect();
+                    if !name.is_empty()
+                        && !matches!(&*name, [46] | [46, 46])
+                        && !name.iter().any(|c| matches!(c, 0 | 47 | 58 | 92))
+                    {
+                        node.links.push(Link {
+                            parent: quad(v, 0)?,
+                            name,
+                        });
+                    }
+                }
+            }
+            DATA if attr[9] == 0 => {
+                if attr[8] == 0 {
+                    node.sizes = Some((resident(attr)?.len() as u64, 0));
+                } else if quad(attr, 16)? == 0 {
+                    let compressed = word(attr, 12)? & 0x8001 != 0
+                        && (word(attr, 34)? > 0 || word(attr, 32)? >= 72);
+                    node.sizes = Some((
+                        quad(attr, 48)?,
+                        quad(attr, if compressed { 64 } else { 40 })?,
+                    ));
+                }
+            }
+            0xc0 if attr[8] == 0 => node.tag = Some(dword(resident(attr)?, 0)?),
+            0xc0 => node.attributes |= FILE_ATTRIBUTE_REPARSE_POINT,
+            _ => {}
+        }
+        Ok(())
+    })?;
+    Ok(Some(Parsed {
+        base: quad(record, 32)?,
+        node,
+    }))
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Edge {
+    child: u32,
+    link: u32,
+}
+#[derive(Serialize, Deserialize, Debug)]
+pub(super) struct MftTreeEntry {
+    // Zero is the requested directory. Each subsequent ID is its 1-based row number.
+    pub parent: u32,
+    pub info: DirEntryInfo,
+}
+pub(super) struct VolumeIndex {
+    letter: u8,
+    serial: u64,
+    nodes: Vec<Option<MftNode>>,
+    children: Vec<Vec<Edge>>,
+    count: usize,
+}
+
+struct Seen(Vec<u64>);
+impl Seen {
+    fn new(len: usize) -> Self {
+        Self(vec![0; len.div_ceil(64)])
+    }
+    fn insert(&mut self, id: u32) -> bool {
+        let word = &mut self.0[id as usize / 64];
+        let bit = 1 << (id % 64);
+        let new = *word & bit == 0;
+        *word |= bit;
+        new
+    }
+}
+
+impl VolumeIndex {
+    fn build(
+        letter: u8,
+        serial: u64,
+        mut nodes: Vec<Option<MftNode>>,
+        exts: Vec<Parsed>,
+        cancel: &AtomicBool,
+    ) -> Result<Self> {
+        const GROUP: usize = 4096;
+        let mut groups: Vec<Vec<Parsed>> = (0..nodes.len().div_ceil(GROUP))
+            .map(|_| Vec::new())
+            .collect();
+        for ext in exts {
+            let base = index(ext.base)? as usize;
+            if base < nodes.len() {
+                groups[base / GROUP].push(ext);
+            }
+        }
+        nodes
+            .par_chunks_mut(GROUP)
+            .zip(groups)
+            .try_for_each(|(slots, parts)| -> Result<()> {
+                check_cancel(cancel)?;
+                for ext in parts {
+                    let id = ((ext.base & REF_MASK) as usize) % GROUP;
+                    if let Some(node) = &mut slots[id]
+                        && node.sequence == (ext.base >> 48) as u16
+                    {
+                        node.merge(ext.node);
+                    }
+                }
+                Ok(())
+            })?;
+        let mut graph = Self {
+            letter,
+            serial,
+            children: vec![Vec::new(); nodes.len()],
+            nodes,
+            count: 0,
+        };
+        for id in 0..graph.nodes.len() {
+            if id.is_multiple_of(GROUP) {
+                check_cancel(cancel)?;
+            }
+            if graph.nodes[id].is_some() {
+                graph.count += 1;
+                graph.attach(id as u32)?;
+            }
+        }
+        ensure!(
+            graph
+                .nodes
+                .get(ROOT as usize)
+                .and_then(Option::as_ref)
+                .is_some_and(MftNode::directory),
+            "Missing NTFS root directory"
+        );
+        Ok(graph)
+    }
+    fn attach(&mut self, id: u32) -> Result<()> {
+        for (i, link) in self.nodes[id as usize]
+            .as_ref()
+            .unwrap()
+            .links
+            .iter()
+            .enumerate()
+        {
+            let parent = index(link.parent)?;
+            // NTFS internal files are absent from Win32 directory enumeration.
+            if id != parent
+                && !(parent == ROOT && id < 16)
+                && let Some(children) = self.children.get_mut(parent as usize)
+            {
+                children.push(Edge {
+                    child: id,
+                    link: i as u32,
+                });
+            }
+        }
+        Ok(())
+    }
+    fn resize(&mut self, len: usize) -> Result<()> {
+        if len > self.nodes.len() {
+            self.nodes.try_reserve(len - self.nodes.len())?;
+            self.children.try_reserve(len - self.children.len())?;
+            self.nodes.resize_with(len, || None);
+            self.children.resize_with(len, Vec::new);
+        }
+        Ok(())
+    }
+    fn apply_updates(&mut self, updates: Vec<(u32, Option<MftNode>)>) -> Result<()> {
+        let mut detached: HashMap<u32, HashSet<u32>> = HashMap::new();
+        let mut attached = Vec::new();
+        for (id, node) in updates {
+            let Some(slot) = self.nodes.get_mut(id as usize) else {
+                continue;
+            };
+            let old = std::mem::replace(slot, node);
+            self.count = self.count - usize::from(old.is_some()) + usize::from(slot.is_some());
+            if old.as_ref().map(|n| &n.links) == slot.as_ref().map(|n| &n.links) {
+                continue;
+            }
+            if let Some(old) = old {
+                for link in old.links {
+                    detached.entry(index(link.parent)?).or_default().insert(id);
+                }
+            }
+            if slot.is_some() {
+                attached.push(id);
+            }
+        }
+        // A batch of renames in one large directory scans its edge list only once.
+        for (parent, ids) in detached {
+            if let Some(edges) = self.children.get_mut(parent as usize) {
+                edges.retain(|e| !ids.contains(&e.child));
+            }
+        }
+        for id in attached {
+            self.attach(id)?;
+        }
+        Ok(())
+    }
+    fn edge(&self, parent: u32, edge: Edge) -> Option<(&MftNode, &[u16])> {
+        let child = self.nodes[edge.child as usize].as_ref()?;
+        let link = child.links.get(edge.link as usize)?;
+        let seq = self.nodes[parent as usize].as_ref()?.sequence;
+        (seq == (link.parent >> 48) as u16).then_some((child, &*link.name))
+    }
+    pub fn resolve_path(&self, rel_components: &[&str]) -> Option<u32> {
+        let mut id = ROOT;
+        for name in rel_components {
+            let target: Vec<_> = name.encode_utf16().collect();
+            if !self.nodes[id as usize].as_ref()?.directory() {
+                return None;
+            }
+            let mut matches = self.children[id as usize].iter().filter_map(|&e| {
+                let (_, name) = self.edge(id, e)?;
+                ordinal(name, &target).then_some((e.child, name == target))
+            });
+            let (first, exact) = matches.next()?;
+            id = if exact {
+                first
+            } else if let Some(second) = matches.next() {
+                std::iter::once(second)
+                    .chain(matches)
+                    .find(|(_, exact)| *exact)?
+                    .0
+            } else {
+                first
+            };
+            if self.nodes[id as usize].as_ref()?.reparse() {
+                return None;
+            }
+        }
+        Some(id)
+    }
+    fn path_id(&self, path: &Path) -> Option<u32> {
+        if drive(path).ok()? != self.letter {
+            return None;
+        }
+        let parts = path
+            .components()
+            .skip(2)
+            .map(|c| match c {
+                Component::Normal(s) => s.to_str(),
+                _ => None,
+            })
+            .collect::<Option<Vec<_>>>()?;
+        self.resolve_path(&parts)
+    }
+    pub fn ls_dir(&self, path: &Path) -> Option<Vec<DirEntryInfo>> {
+        let id = self.path_id(path)?;
+        self.check_access(path, id).ok()?;
+        self.nodes[id as usize].as_ref()?.directory().then(|| {
+            self.children[id as usize]
+                .iter()
+                .filter_map(|&e| {
+                    let (node, name) = self.edge(id, e)?;
+                    Some(node.entry(name, e.child, self.serial))
+                })
+                .collect()
+        })
+    }
+    pub fn walk_tree(&self, path: &Path, cancel: &AtomicBool) -> Result<Option<Vec<MftTreeEntry>>> {
+        let Some(root) = self.path_id(path) else {
+            return Ok(None);
+        };
+        if !self.nodes[root as usize].as_ref().unwrap().directory() {
+            return Ok(None);
+        }
+        let mut out = Vec::new();
+        let mut seen = Seen::new(self.nodes.len());
+        seen.insert(root);
+        let mut todo = vec![(root, 0, path.to_owned())];
+        while let Some((id, parent, dir)) = todo.pop() {
+            self.check_access(&dir, id)?;
+            check_cancel(cancel)?;
+            for &e in &self.children[id as usize] {
+                check_cancel(cancel)?;
+                if out.len() >= 100_000 {
+                    return Ok(None);
+                }
+                if let Some((node, name)) = self.edge(id, e) {
+                    out.push(MftTreeEntry {
+                        parent,
+                        info: node.entry(name, e.child, self.serial),
+                    });
+                    if node.directory() && seen.insert(e.child) {
+                        todo.push((
+                            e.child,
+                            u32::try_from(out.len())?,
+                            dir.join(OsString::from_wide(name)),
+                        ));
+                    }
+                }
+            }
+        }
+        Ok(Some(out))
+    }
+    pub fn query_tree(
+        &self,
+        path: &Path,
+        opts: &TreeQueryOptions,
+        cancel: &AtomicBool,
+    ) -> Result<Option<TreeQueryResult>> {
+        let Some(root) = self.path_id(path) else {
+            return Ok(None);
+        };
+        let node = self.nodes[root as usize].as_ref().unwrap();
+        let query = Query::new(path, opts)?;
+        let empty = |id: u32| {
+            self.children[id as usize]
+                .iter()
+                .all(|&e| self.edge(id, e).is_none())
+        };
+        let name: Vec<_> = path.file_name().unwrap_or_default().encode_wide().collect();
+        let info = node.entry(&name, root, self.serial);
+        self.check_access(path, root)?;
+        query.record(Path::new(""), &info, 0, &[], || Ok(empty(root)))?;
+        // DFS retains only active directory frames. Hard links have separate names.
+        struct Frame {
+            id: u32,
+            next: usize,
+            sorted: Option<Vec<Edge>>,
+            order: Vec<usize>,
+        }
+        let ordered = opts.mode == "entries";
+        let per_dir = ordered && (opts.powershell_order || opts.directory_order);
+        let frame = |id: u32, order| {
+            let sorted = (ordered && (opts.powershell_order || opts.directory_order)).then(|| {
+                let mut edges = self.children[id as usize].clone();
+                edges.sort_by_cached_key(|&e| {
+                    self.edge(id, e).map(|(n, s)| {
+                        (
+                            opts.powershell_order && !n.is_dir,
+                            if opts.powershell_order {
+                                super::platform::ps_sort_key(&String::from_utf16_lossy(s))
+                            } else {
+                                String::from_utf16_lossy(s).to_lowercase().into_bytes()
+                            },
+                        )
+                    })
+                });
+                edges
+            });
+            Frame {
+                id,
+                next: 0,
+                sorted,
+                order,
+            }
+        };
+        let mut rel = PathBuf::new();
+        if node.directory() && opts.max_depth != Some(0) {
+            let mut stack = vec![frame(root, vec![])];
+            while !stack.is_empty() {
+                check_cancel(cancel)?;
+                let depth = stack.len();
+                let top = stack.last_mut().unwrap();
+                let ordinal = top.next;
+                let Some(&edge) = top
+                    .sorted
+                    .as_ref()
+                    .unwrap_or(&self.children[top.id as usize])
+                    .get(ordinal)
+                else {
+                    stack.pop();
+                    rel.pop();
+                    continue;
+                };
+                top.next += 1;
+                let Some((child, name)) = self.edge(top.id, edge) else {
+                    continue;
+                };
+                let info = child.entry(name, edge.child, self.serial);
+                rel.push(&info.name);
+                if !query.prune(&rel, &info)? {
+                    let mut order = top.order.clone();
+                    if per_dir {
+                        order.push(0);
+                    }
+                    if ordered {
+                        order.push(ordinal);
+                    }
+                    query.record(&rel, &info, depth, &order, || {
+                        self.check_access(&path.join(&rel), edge.child)?;
+                        Ok(empty(edge.child))
+                    })?;
+                    if child.directory()
+                        && opts.max_depth.is_none_or(|n| depth < n)
+                        && !stack.iter().any(|f| f.id == edge.child)
+                    {
+                        self.check_access(&path.join(&rel), edge.child)?;
+                        if per_dir {
+                            let i = order.len() - 2;
+                            order[i] = 1;
+                        }
+                        stack.push(frame(edge.child, order));
+                        continue;
+                    }
+                }
+                rel.pop();
+            }
+        }
+        Ok(Some(query.finish("mft")))
+    }
+
+    fn check_access(&self, path: &Path, id: u32) -> Result<()> {
+        let node = self.nodes[id as usize].as_ref().unwrap();
+        let reference = (u64::from(node.sequence) << 48) | u64::from(id);
+        super::win_service::check_client_access(path, self.serial, reference, node.directory())
+    }
+
+    pub fn du(&self, path: &Path, opts: &DuOptions, cancel: &AtomicBool) -> Result<Option<Du>> {
+        let start = Instant::now();
+        let Some(root) = self.path_id(path) else {
+            return Ok(None);
+        };
+        let node = self.nodes[root as usize].as_ref().unwrap();
+        let mut seen = Seen::new(self.nodes.len());
+        seen.insert(root);
+        let mut rows = DuRows::default();
+        self.check_access(path, root)?;
+        let excludes = Excludes::new(&opts.exclude_globs)?;
+        let totals = |n: &MftNode| {
+            let mut t = n.totals();
+            if opts.files_only_size && n.directory() {
+                t.logical_bytes = 0;
+                t.allocated_bytes = 0;
+            }
+            t
+        };
+        let mut rel = PathBuf::new();
+        // Each frame accumulates its subtree once and passes the totals to its parent.
+        let mut stack = vec![(root, 0usize, totals(node))];
+        let mut order = Vec::new();
+        let totals = loop {
+            check_cancel(cancel)?;
+            let depth = stack.len() - 1;
+            let (id, next, _) = stack.last_mut().unwrap();
+            if let Some(&e) = self.children[*id as usize].get(*next) {
+                *next += 1;
+                let Some((child, name)) = self.edge(*id, e) else {
+                    continue;
+                };
+                rel.push(OsString::from_wide(name));
+                let skip_hidden = if depth == 0 {
+                    opts.skip_root_hidden.unwrap_or(opts.skip_hidden)
+                } else {
+                    opts.skip_hidden
+                };
+                if excludes.matches(&rel)
+                    || depth == 0 && opts.skip_root_dotfiles && name.first() == Some(&46)
+                    || skip_hidden
+                        && child.attributes & (FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM) != 0
+                    || (!opts.count_links || child.directory()) && !seen.insert(e.child)
+                {
+                    rel.pop();
+                    continue;
+                }
+                if opts.shell_order {
+                    order.push(*next - 1);
+                }
+                let item = totals(child);
+                if child.directory() {
+                    self.check_access(&path.join(&rel), e.child)?;
+                    stack.push((e.child, 0, item));
+                } else {
+                    stack.last_mut().unwrap().2.add(item);
+                    if depth < opts.max_depth {
+                        rows.collect(opts, &rel, depth + 1, false, item, &order);
+                    }
+                    if opts.shell_order {
+                        order.pop();
+                    }
+                    rel.pop();
+                }
+            } else {
+                let (_, _, item) = stack.pop().unwrap();
+                let Some(parent) = stack.last_mut() else {
+                    break item;
+                };
+                parent.2.add(item);
+                if depth <= opts.max_depth {
+                    if opts.shell_order {
+                        order.push(usize::MAX);
+                    }
+                    rows.collect(opts, &rel, depth, true, item, &order);
+                    if opts.shell_order {
+                        order.pop();
+                    }
+                }
+                rel.pop();
+                if opts.shell_order {
+                    order.pop();
+                }
+            }
+        };
+        Ok(Some(Du {
+            backend: "mft".into(),
+            path: path.to_string_lossy().into_owned(),
+            totals,
+            elapsed_ms: start.elapsed().as_millis() as u64,
+            entries: rows.finish(),
+        }))
+    }
+}
+
+struct Aligned {
+    ptr: std::ptr::NonNull<u8>,
+    layout: std::alloc::Layout,
+}
+// The allocation has a single owner, like Vec<u8>.
+unsafe impl Send for Aligned {}
+impl Aligned {
+    fn new(len: usize, alignment: usize) -> Result<Self> {
+        let layout = std::alloc::Layout::from_size_align(len.max(1), alignment)?;
+        let ptr = std::ptr::NonNull::new(unsafe { std::alloc::alloc_zeroed(layout) })
+            .context("Cannot allocate NTFS read buffer")?;
+        Ok(Self { ptr, layout })
+    }
+    fn bytes(&mut self) -> &mut [u8] {
+        unsafe { std::slice::from_raw_parts_mut(self.ptr.as_ptr(), self.layout.size()) }
+    }
+}
+impl Drop for Aligned {
+    fn drop(&mut self) {
+        unsafe { std::alloc::dealloc(self.ptr.as_ptr(), self.layout) }
+    }
+}
+
+#[derive(Debug)]
+struct MftRun {
+    vcn: u64,
+    lcn: u64,
+    clusters: u64,
+}
+fn runs(attr: &[u8]) -> Result<Vec<MftRun>> {
+    ensure!(attr[8] == 1, "NTFS metadata stream must be non-resident");
+    let mut vcn = quad(attr, 16)?;
+    let mut out = Vec::new();
+    let offset = word(attr, 32)? as usize;
+    ensure!(offset >= 64, "Invalid NTFS mapping pair offset");
+    for r in mapping_pairs(attr.get(offset..).context("Missing NTFS runlist")?)? {
+        out.push(MftRun {
+            vcn,
+            lcn: r.lcn.context("Sparse NTFS metadata stream")?,
+            clusters: r.clusters,
+        });
+        vcn = vcn.checked_add(r.clusters).context("NTFS VCN overflow")?;
+    }
+    ensure!(
+        vcn.checked_sub(1) == Some(quad(attr, 24)?),
+        "Incomplete NTFS extent"
+    );
+    Ok(out)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct AttributeRef {
+    kind: u32,
+    reference: u64,
+    instance: u16,
+    lowest_vcn: u64,
+    unnamed: bool,
+}
+fn attribute_list(mut list: &[u8]) -> Result<Vec<AttributeRef>> {
+    let mut refs = Vec::new();
+    while !list.is_empty() {
+        let kind = dword(list, 0)?;
+        if kind == u32::MAX {
+            break;
+        }
+        let len = word(list, 4)? as usize;
+        ensure!(
+            len >= 26 && len <= list.len(),
+            "Invalid NTFS attribute list"
+        );
+        refs.push(AttributeRef {
+            kind,
+            reference: quad(list, 16)?,
+            instance: word(list, 24)?,
+            lowest_vcn: quad(list, 8)?,
+            unnamed: list[6] == 0,
+        });
+        list = &list[len..];
+    }
+    Ok(refs)
+}
+
+#[derive(Clone, Copy)]
+struct Journal {
+    id: u64,
+    first: u64,
+    next: u64,
+}
+fn usn_page(buf: &[u8], changed: &mut HashSet<u32>) -> Result<u64> {
+    let next = quad(buf, 0)?;
+    let mut page = &buf[8..];
+    while !page.is_empty() {
+        let len = dword(page, 0)? as usize;
+        let rec = slice(page, 0, len)?;
+        let (minimum, reason, name_len) = match word(rec, 4)? {
+            2 => (60, 40, 56),
+            3 => {
+                ensure!(quad(rec, 16)? == 0, "128-bit file ID on an NTFS volume");
+                (76, 56, 72)
+            }
+            _ => bail!("Unsupported USN record version"),
+        };
+        ensure!(
+            len >= minimum && len.is_multiple_of(8),
+            "Invalid USN record length"
+        );
+        let name_offset = word(rec, name_len + 2)? as usize;
+        let size = word(rec, name_len)? as usize;
+        ensure!(
+            name_offset >= minimum && size.is_multiple_of(2),
+            "Invalid USN name"
+        );
+        slice(rec, name_offset, size)?;
+        // Include security, compression, stream and object changes as well as CLOSE.
+        if dword(rec, reason)? != 0 {
+            changed.insert(index(quad(rec, 8)?)?);
+        }
+        page = &page[len..];
+    }
+    Ok(next)
+}
+
+struct Volume {
+    device: Box<dyn VolumeIo>,
+    letter: u8,
+    serial: u64,
+    sector: usize,
+    cluster: u64,
+    record: usize,
+    valid: u64,
+    start_lcn: u64,
+    clusters: u64,
+}
+trait VolumeIo: Send + Sync {
+    fn read_at(&self, out: &mut [u8], offset: u64) -> io::Result<usize>;
+    fn ioctl(&self, code: u32, input: &[u8], output: &mut [u8]) -> io::Result<usize>;
+}
+impl VolumeIo for File {
+    fn read_at(&self, out: &mut [u8], offset: u64) -> io::Result<usize> {
+        self.seek_read(out, offset)
+    }
+    fn ioctl(&self, code: u32, input: &[u8], output: &mut [u8]) -> io::Result<usize> {
+        let mut received = 0;
+        let input_ptr = if input.is_empty() {
+            null_mut()
+        } else {
+            input.as_ptr().cast_mut().cast()
+        };
+        if unsafe {
+            DeviceIoControl(
+                self.as_raw_handle().cast(),
+                code,
+                input_ptr,
+                input.len() as u32,
+                output.as_mut_ptr().cast(),
+                output.len() as u32,
+                &mut received,
+                null_mut(),
+            )
+        } == 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(received as usize)
+    }
+}
+fn volume_serial(letter: u8) -> Result<u64> {
+    let root = [u16::from(letter), 58, 92, 0];
+    if unsafe { GetDriveTypeW(root.as_ptr()) } == winapi::um::winbase::DRIVE_REMOTE {
+        return Err(UnsupportedVolume.into());
+    }
+    let mut fs = [0; 32];
+    let mut serial = 0;
+    if unsafe {
+        GetVolumeInformationW(
+            root.as_ptr(),
+            null_mut(),
+            0,
+            &mut serial,
+            null_mut(),
+            null_mut(),
+            fs.as_mut_ptr(),
+            fs.len() as u32,
+        )
+    } == 0
+    {
+        return Err(io::Error::last_os_error().into());
+    }
+    if fs[..5] != [78, 84, 70, 83, 0] {
+        return Err(UnsupportedVolume.into());
+    }
+    Ok(serial.into())
+}
+
+impl Volume {
+    fn open(letter: u8, serial: u64) -> Result<Self> {
+        let name: Vec<_> = format!(r"\\.\{}:", char::from(letter))
+            .encode_utf16()
+            .chain([0])
+            .collect();
+        let h = unsafe {
+            CreateFileW(
+                name.as_ptr(),
+                GENERIC_READ,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                null_mut(),
+                OPEN_EXISTING,
+                FILE_FLAG_SEQUENTIAL_SCAN,
+                null_mut(),
+            )
+        };
+        if h == INVALID_HANDLE_VALUE {
+            return Err(io::Error::last_os_error().into());
+        }
+        let file = unsafe { File::from_raw_handle(h.cast()) };
+        Self::from_device(letter, serial, Box::new(file))
+    }
+    fn from_device(letter: u8, serial: u64, device: Box<dyn VolumeIo>) -> Result<Self> {
+        let mut buf = [0; 128];
+        let len = device.ioctl(FSCTL_GET_NTFS_VOLUME_DATA, &[], &mut buf)?;
+        let b = &buf[..len];
+        let v = Self {
+            device,
+            letter,
+            serial,
+            sector: dword(b, 40)? as usize,
+            cluster: dword(b, 44)?.into(),
+            record: dword(b, 48)? as usize,
+            valid: quad(b, 56)?,
+            start_lcn: quad(b, 64)?,
+            clusters: quad(b, 16)?,
+        };
+        ensure!(
+            v.sector.is_power_of_two()
+                && (512..=65536).contains(&v.sector)
+                && v.cluster.is_power_of_two()
+                && (v.sector as u64..=CHUNK as u64).contains(&v.cluster)
+                && v.record.is_power_of_two()
+                && (512..=CHUNK).contains(&v.record)
+                && v.valid.is_multiple_of(v.record as u64)
+                && v.valid
+                    <= v.clusters
+                        .checked_mul(v.cluster)
+                        .context("Invalid NTFS volume size")?
+                && v.start_lcn < v.clusters,
+            "Invalid NTFS volume geometry"
+        );
+        u32::try_from(v.valid / v.record as u64)
+            .context("NTFS record index exceeds dense storage")?;
+        Ok(v)
+    }
+    fn journal(&self) -> Result<Journal> {
+        let mut out = [0; 128];
+        let len = self.device.ioctl(FSCTL_QUERY_USN_JOURNAL, &[], &mut out)?;
+        let b = &out[..len];
+        Ok(Journal {
+            id: quad(b, 0)?,
+            first: quad(b, 8)?.max(quad(b, 24)?),
+            next: quad(b, 16)?,
+        })
+    }
+    // DASD handles can enforce sector alignment even without FILE_FLAG_NO_BUFFERING.
+    fn physical(&self, offset: u64, dest: &mut [u8]) -> Result<()> {
+        let sector = self.sector as u64;
+        let lead = (offset % sector) as usize;
+        if lead != 0
+            || !dest.len().is_multiple_of(self.sector)
+            || !(dest.as_ptr() as usize).is_multiple_of(self.sector)
+        {
+            let size = (lead + dest.len()).next_multiple_of(self.sector);
+            let mut bounce = Aligned::new(size, self.sector)?;
+            self.physical(offset - lead as u64, bounce.bytes())?;
+            dest.copy_from_slice(&bounce.bytes()[lead..lead + dest.len()]);
+        } else {
+            let n = self.device.read_at(dest, offset)?;
+            ensure!(n == dest.len(), "Short NTFS volume read");
+        }
+        Ok(())
+    }
+    fn stream(&self, runs: &[MftRun], mut offset: u64, mut out: &mut [u8]) -> Result<()> {
+        let mut i = runs
+            .partition_point(|r| r.vcn <= offset / self.cluster)
+            .saturating_sub(1);
+        while !out.is_empty() {
+            let r = runs.get(i).context("Incomplete NTFS metadata runlist")?;
+            ensure!(
+                r.lcn
+                    .checked_add(r.clusters)
+                    .is_some_and(|end| end <= self.clusters),
+                "NTFS run exceeds volume"
+            );
+            let within = offset
+                .checked_sub(r.vcn.checked_mul(self.cluster).context("VCN overflow")?)
+                .context("Gap in NTFS runlist")?;
+            let available = (r.clusters * self.cluster)
+                .checked_sub(within)
+                .context("Gap in NTFS extent")?;
+            ensure!(available > 0, "Empty NTFS extent");
+            let n = (out.len() as u64).min(available) as usize;
+            let (part, tail) = out.split_at_mut(n);
+            self.physical(r.lcn * self.cluster + within, part)?;
+            out = tail;
+            offset += n as u64;
+            i += 1;
+        }
+        Ok(())
+    }
+    fn list(&self, attr: &[u8]) -> Result<Vec<AttributeRef>> {
+        if attr[8] == 0 {
+            return attribute_list(resident(attr)?);
+        }
+        let length = quad(attr, 48)?;
+        ensure!(length <= 256 * 1024, "Oversized NTFS attribute list");
+        let mut buf = vec![0; length as usize];
+        self.stream(&runs(attr)?, 0, &mut buf)?;
+        attribute_list(&buf)
+    }
+    fn driver_record(&self, id: u32) -> Result<Option<Vec<u8>>> {
+        let mut out = vec![0; self.record + size_of::<NTFS_FILE_RECORD_OUTPUT_BUFFER>()];
+        let n = self.device.ioctl(
+            FSCTL_GET_NTFS_FILE_RECORD,
+            &u64::from(id).to_le_bytes(),
+            &mut out,
+        )?;
+        let out = &out[..n];
+        // The driver returns the nearest *lower* in-use record for a deleted slot.
+        if index(quad(out, 0)?)? != id {
+            return Ok(None);
+        }
+        ensure!(
+            dword(out, 8)? as usize == self.record,
+            "Wrong NTFS record length"
+        );
+        Ok(Some(slice(out, 12, self.record)?.to_vec()))
+    }
+    fn parse(&self, record: &mut [u8], driver: bool) -> Result<Option<Parsed>> {
+        let Some(mut parsed) = parse_record(record, self.sector, driver)? else {
+            return Ok(None);
+        };
+        if parsed.node.reparse() && parsed.node.tag.is_none() {
+            attributes(record, |ty, attr| {
+                if ty == 0xc0 && attr[8] == 1 && quad(attr, 16)? == 0 {
+                    let mut tag = [0; 4];
+                    self.stream(&runs(attr)?, 0, &mut tag)?;
+                    parsed.node.tag = Some(u32::from_le_bytes(tag));
+                }
+                Ok(())
+            })?;
+        }
+        Ok(Some(parsed))
+    }
+    fn extension(&self, reference: u64, base: u64) -> Result<(Vec<u8>, MftNode)> {
+        let mut bytes = self
+            .driver_record(index(reference)?)?
+            .context("Missing NTFS extension record")?;
+        let part = self
+            .parse(&mut bytes, true)?
+            .context("Unused NTFS extension record")?;
+        ensure!(
+            part.base == base && part.node.sequence == (reference >> 48) as u16,
+            "Reused NTFS extension record"
+        );
+        Ok((bytes, part.node))
+    }
+    fn mft_runs(&self) -> Result<Vec<MftRun>> {
+        let mut zero = vec![0; self.record];
+        self.physical(self.start_lcn * self.cluster, &mut zero)?;
+        let parsed = match self.parse(&mut zero, false) {
+            Ok(Some(parsed)) => parsed,
+            _ => {
+                zero = self
+                    .driver_record(0)?
+                    .context("Missing NTFS MFT record zero")?;
+                self.parse(&mut zero, true)?
+                    .context("Missing NTFS MFT record zero")?
+            }
+        };
+        ensure!(parsed.base == 0, "Invalid NTFS MFT base record");
+        let base = u64::from(parsed.node.sequence) << 48;
+        let mut result = Vec::new();
+        let mut refs = Vec::new();
+        attributes(&zero, |ty, a| {
+            if ty == DATA && a[9] == 0 {
+                result.extend(runs(a)?);
+            }
+            if ty == ATTR_LIST {
+                refs = self.list(a)?;
+            }
+            Ok(())
+        })?;
+        let extensions: HashSet<_> = refs
+            .iter()
+            .filter(|r| r.kind == DATA && r.unnamed && r.reference != base)
+            .map(|r| r.reference)
+            .collect();
+        for reference in extensions {
+            let (bytes, _) = self.extension(reference, base)?;
+            attributes(&bytes, |ty, a| {
+                if ty == DATA && a[9] == 0 {
+                    let instance = word(a, 14)?;
+                    let vcn = quad(a, 16)?;
+                    ensure!(
+                        refs.iter().any(|r| r.kind == DATA
+                            && r.reference == reference
+                            && r.instance == instance
+                            && r.lowest_vcn == vcn
+                            && r.unnamed),
+                        "Unlisted NTFS MFT extent"
+                    );
+                    result.extend(runs(a)?);
+                }
+                Ok(())
+            })?;
+        }
+        result.sort_unstable_by_key(|r| r.vcn);
+        let mut end = 0u64;
+        for r in &result {
+            ensure!(r.vcn == end, "Missing or overlapping NTFS MFT extent");
+            end = end.checked_add(r.clusters).context("MFT extent overflow")?;
+        }
+        ensure!(
+            end >= self.valid.div_ceil(self.cluster),
+            "NTFS MFT extents do not cover valid data"
+        );
+        Ok(result)
+    }
+    fn snapshot(&self, cancel: &AtomicBool) -> Result<VolumeIndex> {
+        static WORKERS: OnceLock<std::result::Result<rayon::ThreadPool, String>> = OnceLock::new();
+        let workers = WORKERS
+            .get_or_init(|| super::pool("fs-mft").map_err(|e| e.to_string()))
+            .as_ref()
+            .map_err(|e| anyhow::anyhow!("{e}"))?;
+        // A bridge worker holding the volume lock must not steal another request
+        // for the same volume while waiting for its parallel MFT scan.
+        let (send, receive) = std::sync::mpsc::sync_channel(1);
+        workers.in_place_scope(|scope| {
+            scope.spawn(move |_| {
+                let _ = send.send(self.read_graph(cancel));
+            });
+            receive.recv().context("NTFS parser stopped")?
+        })
+    }
+    fn read_graph(&self, cancel: &AtomicBool) -> Result<VolumeIndex> {
+        let runs = self.mft_runs()?;
+        let count = usize::try_from(self.valid / self.record as u64)?;
+        let mut nodes = Vec::new();
+        nodes.try_reserve_exact(count)?;
+        nodes.resize_with(count, || None);
+        let per_chunk = CHUNK / self.record;
+        let buffers = Mutex::new(Vec::<Aligned>::new());
+        // par_bridge advances this iterator serially. The next physical read
+        // overlaps parsing, with at most one aligned buffer per parser thread.
+        let reader = nodes
+            .chunks_mut(per_chunk)
+            .enumerate()
+            .map(|(i, slots)| -> Result<_> {
+                check_cancel(cancel)?;
+                let mut buf = match buffers.lock().unwrap().pop() {
+                    Some(buf) => buf,
+                    None => Aligned::new(CHUNK, self.sector)?,
+                };
+                self.stream(
+                    &runs,
+                    i as u64 * CHUNK as u64,
+                    &mut buf.bytes()[..slots.len() * self.record],
+                )?;
+                Ok((i * per_chunk, slots, buf))
+            });
+        let extensions = reader
+            .par_bridge()
+            .map(|chunk| -> Result<Vec<Parsed>> {
+                let (first, slots, mut buf) = chunk?;
+                check_cancel(cancel)?;
+                let mut parts = Vec::new();
+                for (j, (slot, bytes)) in slots
+                    .iter_mut()
+                    .zip(buf.bytes().chunks_exact_mut(self.record))
+                    .enumerate()
+                {
+                    let parsed = match self.parse(bytes, false) {
+                        Ok(p) => p,
+                        Err(_) => match self.driver_record((first + j) as u32)? {
+                            Some(mut live) => self.parse(&mut live, true)?,
+                            None => None,
+                        },
+                    };
+                    if let Some(p) = parsed {
+                        if p.base == 0 {
+                            *slot = Some(p.node);
+                        } else {
+                            parts.push(p);
+                        }
+                    }
+                }
+                buffers.lock().unwrap().push(buf);
+                Ok(parts)
+            })
+            .collect::<Result<Vec<_>>>()?;
+        VolumeIndex::build(
+            self.letter,
+            self.serial,
+            nodes,
+            extensions.into_iter().flatten().collect(),
+            cancel,
+        )
+    }
+    fn live(&self, id: u32) -> Result<Option<MftNode>> {
+        for attempt in 0..2 {
+            let Some(mut bytes) = self.driver_record(id)? else {
+                return Ok(None);
+            };
+            let Some(mut p) = self.parse(&mut bytes, true)? else {
+                return Ok(None);
+            };
+            if p.base != 0 {
+                return Ok(None);
+            }
+            let base = (u64::from(p.node.sequence) << 48) | u64::from(id);
+            let mut extensions = HashSet::new();
+            attributes(&bytes, |ty, a| {
+                if ty == ATTR_LIST {
+                    extensions.extend(
+                        self.list(a)?
+                            .into_iter()
+                            .filter(|r| r.reference != base && matches!(r.kind, 0x30 | DATA | 0xc0))
+                            .map(|r| r.reference),
+                    );
+                }
+                Ok(())
+            })?;
+            let mut stale = false;
+            for reference in extensions {
+                match self.extension(reference, base) {
+                    Ok((_, ext)) => p.node.merge(ext),
+                    Err(_) if attempt == 0 => {
+                        stale = true;
+                        break;
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
+            if !stale {
+                return Ok(Some(p.node));
+            }
+        }
+        Ok(None)
+    }
+    fn sync_usn(
+        &self,
+        graph: &mut VolumeIndex,
+        mark: &mut Journal,
+        cancel: &AtomicBool,
+    ) -> Result<()> {
+        let end = self.journal()?;
+        ensure!(
+            mark.id == end.id && (end.first..=end.next).contains(&mark.next),
+            "NTFS journal reset or wrapped"
+        );
+        if mark.next == end.next {
+            return Ok(());
+        }
+        let mut cursor = mark.next;
+        let mut changed = HashSet::new();
+        let mut page = vec![0; 256 * 1024];
+        while cursor < end.next {
+            check_cancel(cancel)?;
+            // READ_USN_JOURNAL_DATA_V1, nonblocking and including unclosed files.
+            let mut request = [0; 48];
+            request[..8].copy_from_slice(&cursor.to_le_bytes());
+            request[8..12].copy_from_slice(&u32::MAX.to_le_bytes());
+            request[32..40].copy_from_slice(&mark.id.to_le_bytes());
+            request[40..42].copy_from_slice(&2u16.to_le_bytes());
+            request[42..44].copy_from_slice(&3u16.to_le_bytes());
+            let n = self
+                .device
+                .ioctl(FSCTL_READ_USN_JOURNAL, &request, &mut page)?;
+            let next = usn_page(&page[..n], &mut changed)?;
+            ensure!(next > cursor, "NTFS journal stopped before watermark");
+            cursor = next;
+        }
+        let mut updates = Vec::with_capacity(changed.len());
+        for id in changed {
+            check_cancel(cancel)?;
+            updates.push((id, self.live(id)?));
+        }
+        if let Some(max) = updates
+            .iter()
+            .filter(|(_, node)| node.is_some())
+            .map(|(id, _)| *id)
+            .max()
+        {
+            graph.resize(max as usize + 1)?;
+        }
+        graph.apply_updates(updates)?;
+        mark.next = cursor;
+        Ok(())
+    }
+}
+
+struct Cached {
+    volume: Volume,
+    graph: VolumeIndex,
+    mark: Journal,
+}
+#[derive(Default)]
+struct Slot {
+    cached: Mutex<Option<Cached>>,
+    nodes: AtomicUsize,
+}
+#[derive(Default)]
+pub(super) struct NtfsVolumeManager {
+    volumes: Mutex<VecDeque<(u8, Instant, Arc<Slot>)>>,
+    syncs: AtomicU64,
+    #[cfg(test)]
+    fixture: Option<VolumeIndex>,
+}
+pub(super) fn local() -> &'static NtfsVolumeManager {
+    static MANAGER: OnceLock<NtfsVolumeManager> = OnceLock::new();
+    MANAGER.get_or_init(Default::default)
+}
+impl NtfsVolumeManager {
+    pub fn evict_idle(&self) {
+        self.volumes
+            .lock()
+            .unwrap()
+            .retain(|(_, last, slot)| last.elapsed() < IDLE || Arc::strong_count(slot) > 1);
+    }
+    pub fn stats(&self) -> serde_json::Value {
+        let (mut volumes, mut nodes) = (0, 0);
+        for (_, _, slot) in self.volumes.lock().unwrap().iter() {
+            let count = slot.nodes.load(Ordering::Relaxed);
+            if count != 0 {
+                volumes += 1;
+                nodes += count;
+            }
+        }
+        #[cfg(test)]
+        if let Some(g) = &self.fixture {
+            volumes += 1;
+            nodes += g.count;
+        }
+        serde_json::json!({"backend":"mft","loaded_volumes":volumes,"total_mft_nodes":nodes,"usn_sync_count":self.syncs.load(Ordering::Relaxed)})
+    }
+    pub fn query<T>(
+        &self,
+        path: &Path,
+        cancel: &AtomicBool,
+        query: impl FnOnce(&VolumeIndex) -> Result<Option<T>>,
+    ) -> Result<Option<T>> {
+        check_cancel(cancel)?;
+        let letter = drive(path)?;
+        #[cfg(test)]
+        if let Some(fixture) = &self.fixture {
+            return query(fixture);
+        }
+        let serial = volume_serial(letter)?;
+        self.query_volume(
+            letter,
+            serial,
+            cancel,
+            || Volume::open(letter, serial),
+            query,
+        )
+    }
+    fn query_volume<T>(
+        &self,
+        letter: u8,
+        serial: u64,
+        cancel: &AtomicBool,
+        open: impl Fn() -> Result<Volume>,
+        query: impl FnOnce(&VolumeIndex) -> Result<Option<T>>,
+    ) -> Result<Option<T>> {
+        let slot = {
+            let mut volumes = self.volumes.lock().unwrap();
+            let slot = volumes
+                .iter()
+                .position(|v| v.0 == letter)
+                .and_then(|at| volumes.remove(at))
+                .map(|v| v.2)
+                .unwrap_or_default();
+            if volumes.len() == 4 {
+                let Some(idle) = volumes
+                    .iter()
+                    .position(|(_, _, s)| Arc::strong_count(s) == 1)
+                else {
+                    return Ok(None);
+                };
+                volumes.remove(idle);
+            }
+            volumes.push_back((letter, Instant::now(), slot.clone()));
+            slot
+        };
+        let mut cached = loop {
+            match slot.cached.try_lock() {
+                Ok(guard) => break guard,
+                Err(std::sync::TryLockError::WouldBlock) => {
+                    check_cancel(cancel)?;
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(std::sync::TryLockError::Poisoned(_)) => bail!("NTFS volume state unavailable"),
+            }
+        };
+        check_cancel(cancel)?;
+        if let Some(v) = cached.as_mut() {
+            if v.graph.serial == serial
+                && v.volume.sync_usn(&mut v.graph, &mut v.mark, cancel).is_ok()
+            {
+                self.syncs.fetch_add(1, Ordering::Relaxed);
+                slot.nodes.store(v.graph.count, Ordering::Relaxed);
+                return query(&v.graph);
+            }
+            *cached = None;
+            slot.nodes.store(0, Ordering::Relaxed);
+            check_cancel(cancel)?;
+        }
+        // A wrap during the initial census requires another complete snapshot.
+        for attempt in 0..2 {
+            let volume = open()?;
+            let watermark = volume.journal().ok();
+            let mut graph = volume.snapshot(cancel)?;
+            check_cancel(cancel)?;
+            let Some(mut mark) = watermark else {
+                return query(&graph);
+            };
+            if let Err(e) = volume.sync_usn(&mut graph, &mut mark, cancel) {
+                check_cancel(cancel)?;
+                if attempt == 0 {
+                    continue;
+                }
+                return Err(e);
+            }
+            self.syncs.fetch_add(1, Ordering::Relaxed);
+            slot.nodes.store(graph.count, Ordering::Relaxed);
+            *cached = Some(Cached {
+                volume,
+                graph,
+                mark,
+            });
+            return query(&cached.as_ref().unwrap().graph);
+        }
+        unreachable!()
+    }
+}
+
+#[cfg(test)]
+pub(super) mod tests {
+    use super::*;
+    use winapi::shared::winerror::{ERROR_JOURNAL_ENTRY_DELETED, ERROR_JOURNAL_NOT_ACTIVE};
+
+    static RUN: AtomicBool = AtomicBool::new(false);
+    const EPOCH: u64 = 116_444_736_000_000_000;
+    fn w(b: &mut [u8], at: usize, n: u16) {
+        b[at..at + 2].copy_from_slice(&n.to_le_bytes());
+    }
+    fn d(b: &mut [u8], at: usize, n: u32) {
+        b[at..at + 4].copy_from_slice(&n.to_le_bytes());
+    }
+    fn q(b: &mut [u8], at: usize, n: u64) {
+        b[at..at + 8].copy_from_slice(&n.to_le_bytes());
+    }
+    fn reference(id: u32) -> u64 {
+        (1 << 48) | u64::from(id)
+    }
+    fn resident_attr(ty: u32, value: &[u8]) -> Vec<u8> {
+        let len = (24 + value.len()).next_multiple_of(8);
+        let mut a = vec![0; len];
+        d(&mut a, 0, ty);
+        d(&mut a, 4, len as u32);
+        d(&mut a, 16, value.len() as u32);
+        w(&mut a, 20, 24);
+        a[24..24 + value.len()].copy_from_slice(value);
+        a
+    }
+    fn standard(attrs: u32) -> Vec<u8> {
+        let mut v = [0; 72];
+        q(&mut v, 8, EPOCH + 123);
+        d(&mut v, 32, attrs);
+        resident_attr(0x10, &v)
+    }
+    fn name(parent: u32, text: &str, namespace: u8) -> Vec<u8> {
+        let units: Vec<_> = text.encode_utf16().collect();
+        let mut v = vec![0; 66 + units.len() * 2];
+        q(&mut v, 0, reference(parent));
+        v[64] = units.len() as u8;
+        v[65] = namespace;
+        for (i, c) in units.into_iter().enumerate() {
+            w(&mut v, 66 + i * 2, c);
+        }
+        resident_attr(0x30, &v)
+    }
+    fn data(vcn: u64, last: u64, pairs: &[u8], logical: u64, allocated: u64) -> Vec<u8> {
+        let len = (72 + pairs.len()).next_multiple_of(8);
+        let mut a = vec![0; len];
+        d(&mut a, 0, DATA);
+        d(&mut a, 4, len as u32);
+        a[8] = 1;
+        q(&mut a, 16, vcn);
+        q(&mut a, 24, last);
+        w(&mut a, 32, 72);
+        q(&mut a, 40, allocated);
+        q(&mut a, 48, logical);
+        q(&mut a, 56, logical);
+        a[72..72 + pairs.len()].copy_from_slice(pairs);
+        a
+    }
+    fn list_item(ty: u32, id: u32, vcn: u64, instance: u16) -> Vec<u8> {
+        let mut v = vec![0; 32];
+        d(&mut v, 0, ty);
+        w(&mut v, 4, 32);
+        q(&mut v, 8, vcn);
+        q(&mut v, 16, reference(id));
+        w(&mut v, 24, instance);
+        v
+    }
+    fn record(id: u32, dir: bool, base: u64, attrs: Vec<Vec<u8>>) -> Vec<u8> {
+        let mut b = vec![0; 1024];
+        b[..4].copy_from_slice(b"FILE");
+        w(&mut b, 4, 48);
+        w(&mut b, 6, 3);
+        w(&mut b, 16, 1);
+        w(&mut b, 20, 56);
+        w(&mut b, 22, if dir { 3 } else { 1 });
+        d(&mut b, 28, 1024);
+        q(&mut b, 32, base);
+        d(&mut b, 44, id);
+        let mut at = 56;
+        for (i, mut a) in attrs.into_iter().enumerate() {
+            w(&mut a, 14, i as u16);
+            b[at..at + a.len()].copy_from_slice(&a);
+            at += a.len();
+        }
+        d(&mut b, at, u32::MAX);
+        d(&mut b, 24, (at + 8) as u32);
+        w(&mut b, 48, 0xaa55);
+        for n in 1..=2 {
+            let original = word(&b, n * 512 - 2).unwrap();
+            w(&mut b, 48 + 2 * n, original);
+            w(&mut b, n * 512 - 2, 0xaa55);
+        }
+        b
+    }
+    fn records() -> HashMap<u32, Vec<u8>> {
+        let mut compressed = data(0, 15, &[0x11, 2, 80, 0x01, 14, 0], 8192, 8192);
+        w(&mut compressed, 12, 0x8001);
+        w(&mut compressed, 34, 4);
+        q(&mut compressed, 64, 1024);
+        HashMap::from([
+            (
+                ROOT,
+                record(ROOT, true, 0, vec![standard(FILE_ATTRIBUTE_DIRECTORY)]),
+            ),
+            (
+                16,
+                record(16, true, 0, vec![name(ROOT, "Lab", 1), standard(0)]),
+            ),
+            (
+                17,
+                record(17, true, 0, vec![name(16, "nested", 1), standard(0)]),
+            ),
+            (
+                18,
+                record(
+                    18,
+                    false,
+                    0,
+                    vec![
+                        standard(0),
+                        name(16, "alpha", 1),
+                        name(16, "ALPHA~1", 2),
+                        name(17, "alias", 0),
+                        resident_attr(DATA, &[0x6a; 450]),
+                    ],
+                ),
+            ),
+            (
+                19,
+                record(
+                    19,
+                    false,
+                    0,
+                    vec![
+                        name(16, "large", 3),
+                        standard(FILE_ATTRIBUTE_COMPRESSED),
+                        resident_attr(
+                            ATTR_LIST,
+                            &[list_item(DATA, 30, 0, 0), list_item(0x30, 30, 0, 1)].concat(),
+                        ),
+                    ],
+                ),
+            ),
+            (
+                20,
+                record(
+                    20,
+                    true,
+                    0,
+                    vec![
+                        standard(FILE_ATTRIBUTE_REPARSE_POINT),
+                        name(16, "junction", 1),
+                        resident_attr(0xc0, &IO_REPARSE_TAG_MOUNT_POINT.to_le_bytes()),
+                    ],
+                ),
+            ),
+            (
+                21,
+                record(
+                    21,
+                    false,
+                    0,
+                    vec![name(20, "unreachable", 1), resident_attr(DATA, b"hidden")],
+                ),
+            ),
+            (
+                22,
+                record(
+                    22,
+                    false,
+                    0,
+                    vec![
+                        name(16, "symlink", 1),
+                        resident_attr(0xc0, &IO_REPARSE_TAG_SYMLINK.to_le_bytes()),
+                    ],
+                ),
+            ),
+            (
+                23,
+                record(
+                    23,
+                    false,
+                    0,
+                    vec![
+                        name(16, "dense", 1),
+                        standard(0),
+                        data(0, 7, &[0x11, 8, 64, 0], 2048, 4096),
+                    ],
+                ),
+            ),
+            (
+                30,
+                record(
+                    30,
+                    false,
+                    reference(19),
+                    vec![compressed, name(17, "large-link", 1)],
+                ),
+            ),
+        ])
+    }
+    fn graph() -> VolumeIndex {
+        let mut nodes: Vec<_> = (0..32).map(|_| None).collect();
+        let mut ext = Vec::new();
+        for (id, mut b) in records() {
+            let p = parse_record(&mut b, 512, false).unwrap().unwrap();
+            if p.base == 0 {
+                nodes[id as usize] = Some(p.node);
+            } else {
+                ext.push(p);
+            }
+        }
+        VolumeIndex::build(b'Q', 42, nodes, ext, &RUN).unwrap()
+    }
+    pub(in crate::fs) fn fixture_manager() -> NtfsVolumeManager {
+        NtfsVolumeManager {
+            fixture: Some(graph()),
+            ..Default::default()
+        }
+    }
+    #[test]
+    fn restores_sector_trailers_and_decodes_base_and_extension_attributes() {
+        let mut raw = records().remove(&18).unwrap();
+        assert_eq!(word(&raw, 510).unwrap(), 0xaa55);
+        assert_eq!(word(&raw, 1022).unwrap(), 0xaa55);
+        let mut torn = raw.clone();
+        torn[1022] ^= 1;
+        assert!(parse_record(&mut torn, 512, false).is_err());
+        let node = parse_record(&mut raw, 512, false).unwrap().unwrap().node;
+        assert_eq!(word(&raw, 510).unwrap(), 0x6a6a);
+        assert_eq!(word(&raw, 1022).unwrap(), 0);
+        assert_eq!(node.sizes, Some((450, 0)));
+        assert_eq!(node.links.len(), 2);
+        let entry = node.entry(&node.links[0].name, 18, 42);
+        assert_eq!(entry.mtime_ns, 12300);
+        assert_eq!(entry.nlink, Some(2));
+        assert_eq!(entry.file_id, Some((42, reference(18))));
+        assert!(parse_record(&mut raw, 512, true).is_ok());
+        let g = graph();
+        let n = g.nodes[19].as_ref().unwrap();
+        assert_eq!(n.sizes, Some((8192, 1024)));
+        assert_eq!(n.attributes, FILE_ATTRIBUTE_COMPRESSED);
+        assert_eq!(n.links.len(), 2);
+        assert_eq!(
+            g.nodes[20].as_ref().unwrap().tag,
+            Some(IO_REPARSE_TAG_MOUNT_POINT)
+        );
+        assert_eq!(
+            g.nodes[22].as_ref().unwrap().tag,
+            Some(IO_REPARSE_TAG_SYMLINK)
+        );
+        let mut deleted = records().remove(&16).unwrap();
+        w(&mut deleted, 22, 0);
+        assert!(parse_record(&mut deleted, 512, false).unwrap().is_none());
+    }
+    #[test]
+    fn signed_mapping_pairs_include_sparse_holes_and_multibyte_negative_deltas() {
+        let r = mapping_pairs(&[
+            0x21, 3, 0x2c, 1, 0x01, 4, 0x21, 2, 0x38, 0xff, 0x11, 1, 0xfa, 0,
+        ])
+        .unwrap();
+        assert_eq!(
+            r.iter().map(|r| (r.lcn, r.clusters)).collect::<Vec<_>>(),
+            [(Some(300), 3), (None, 4), (Some(100), 2), (Some(94), 1)]
+        );
+        for bad in [
+            &[0x11, 1, 0xff, 0][..],
+            &[0x91, 1, 0],
+            &[0x11, 0, 9, 0],
+            &[0x11, 3],
+        ] {
+            assert!(mapping_pairs(bad).is_err());
+        }
+    }
+    #[test]
+    fn graph_walk_preserves_links_and_du_counts_each_record_once() {
+        let g = graph();
+        let root = Path::new(r"Q:\lab");
+        assert_eq!(g.resolve_path(&["lAb", "NESTED", "alias"]), Some(18));
+        assert_eq!(g.resolve_path(&["Lab", "junction", "unreachable"]), None);
+        assert_eq!(g.resolve_path(&["lab", "ALPHA~1"]), None);
+        assert!(g.ls_dir(Path::new(r"R:\Lab")).is_none());
+        assert!(g.ls_dir(Path::new(r"Q:\Lab\junction")).is_none());
+        let ls = g.ls_dir(root).unwrap();
+        assert_eq!(ls.len(), 6);
+        assert!(ls.iter().any(|i| i.name == "symlink" && i.is_symlink));
+        let walk = g.walk_tree(root, &RUN).unwrap().unwrap();
+        assert_eq!(walk.len(), 8);
+        assert!(walk.iter().any(|r| r.info.name == "alias" && r.parent != 0));
+        assert!(!walk.iter().any(|r| r.info.name == "unreachable"));
+        let mut opts = DuOptions {
+            max_depth: 2,
+            limit: 99,
+            ..Default::default()
+        };
+        let du = g.du(root, &opts, &RUN).unwrap().unwrap();
+        assert_eq!((du.totals.file_count, du.totals.dir_count), (5, 2));
+        assert_eq!(
+            (du.totals.logical_bytes, du.totals.allocated_bytes),
+            (10690, 5120)
+        );
+        assert_eq!(du.entries.iter().find(|e| !e.is_dir).unwrap().path, "dense");
+        opts.apparent_size = true;
+        let du = g.du(root, &opts, &RUN).unwrap().unwrap();
+        assert_eq!(
+            du.entries.iter().find(|e| !e.is_dir).unwrap().logical_bytes,
+            8192
+        );
+        opts.max_depth = 1;
+        opts.include_files = false;
+        opts.limit = 1;
+        let du = g.du(root, &opts, &RUN).unwrap().unwrap();
+        assert_eq!(du.entries.len(), 1);
+        assert_eq!(du.entries[0].path, "nested");
+        opts.max_depth = 0;
+        assert!(g.du(root, &opts, &RUN).unwrap().unwrap().entries.is_empty());
+        assert!(g.walk_tree(root, &AtomicBool::new(true)).is_err());
+    }
+    #[test]
+    fn mft_tree_aggregates_and_excludes_subtrees_before_hardlink_dedup() {
+        let g = graph();
+        let path = Path::new(r"Q:\Lab");
+        let mut o = TreeQueryOptions {
+            entry_kind: "files".into(),
+            sort_by: "size".into(),
+            descending: true,
+            limit: Some(1),
+            ..Default::default()
+        };
+        let r = g.query_tree(path, &o, &RUN).unwrap().unwrap();
+        assert_eq!(r.entries.len(), 1);
+        assert_eq!(r.entries[0].size, 8192);
+        assert!(!r.truncated);
+        o.mode = "count".into();
+        let r = g.query_tree(path, &o, &RUN).unwrap().unwrap();
+        assert!(r.total_matched > 1 && r.entries.is_empty());
+        let opts = DuOptions {
+            exclude_globs: vec!["nested".into(), "dense".into()],
+            ..Default::default()
+        };
+        let r = g.du(path, &opts, &RUN).unwrap().unwrap();
+        assert_eq!(r.totals.dir_count, 1);
+        assert!(r.entries.iter().all(|e| e.path != "dense"));
+    }
+    fn usn(version: u16, id: u32) -> Vec<u8> {
+        let (size, reason, name) = if version == 2 {
+            (64, 40, 56)
+        } else {
+            (80, 56, 72)
+        };
+        let mut b = vec![0; size];
+        d(&mut b, 0, size as u32);
+        w(&mut b, 4, version);
+        q(&mut b, 8, reference(id));
+        d(&mut b, reason, 0x8000_0001);
+        w(&mut b, name, 2);
+        w(&mut b, name + 2, (name + 4) as u16);
+        w(&mut b, name + 4, 120);
+        b
+    }
+    #[test]
+    fn usn_v2_v3_decode_full_references_and_reject_truncated_buffers() {
+        let mut page = 200u64.to_le_bytes().to_vec();
+        page.extend(usn(2, 18));
+        page.extend(usn(3, 19));
+        page.extend(usn(2, 18));
+        let mut ids = HashSet::new();
+        assert_eq!(usn_page(&page, &mut ids).unwrap(), 200);
+        assert_eq!(ids, HashSet::from([18, 19]));
+        assert!(usn_page(&page[..page.len() - 1], &mut ids).is_err());
+        page[8 + 64 + 16] = 1;
+        assert!(usn_page(&page, &mut ids).is_err());
+    }
+
+    // The test volume puts record 5 across two runs. The second run is described
+    // by an extension of record zero, itself referenced by a non-resident list.
+    struct Disk {
+        image: Vec<u8>,
+        valid: usize,
+        transfers: Vec<usize>,
+        cancel_on_chunk: Option<Arc<AtomicBool>>,
+        rename_on_read: bool,
+        live: HashMap<u32, Vec<u8>>,
+        mark: Option<Journal>,
+        changes: Vec<u8>,
+        reads: Vec<u32>,
+        opens: u32,
+        fail_read: bool,
+        journal_queries: usize,
+    }
+    #[derive(Clone)]
+    struct Device(Arc<Mutex<Disk>>);
+    impl Device {
+        fn new() -> Self {
+            let mut live = records();
+            const COUNT: u64 = 32;
+            let first = data(0, 10, &[0x11, 11, 4, 0], COUNT * 1024, COUNT * 1024);
+            let second = data(11, 63, &[0x11, 53, 40, 0], 0, 0);
+            let list = [list_item(DATA, 0, 0, 0), list_item(DATA, 31, 11, 0)].concat();
+            let mut list_attr = data(0, 0, &[0x11, 1, 110, 0], list.len() as u64, 512);
+            d(&mut list_attr, 0, ATTR_LIST);
+            live.insert(0, record(0, false, 0, vec![first, list_attr]));
+            live.insert(31, record(31, false, reference(0), vec![second]));
+            let mut flat = vec![0; COUNT as usize * 1024];
+            for (&id, b) in &live {
+                flat[id as usize * 1024..(id as usize + 1) * 1024].copy_from_slice(b);
+            }
+            let mut image = vec![0; 128 * 512];
+            image[4 * 512..15 * 512].copy_from_slice(&flat[..11 * 512]);
+            image[40 * 512..93 * 512].copy_from_slice(&flat[11 * 512..]);
+            image[110 * 512..110 * 512 + list.len()].copy_from_slice(&list);
+            Self(Arc::new(Mutex::new(Disk {
+                image,
+                valid: 32768,
+                transfers: Vec::new(),
+                cancel_on_chunk: None,
+                rename_on_read: false,
+                live,
+                mark: Some(Journal {
+                    id: 7,
+                    first: 10,
+                    next: 100,
+                }),
+                changes: vec![],
+                reads: vec![],
+                opens: 0,
+                fail_read: false,
+                journal_queries: 0,
+            })))
+        }
+        fn query(&self, m: &NtfsVolumeManager) -> Result<Vec<DirEntryInfo>> {
+            m.query_volume(
+                b'Q',
+                42,
+                &RUN,
+                || Volume::from_device(b'Q', 42, Box::new(self.clone())),
+                |g| Ok(g.ls_dir(Path::new(r"Q:\Lab"))),
+            )?
+            .context("Fixture directory missing")
+        }
+    }
+    impl VolumeIo for Device {
+        fn read_at(&self, out: &mut [u8], offset: u64) -> io::Result<usize> {
+            let mut disk = self.0.lock().unwrap();
+            assert!(
+                disk.journal_queries > 0,
+                "watermark must precede the first MFT read"
+            );
+            assert!(offset.is_multiple_of(512) && out.len().is_multiple_of(512));
+            assert!((out.as_ptr() as usize).is_multiple_of(512));
+            out.copy_from_slice(&disk.image[offset as usize..offset as usize + out.len()]);
+            disk.transfers.push(out.len());
+            if out.len() == CHUNK
+                && let Some(flag) = &disk.cancel_on_chunk
+            {
+                flag.store(true, Ordering::Relaxed);
+            }
+            if std::mem::take(&mut disk.rename_on_read) {
+                disk.live.insert(
+                    18,
+                    record(18, false, 0, vec![name(16, "renamed-during-scan", 1)]),
+                );
+                disk.mark.as_mut().unwrap().next += 1;
+                disk.changes = usn(2, 18);
+            }
+            Ok(out.len())
+        }
+        fn ioctl(&self, code: u32, input: &[u8], out: &mut [u8]) -> io::Result<usize> {
+            let mut disk = self.0.lock().unwrap();
+            match code {
+                FSCTL_GET_NTFS_VOLUME_DATA => {
+                    disk.opens += 1;
+                    q(out, 16, disk.image.len() as u64 / 512);
+                    d(out, 40, 512);
+                    d(out, 44, 512);
+                    d(out, 48, 1024);
+                    q(out, 56, disk.valid as u64);
+                    q(out, 64, 4);
+                    Ok(96)
+                }
+                FSCTL_QUERY_USN_JOURNAL => {
+                    disk.journal_queries += 1;
+                    let j = disk.mark.ok_or_else(|| {
+                        io::Error::from_raw_os_error(ERROR_JOURNAL_NOT_ACTIVE as i32)
+                    })?;
+                    q(out, 0, j.id);
+                    q(out, 8, j.first);
+                    q(out, 16, j.next);
+                    q(out, 24, j.first);
+                    Ok(56)
+                }
+                FSCTL_GET_NTFS_FILE_RECORD => {
+                    let id = quad(input, 0).unwrap() as u32;
+                    disk.reads.push(id);
+                    let (&returned, b) = disk
+                        .live
+                        .iter()
+                        .filter(|(n, _)| **n <= id)
+                        .max_by_key(|(n, _)| *n)
+                        .unwrap();
+                    q(out, 0, reference(returned));
+                    d(out, 8, 1024);
+                    out[12..1036].copy_from_slice(b);
+                    Ok(1036)
+                }
+                FSCTL_READ_USN_JOURNAL => {
+                    assert_eq!(quad(input, 16).unwrap(), 0);
+                    assert_eq!(quad(input, 24).unwrap(), 0);
+                    assert_eq!((word(input, 40).unwrap(), word(input, 42).unwrap()), (2, 3));
+                    if std::mem::take(&mut disk.fail_read) {
+                        return Err(io::Error::from_raw_os_error(
+                            ERROR_JOURNAL_ENTRY_DELETED as i32,
+                        ));
+                    }
+                    q(out, 0, disk.mark.unwrap().next);
+                    out[8..8 + disk.changes.len()].copy_from_slice(&disk.changes);
+                    Ok(8 + disk.changes.len())
+                }
+                _ => panic!("Unexpected volume control code {code}"),
+            }
+        }
+    }
+    #[test]
+    fn fragmented_mft_live_updates_deletion_reuse_and_journal_reloads() {
+        let device = Device::new();
+        let m = NtfsVolumeManager::default();
+        assert_eq!(device.query(&m).unwrap().len(), 6);
+        {
+            let mut d = device.0.lock().unwrap();
+            assert_eq!(d.reads, [31]);
+            d.reads.clear();
+            d.live.remove(&18);
+            d.live.insert(
+                23,
+                record(
+                    23,
+                    false,
+                    0,
+                    vec![name(17, "moved", 1), resident_attr(DATA, b"new")],
+                ),
+            );
+            d.live.insert(
+                40,
+                record(
+                    40,
+                    false,
+                    0,
+                    vec![name(16, "created", 1), resident_attr(DATA, b"added")],
+                ),
+            );
+            d.changes = [usn(2, 18), usn(3, 23), usn(2, 23), usn(3, 19), usn(2, 40)].concat();
+            d.mark.as_mut().unwrap().next = 200;
+        }
+        let ls = device.query(&m).unwrap();
+        assert!(
+            ls.iter()
+                .any(|e| e.name == "created" && e.logical_size == 5)
+        );
+        assert!(!ls.iter().any(|e| e.name == "alpha" || e.name == "dense"));
+        assert!(
+            ls.iter()
+                .any(|e| e.name == "large" && e.allocated_size == 1024)
+        );
+        {
+            let mut d = device.0.lock().unwrap();
+            d.reads.sort_unstable();
+            assert_eq!(d.reads, [18, 19, 23, 30, 40]);
+            assert_eq!(d.opens, 1);
+            d.mark.as_mut().unwrap().id += 1;
+        }
+        assert_eq!(device.query(&m).unwrap().len(), 6);
+        {
+            let mut d = device.0.lock().unwrap();
+            assert_eq!(d.opens, 2);
+            d.mark.as_mut().unwrap().next += 1;
+            d.fail_read = true;
+        }
+        device.query(&m).unwrap();
+        {
+            let mut d = device.0.lock().unwrap();
+            assert_eq!(d.opens, 3);
+            d.mark = None;
+        }
+        device.query(&m).unwrap();
+        device.query(&m).unwrap();
+        assert_eq!(device.0.lock().unwrap().opens, 5);
+        assert_eq!(m.stats()["loaded_volumes"], 0);
+    }
+    #[test]
+    fn initial_snapshot_replays_changes_since_the_pre_read_watermark() {
+        let device = Device::new();
+        device.0.lock().unwrap().rename_on_read = true;
+        let list = device.query(&NtfsVolumeManager::default()).unwrap();
+        assert!(list.iter().any(|e| e.name == "renamed-during-scan"));
+        assert!(!list.iter().any(|e| e.name == "alpha"));
+    }
+
+    #[test]
+    fn streams_four_mib_chunks_in_order_and_cancels_between_transfers() {
+        let device = Device::new();
+        let last = (2 * CHUNK / 1024) as u32;
+        {
+            let mut disk = device.0.lock().unwrap();
+            let valid = 2 * CHUNK + 1024;
+            let clusters = (valid / 512) as u16;
+            let pairs = [0x12, clusters as u8, (clusters >> 8) as u8, 4, 0];
+            let mft = data(
+                0,
+                u64::from(clusters) - 1,
+                &pairs,
+                valid as u64,
+                valid as u64,
+            );
+            disk.live.insert(0, record(0, false, 0, vec![mft]));
+            disk.live.insert(
+                last,
+                record(last, false, 0, vec![name(16, "last-chunk", 1)]),
+            );
+            let mut image = vec![0; 2048 + valid];
+            for (&id, b) in &disk.live {
+                let start = 2048 + id as usize * 1024;
+                image[start..start + 1024].copy_from_slice(b);
+            }
+            disk.image = image;
+            disk.valid = valid;
+        }
+        let list = device.query(&NtfsVolumeManager::default()).unwrap();
+        assert!(list.iter().any(|e| e.name == "last-chunk"));
+        let flag = Arc::new(AtomicBool::new(false));
+        {
+            let mut disk = device.0.lock().unwrap();
+            assert_eq!(disk.transfers, [1024, CHUNK, CHUNK, 1024]);
+            disk.transfers.clear();
+            disk.cancel_on_chunk = Some(flag.clone());
+        }
+        let m = NtfsVolumeManager::default();
+        let result = m.query_volume(
+            b'Q',
+            42,
+            &flag,
+            || Volume::from_device(b'Q', 42, Box::new(device.clone())),
+            |_| Ok(Some(())),
+        );
+        assert!(result.is_err());
+        assert_eq!(device.0.lock().unwrap().transfers, [1024, CHUNK]);
+        assert_eq!(m.stats()["loaded_volumes"], 0);
+    }
+
+    #[test]
+    fn cache_evicts_four_volume_lru_and_releases_idle_indexes() {
+        let m = NtfsVolumeManager::default();
+        let device = Device::new();
+        for letter in b'A'..=b'E' {
+            m.query_volume(
+                letter,
+                42,
+                &RUN,
+                || Volume::from_device(letter, 42, Box::new(device.clone())),
+                |_| Ok(Some(())),
+            )
+            .unwrap();
+        }
+        assert_eq!(m.stats()["loaded_volumes"], 4);
+        let mut cache = m.volumes.lock().unwrap();
+        assert_eq!(cache.front().unwrap().0, b'B');
+        for (_, time, _) in cache.iter_mut() {
+            *time -= IDLE;
+        }
+        drop(cache);
+        m.evict_idle();
+        assert_eq!(m.stats()["total_mft_nodes"], 0);
+    }
+
+    #[test]
+    fn dirty_driver_record_accepts_live_trailer_while_raw_disk_still_rejects_torn() {
+        let mut raw = record(16, false, 0, vec![name(ROOT, "live.log", 1)]);
+        // Simulate a dirty in-memory driver record whose restored trailer diverged from stale USA backup.
+        fixup(&mut raw, 512, false).unwrap();
+        let mut dirty = raw.clone();
+        w(&mut dirty, 510, 0xBEEF);
+        assert!(parse_record(&mut dirty.clone(), 512, false).is_err());
+        let parsed = parse_record(&mut dirty, 512, true).unwrap().unwrap();
+        assert_eq!(
+            parsed.node.links[0].name.as_ref(),
+            [108, 105, 118, 101, 46, 108, 111, 103]
+        );
+        assert_eq!(word(&dirty, 510).unwrap(), 0xBEEF);
+    }
+}

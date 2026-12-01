@@ -7,6 +7,7 @@ import write from "./write.ts";
 import tps from "./tps.ts";
 import toolSearch from "./tool-search.ts";
 import openRouter from "./openrouter.ts";
+import google from "./google.ts";
 import toolResultContent from "./tool-result-content.ts";
 import sessionRecall from "./session-recall.ts";
 import compact from "./compact.ts";
@@ -29,6 +30,9 @@ export default async function piPrime(pi: ExtensionAPI): Promise<void> {
 	compact(pi);
 	await openRouter(pi).catch(error => {
 		console.warn("[pi-prime] OpenRouter transport enhancements could not initialize. Pi's provider remains available:", error);
+	});
+	await google(pi).catch(error => {
+		console.warn("[pi-prime] Google Interactions API provider could not initialize. Pi's provider remains available:", error);
 	});
 	tps(pi);
 	toolSearch(pi);

@@ -1,0 +1,987 @@
+import { execFile } from "node:child_process";
+import { randomUUID } from "node:crypto";
+import { accessSync, constants, existsSync, statSync } from "node:fs";
+import { lstat, readdir, stat, writeFile } from "node:fs/promises";
+import { basename, delimiter, dirname, extname, join, matchesGlob, relative, resolve, sep } from "node:path";
+import type { FsRuntime } from "./fs-runtime.ts";
+import type { MeasureStats, ShellGrepOptions, TreeQueryEntry, TreeQueryOptions } from "./fs-types.ts";
+import { MAX_OUTPUT_BYTES, OutputBuffer } from "./output.ts";
+import type { TerminalOutput } from "./runtime.ts";
+import { supported } from "./shell-lexer.ts";
+import { and, glob } from "./shell-predicates.ts";
+import { planFastPath, type ShellPlan, type Source, type Target } from "./shell-plan.ts";
+import { doubleField, field, filterProcess, project, renderObjects, scalar, type Row } from "./shell-render.ts";
+import type { Column, Stage } from "./shell-stages.ts";
+
+export { planFastPath } from "./shell-plan.ts";
+interface Context {
+  fs: () => Pick<FsRuntime, "treeQuery" | "shellGrep" | "du" | "shellCulture">;
+  maxTokens?: number;
+  signal?: AbortSignal;
+  outputDirectory: string;
+  allocLogId: () => number;
+  retainLog: (path: string) => void;
+}
+const windows = process.platform === "win32";
+const eol = windows ? "\r\n" : "\n";
+const binaries = new Map<string, boolean>();
+function onPath(name: string, cwd: string): boolean {
+  const env = process.env.PATH ?? "";
+  const key = [name, env, ...(env.split(delimiter).some((p) => !p || p.startsWith(".")) ? [cwd] : [])].join(
+    "\0",
+  );
+  if (!binaries.has(key))
+    binaries.set(
+      key,
+      env.split(delimiter).some((d) => {
+        const path = resolve(cwd, d.replace(/^"|"$/g, ""), name + (windows ? ".exe" : ""));
+        try {
+          accessSync(path, windows ? constants.F_OK : constants.X_OK);
+          return statSync(path).isFile();
+        } catch {
+          return false;
+        }
+      }),
+    );
+  return binaries.get(key)!;
+}
+async function expandsInBash(plan: ShellPlan) {
+  if (!windows && (process.env.BASH_ENV || process.env["BASH_FUNC_" + plan.source.style + "%%"])) return true;
+  for (const pattern of plan.shellGlobs) {
+    const parent = dirname(pattern);
+    if (/[*?[]/.test(parent)) return true;
+    const base = basename(pattern);
+    const entries = await readdir(resolve(plan.cwd, parent));
+    if (entries.some((n) => (!n.startsWith(".") || base.startsWith(".")) && matchesGlob(n, base))) return true;
+  }
+  return false;
+}
+async function customIgnores(plan: ShellPlan) {
+  if (!plan.binary) return false;
+  if (!onPath(plan.binary, plan.cwd) || (plan.binary === "rg" && process.env.RIPGREP_CONFIG_PATH)) return true;
+  for (const t of plan.targets) {
+    let dir = (await stat(t.path)).isDirectory() ? t.path : dirname(t.path);
+    for (;;) {
+      if ([".ignore", ".rgignore", ".fdignore"].some((name) => existsSync(join(dir, name)))) return true;
+      if (existsSync(join(dir, ".git")) || dirname(dir) === dir) break;
+      dir = dirname(dir);
+    }
+  }
+  return false;
+}
+// Obtain the localized diagnostic without repeating a recursive walk.
+const missMessages = new Map<string, Promise<string>>();
+function noMatchMessage(style: "where" | "dir", cwd: string) {
+  const cached = missMessages.get(style);
+  if (cached) return cached;
+  const result = new Promise<string>((res, reject) => {
+    const binary = join(process.env.SystemRoot!, "System32", style === "where" ? "where.exe" : "cmd.exe");
+    execFile(
+      binary,
+      style === "where" ? [randomUUID()] : ["/d", "/c", "dir", "/b", randomUUID()],
+      { cwd, env: { ...process.env, PATH: dirname(binary) }, windowsHide: true },
+      (error, _out, err) => {
+        if (error?.code === 1 && err) res(err);
+        else reject(new Error("Missing shell diagnostic"));
+      },
+    );
+  });
+  missMessages.set(style, result);
+  return result;
+}
+function displayPath(t: Target, rel: string, style: string) {
+  const native = windows ? rel.replaceAll("/", sep) : rel;
+  if (!rel) return t.display;
+  if (t.display === "." && t.implicit && ["rg", "rg-files", "fd", "grep"].includes(style)) return native;
+  if (style === "fd" && t.display === ".") return "./" + native;
+  const slash = windows && !["find", "grep", "du"].includes(style) ? sep : "/";
+  return t.display + (/[\\/]$/.test(t.display) ? "" : slash) + (slash === "/" ? rel : native);
+}
+const collate = (a: string, b: string) => a.localeCompare(b);
+const psCollator = new Intl.Collator(undefined, { sensitivity: "accent" });
+function compareValues(a: string | number | null, b: string | number | null): number {
+  if (a === null) return b === null ? 0 : -1;
+  if (b === null) return 1;
+  return typeof a === "number" && typeof b === "number" ? a - b : psCollator.compare(String(a), String(b));
+}
+function psExtension(name: string) {
+  const i = name.lastIndexOf(".");
+  return i >= 0 && i < name.length - 1 ? name.slice(i) : "";
+}
+function fileRow(root: string, e: TreeQueryEntry): Row {
+  const path = resolve(root, e.rel_path),
+    name = basename(path);
+  return {
+    kind: "entry",
+    path,
+    name,
+    parent: dirname(path),
+    length: e.size,
+    dir: e.is_dir,
+    extension: psExtension(name),
+    mtime: e.mtime_ms,
+    attributes:
+      e.attributes ?? (windows ? (e.is_dir || e.is_symlink ? 0 : 32) | (e.is_hidden ? 2 : 0) : undefined),
+    link: e.is_symlink,
+  };
+}
+function measure(count: number, stats?: MeasureStats, stage?: Extract<Stage, { op: "measure" }>): Row {
+  return {
+    kind: "measure",
+    stats: stats ?? { count, sum: 0, min: null, max: null, avg: null },
+    fields: stage?.stats ?? [],
+    property: stage?.field,
+    line: stage?.line,
+  };
+}
+type Select = Extract<Stage, { op: "select" }>;
+function slice<T>(rows: T[], s: Select) {
+  if (s.skip)
+    rows =
+      s.last !== undefined && !s.first
+        ? rows.slice(0, Math.max(0, rows.length - s.skip))
+        : rows.slice(s.skip);
+  if (s.first !== undefined && s.last !== undefined)
+    return rows.slice(0, s.first).concat(rows.slice(Math.max(s.first, rows.length - s.last)));
+  if (s.first !== undefined) rows = rows.slice(0, s.first);
+  if (s.last !== undefined) rows = rows.slice(Math.max(0, rows.length - s.last));
+  return rows;
+}
+const propertySort: Record<string, TreeQueryOptions["sort_by"]> = {
+  Name: "name",
+  FullName: "path",
+  Length: "size",
+  LastWriteTime: "mtime",
+};
+function pushTree(
+  source: Extract<Source, { op: "tree" }>,
+  stages: Stage[],
+  member: string | undefined,
+  single: boolean,
+) {
+  const o = { ...source.options };
+  if (
+    stages[0]?.op === "sort" &&
+    !stages[0].unique &&
+    (stages[1]?.op === "wc" || stages[1]?.op === "measure" || (stages.length === 1 && member === "count"))
+  )
+    stages.shift();
+  while (stages[0]?.op === "where" && !source.names && source.style === "gci") {
+    const s = stages.shift() as Extract<Stage, { op: "where" }>;
+    o.predicate = and(o.predicate, s.predicate);
+  }
+  const countMember = member === "count" || member === "array_count";
+  let counted = false,
+    aggregate: Extract<Stage, { op: "measure" }> | undefined,
+    grouped = false;
+  if (single) {
+    const sort = stages[0];
+    if (sort?.op === "sort" && source.style === "gci" && !source.names && propertySort[sort.key]) {
+      o.sort_by = propertySort[sort.key];
+      o.descending = sort.desc;
+      stages.shift();
+    }
+    // In the C locale find's printed paths and normalized relative paths have the
+    // same byte order. Push sort + head into the bounded native heap.
+    if (
+      stages[0]?.op === "sort" &&
+      stages[0].external &&
+      source.style === "find" &&
+      !source.listing &&
+      !windows &&
+      /^(?:C(?:\.UTF-?8)?|POSIX)$/i.test(
+        process.env.LC_ALL || process.env.LC_COLLATE || process.env.LANG || "C",
+      ) &&
+      !stages[0].unique &&
+      !stages[0].numeric &&
+      !stages[0].human &&
+      stages[1]?.op === "select" &&
+      stages[1].first !== undefined
+    ) {
+      o.sort_by = "path";
+      o.descending = stages[0].desc;
+      stages.shift();
+    }
+    const select = stages[0];
+    if (
+      select?.op === "select" &&
+      (select.first !== undefined || select.last !== undefined || select.skip !== undefined) &&
+      !(select.last !== undefined && (select.first !== undefined || select.skip !== undefined))
+    ) {
+      o.limit = select.first;
+      o.skip = select.skip;
+      o.tail = select.last;
+      if (select.expand || select.columns)
+        stages[0] = { op: "select", expand: select.expand, columns: select.columns };
+      else stages.shift();
+    }
+  }
+  const s = stages[0];
+  if ((s?.op === "measure" && !s.field && !s.stats.length) || s?.op === "wc") {
+    o.mode = "count";
+    counted = true;
+    stages.shift();
+    if (s.op === "measure") aggregate = s;
+  } else if (!stages.length && countMember) {
+    o.mode = "count";
+    counted = true;
+  } else if (
+    o.limit === undefined &&
+    o.tail === undefined &&
+    !o.skip &&
+    s?.op === "measure" &&
+    s.field === "Length" &&
+    !source.names &&
+    source.style === "gci"
+  ) {
+    o.mode = "measure";
+    aggregate = s;
+    stages.shift();
+  } else if (
+    s?.op === "group" &&
+    s.field === "Extension" &&
+    source.style === "gci" &&
+    !source.names &&
+    o.limit === undefined &&
+    o.tail === undefined &&
+    !o.skip &&
+    (s.noElement || selectsGroupScalars(stages.slice(1)))
+  ) {
+    o.mode = "group_ext";
+    grouped = true;
+    stages.shift();
+  }
+  return { o, counted, aggregate, grouped };
+}
+function selectsGroupScalars(stages: Stage[]): boolean {
+  for (const s of stages) {
+    if (s.op === "sort" && (s.key === "Count" || s.key === "Name")) continue;
+    if (s.op !== "select") return false;
+    if (s.expand) return s.expand === "Count" || s.expand === "Name";
+    if (s.columns) return s.columns.every((c) => c.field === "Name" || c.field === "Count");
+  }
+  return false;
+}
+async function tree(plan: ShellPlan, source: Extract<Source, { op: "tree" }>, stages: Stage[], ctx: Context) {
+  const { o, counted, aggregate, grouped } = pushTree(source, stages, plan.member, plan.targets.length === 1);
+  const rows: Row[] = [];
+  let matched = 0;
+  const stats: MeasureStats = { count: 0, sum: 0, min: null, max: null, avg: null };
+  const groups = new Map<string, { name: string; count: number }>();
+  const next = stages[0];
+  const fuse = next?.op === "sls" && !source.names && !grouped && !counted && !aggregate;
+  if (fuse) stages.shift();
+  // A folder-size pipeline over immediate children is one subtree census, including
+  // when -Force differs between the outer and inner Get-ChildItem commands.
+  if (
+    next?.op === "rollup" &&
+    source.style === "gci" &&
+    !source.names &&
+    o.max_depth === 1 &&
+    !o.predicate &&
+    o.limit === undefined &&
+    !o.skip &&
+    o.tail === undefined &&
+    !o.sort_by &&
+    !o.name_globs &&
+    !o.all_name_globs &&
+    plan.targets.every((t) => !t.wildcard) &&
+    ["all", "ps_dirs"].includes(o.entry_kind ?? "all")
+  ) {
+    stages.shift();
+    for (const t of plan.targets) {
+      supported((await lstat(t.path)).isDirectory());
+      const d = await ctx.fs().du(
+        t.path,
+        {
+          max_depth: 1,
+          limit: 100001,
+          include_files: o.entry_kind !== "ps_dirs",
+          apparent_size: true,
+          files_only_size: true,
+          count_links: true,
+          skip_root_hidden: o.skip_win_hidden,
+          skip_hidden: !next.spec.force,
+        },
+        ctx.signal,
+      );
+      supported((!d.error_count || next.spec.silent) && d.entries.length < 100001);
+      for (const e of d.entries.sort(
+        (a, b) => Number(b.is_dir) - Number(a.is_dir) || collate(a.path, b.path),
+      )) {
+        const path = join(t.path, e.path);
+        const row: Row = {
+          kind: "entry",
+          path,
+          name: e.path,
+          parent: t.path,
+          extension: psExtension(e.path),
+          mtime: 0,
+          dir: e.is_dir,
+          length: e.logical_bytes,
+        };
+        rows.push(rollupRow(row, e.file_count ? e.logical_bytes : null, next.spec.columns));
+      }
+    }
+    return { rows, consumedMember: false, code: 0 };
+  }
+  for (const t of plan.targets) {
+    const info = await lstat(t.path);
+    supported(!info.isSymbolicLink() || source.style === "find");
+    const options = { ...o, path_prefix: t.display };
+    if (
+      source.plainChildren &&
+      !t.wildcard &&
+      !t.literal &&
+      info.isDirectory() &&
+      options.name_globs?.length &&
+      !options.name_globs.some((g) => matchesGlob(basename(t.path).toLowerCase(), g.pattern.toLowerCase()))
+    )
+      continue;
+    if (t.wildcard) options.all_name_globs = [...(options.all_name_globs ?? []), glob(t.wildcard, false)];
+    if (!info.isDirectory() && source.style !== "find") options.min_depth = 0;
+    if (fuse) {
+      supported(options.entry_kind !== "ps_dirs");
+      const result = await grepRows(
+        plan,
+        {
+          op: "grep",
+          style: "sls",
+          pattern: next.search.pattern,
+          numbers: true,
+          options: {
+            ...next.search.options,
+            candidates: options,
+            ignore_errors: options.ignore_errors || next.search.options.ignore_errors,
+          },
+        },
+        [t],
+        ctx,
+        stages,
+      );
+      rows.push(...result.rows);
+      continue;
+    }
+    const result = await ctx.fs().treeQuery(t.path, options, ctx.signal);
+    supported(!result.truncated);
+    let n = Math.max(0, result.total_matched - (options.skip ?? 0));
+    n = Math.min(n, options.limit ?? Infinity, options.tail ?? Infinity);
+    matched += n;
+    if (result.measure) {
+      const m = result.measure;
+      stats.count += m.count;
+      stats.sum += m.sum;
+      if (m.min !== null) stats.min = Math.min(stats.min ?? m.min, m.min);
+      if (m.max !== null) stats.max = Math.max(stats.max ?? m.max, m.max);
+    }
+    for (const g of result.groups) {
+      const key = g.key.toLowerCase();
+      const row = groups.get(key) ?? { name: g.key, count: 0 };
+      row.count += g.count;
+      groups.set(key, row);
+    }
+    if (source.listing && !counted) {
+      const names = result.entries.map((e) => displayPath(t, e.rel_path, "find"));
+      for (let i = 0; i < names.length; i += 100) {
+        const data = await filterProcess(
+          "find",
+          [...names.slice(i, i + 100), "-maxdepth", "0", "-ls"],
+          plan.cwd,
+          "",
+          ctx.signal,
+        );
+        rows.push(
+          ...data
+            .toString("utf8")
+            .replace(/\r?\n$/, "")
+            .split(/\r?\n/)
+            .map(scalar),
+        );
+      }
+    } else
+      for (const e of result.entries) {
+        if (source.style === "gci") {
+          rows.push(
+            source.names
+              ? scalar(e.rel_path ? e.rel_path.split("/").join(sep) : basename(t.path))
+              : fileRow(t.path, e),
+          );
+          continue;
+        }
+        let value = source.absolute ? resolve(t.path, e.rel_path) : displayPath(t, e.rel_path, source.style);
+        if (source.style === "fd" && e.is_dir) value += sep;
+        rows.push(scalar(value));
+      }
+  }
+  let consumedMember = false;
+  if (aggregate) {
+    stats.avg = stats.count ? stats.sum / stats.count : null;
+    if (!aggregate.field || stats.count)
+      rows.push(measure(counted ? matched : stats.count, counted ? undefined : stats, aggregate));
+  } else if (counted) {
+    rows.push(scalar(plan.stages.some((s) => s.op === "wc") ? await wcValue(matched, plan.cwd) : matched));
+    consumedMember =
+      (plan.member === "count" || plan.member === "array_count") && !plan.stages.some((s) => s.op === "wc");
+  } else if (grouped) {
+    rows.push(
+      ...[...groups.values()]
+        .sort((a, b) => collate(a.name, b.name))
+        .map((g) => ({ kind: "group" as const, ...g })),
+    );
+  }
+  return {
+    rows,
+    consumedMember,
+    code: ["where", "dir", "rg-files"].includes(source.style) && !matched ? 1 : 0,
+  };
+}
+function human(n: number): string {
+  if (n < 1024) return String(n);
+  const p = Math.min(6, Math.floor(Math.log(n) / Math.log(1024)));
+  const size = n / 1024 ** p,
+    rounded = size < 10 ? Math.ceil(size * 10) / 10 : Math.ceil(size);
+  return (rounded < 10 ? rounded.toFixed(1) : String(rounded)) + "KMGTPE"[p - 1];
+}
+async function duTargets(targets: Target[]) {
+  const expanded: Target[] = [];
+  for (const t of targets) {
+    if (!t.wildcard) {
+      expanded.push(t);
+      continue;
+    }
+    const names = (await readdir(t.path))
+      .filter((n) => !n.startsWith(".") && matchesGlob(n, t.wildcard!))
+      .sort(collate);
+    supported(names.length);
+    for (const name of names)
+      expanded.push({ path: join(t.path, name), display: t.display.slice(0, -t.wildcard.length) + name });
+  }
+  return expanded;
+}
+async function disk(plan: ShellPlan, s: Extract<Source, { op: "du" }>, ctx: Context) {
+  const rows: Row[] = [];
+  let total = 0;
+  const emit = (n: number, path: string) =>
+    rows.push(scalar((s.unit === "human" ? human(n) : Math.ceil(n / s.unit)) + "\t" + path));
+  const only = plan.targets.length === 1 ? plan.targets[0] : undefined;
+  if (only?.wildcard === "*" && s.summary) {
+    const result = await ctx
+      .fs()
+      .du(
+        only.path,
+        { ...s.options, max_depth: 1, include_files: true, skip_root_dotfiles: true, shell_order: false },
+        ctx.signal,
+      );
+    supported(
+      (!result.error_count || plan.silent) &&
+        result.entries.length > 0 &&
+        result.entries.length < 100001 &&
+        !result.multiple_links,
+    );
+    const key = s.options.apparent_size ? "logical_bytes" : "allocated_bytes";
+    for (const entry of result.entries.sort((a, b) => collate(a.path, b.path))) {
+      emit(entry[key], only.display.slice(0, -1) + entry.path);
+      total += entry[key];
+    }
+    if (s.total) emit(total, "total");
+    return rows;
+  }
+  const targets = await duTargets(plan.targets);
+  if (targets.length > 1) {
+    const ordered = targets.map((t) => (windows ? t.path.toLowerCase() : t.path)).sort();
+    supported(ordered.every((p, i) => !i || (p !== ordered[i - 1] && !p.startsWith(ordered[i - 1] + sep))));
+  }
+  for (const t of targets) {
+    if (s.options.exclude_globs?.some((g) => matchesGlob(basename(t.path), g) || matchesGlob(t.display, g)))
+      continue;
+    const du = await ctx.fs().du(t.path, { ...s.options, detect_links: targets.length > 1 }, ctx.signal);
+    supported(
+      (!du.error_count || plan.silent) &&
+        du.entries.length < 100001 &&
+        (!du.multiple_links || (s.summary && targets.length === 1)),
+    );
+    const bytes = s.options.apparent_size ? "logical_bytes" : "allocated_bytes";
+    for (const e of du.entries) emit(e[bytes], displayPath(t, e.path, "du"));
+    emit(du[bytes], t.display);
+    total += du[bytes];
+  }
+  if (s.total) emit(total, "total");
+  return rows;
+}
+async function grepRows(
+  plan: ShellPlan,
+  s: Extract<Source, { op: "grep" }>,
+  targets: Target[],
+  ctx: Context,
+  stages: Stage[],
+  pushCount = false,
+) {
+  const rows: Row[] = [];
+  const countStage = stages[0];
+  const reduce =
+    pushCount &&
+    (countStage?.op === "wc" ||
+      (countStage?.op === "measure" && !countStage.field && !countStage.stats.length)) &&
+    !s.options.mode &&
+    !(countStage.op === "measure" && countStage.line && (s.options.before_context || s.options.after_context)) &&
+    (s.style === "sls" || (!s.options.before_context && !s.options.after_context));
+  let matches = 0;
+  for (const t of targets) {
+    const info = await stat(t.path);
+    const o: ShellGrepOptions = { ...s.options };
+    if (t.wildcard) {
+      if (s.style === "sls")
+        o.candidates = {
+          powershell_order: true,
+          ...o.candidates,
+          max_depth: o.candidates?.max_depth ?? 1,
+          all_name_globs: [...(o.candidates?.all_name_globs ?? []), glob(t.wildcard, false)],
+        };
+      else o.include_globs = [t.wildcard, ...(o.include_globs ?? [])];
+    }
+    if (
+      stages[0]?.op === "select" &&
+      s.style !== "sls" &&
+      !o.before_context &&
+      !o.after_context &&
+      !(o.mode === "count" && s.style === "rg")
+    ) {
+      const n = stages[0].first;
+      if (n !== undefined) o.limit = (stages[0].skip ?? 0) + n;
+    }
+    supported(s.style !== "sls" || !info.isDirectory() || o.candidates !== undefined);
+    if (reduce) o.limit = 0;
+    const g = await ctx.fs().shellGrep(t.path, s.pattern, o, ctx.signal);
+    supported(!g.truncated);
+    matches += g.total_matches;
+    let lastPath = "",
+      lastNumber = 0,
+      displayThrough = 0;
+    for (const [i, row] of g.rows.entries()) {
+      const path = info.isDirectory() ? resolve(t.path, row.path) : t.path;
+      if (s.style === "sls") {
+        if (!row.is_match) continue;
+        const r: Extract<Row, { kind: "match" }> = {
+          kind: "match",
+          path,
+          row,
+          pattern: s.pattern,
+          ignoreCase: !!o.ignore_case,
+        };
+        if (o.before_context || o.after_context) {
+          r.before = [];
+          r.after = [];
+          r.displayBefore = [];
+          r.displayAfter = [];
+          if (lastPath !== path) displayThrough = 0;
+          for (let j = i - 1; j >= 0 && i - j <= (o.before_context ?? 0); j--) {
+            const v = g.rows[j];
+            if (v.path !== row.path || v.line_number !== row.line_number - (i - j)) break;
+            r.before.unshift(v.text);
+            if (v.line_number > displayThrough) r.displayBefore.unshift(v.text);
+          }
+          let nextHit = false;
+          for (let j = i + 1; j < g.rows.length && j - i <= (o.after_context ?? 0); j++) {
+            const v = g.rows[j];
+            if (v.path !== row.path || v.line_number !== row.line_number + j - i) break;
+            r.after.push(v.text);
+            nextHit ||= v.is_match;
+            if (!nextHit) r.displayAfter.push(v.text);
+          }
+          lastPath = path;
+          displayThrough = row.line_number + r.displayAfter.length;
+        }
+        rows.push(r);
+        continue;
+      }
+      const name = info.isDirectory() ? displayPath(t, row.path, s.style) : t.display;
+      if (o.mode === "files_without_match" || o.mode === "files_with_matches") {
+        rows.push(scalar(name));
+        continue;
+      }
+      const file = s.filename ?? (info.isDirectory() || targets.length > 1);
+      if (o.mode === "count") {
+        if (s.style !== "rg" || row.count) rows.push(scalar((file ? name + ":" : "") + row.count));
+        continue;
+      }
+      const separator = row.is_match ? ":" : "-";
+      if (
+        (o.before_context || o.after_context) &&
+        lastPath &&
+        (lastPath !== name || row.line_number !== lastNumber + 1)
+      )
+        rows.push(scalar("--"));
+      rows.push(
+        scalar((file ? name + separator : "") + (s.numbers ? row.line_number + separator : "") + row.text),
+      );
+      lastPath = name;
+      lastNumber = row.line_number;
+    }
+  }
+  if (reduce) {
+    stages.shift();
+    rows.push(
+      countStage.op === "wc"
+        ? scalar(await wcValue(matches, plan.cwd))
+        : measure(matches, undefined, countStage),
+    );
+  }
+  return { rows, code: s.style === "sls" || matches > 0 ? 0 : 1 };
+}
+function rollupRow(row: Row, bytes: number | null, columns: Column[]): Row {
+  const object = project(row, columns, bytes);
+  supported(object);
+  return object;
+}
+async function rollup(rows: Row[], s: Extract<Stage, { op: "rollup" }>, ctx: Context) {
+  const result: Row[] = [];
+  for (const row of rows) {
+    supported(row.kind === "entry");
+    const du = await ctx.fs().du(
+      row.path,
+      {
+        apparent_size: true,
+        include_files: false,
+        max_depth: 0,
+        limit: 0,
+        files_only_size: true,
+        count_links: true,
+        skip_hidden: !s.spec.force,
+      },
+      ctx.signal,
+    );
+    supported(!du.error_count || s.spec.silent);
+    result.push(rollupRow(row, du.file_count ? du.logical_bytes : null, s.spec.columns));
+  }
+  return result;
+}
+const strings = (rows: Row[]) =>
+  rows.map((r) => {
+    supported(r.kind === "text");
+    return String(r.value);
+  });
+function textSort(lines: string[], s: Extract<Stage, { op: "sort" }>) {
+  function value(line: string) {
+    const m = /^\s*([+-]?[\d.]+)\s*([KMGTPE]?)/i.exec(line);
+    return m ? Number(m[1]) * (s.human ? 1024 ** (" KMGTPE".indexOf(m[2].toUpperCase()) || 0) : 1) : 0;
+  }
+  lines.sort(
+    (a, b) =>
+      ((s.numeric || s.human ? value(a) - value(b) : 0) || Buffer.compare(Buffer.from(a), Buffer.from(b))) *
+      (s.desc ? -1 : 1),
+  );
+  return (s.unique ? [...new Set(lines)] : lines).map(scalar);
+}
+let wcWidth: Promise<number> | undefined;
+async function wcValue(n: number, cwd: string): Promise<string> {
+  if (process.platform !== "darwin") return String(n);
+  wcWidth ??= filterProcess("wc", ["-l"], cwd, "").then((b) => b.toString().trimEnd().length);
+  return String(n).padStart(await wcWidth);
+}
+
+function measureRows(rows: Row[], s: Extract<Stage, { op: "measure" }>): Row[] | undefined {
+  if (s.line) {
+    let lines = 0;
+    for (const row of rows) {
+      if (row.kind === "text" && typeof row.value === "string") {
+        const v = row.value;
+        lines += (v.match(/\n/g)?.length ?? 0) + Number(!!v && !v.endsWith("\n"));
+      } else if (row.kind === "match") {
+        lines += 1 + (row.displayBefore?.length ?? 0) + (row.displayAfter?.length ?? 0);
+      } else if (row.kind !== "object") lines++;
+    }
+    return [measure(lines, undefined, s)];
+  }
+  if (!s.field && !s.stats.length) return [measure(rows.length)];
+  const stats: MeasureStats = { count: 0, sum: 0, min: null, max: null, avg: null };
+  for (const row of rows) {
+    const value = s.field ? field(row, s.field) : row.kind === "text" ? row.value : undefined;
+    if (value === undefined) return undefined;
+    // DirectoryInfo has no Length/DirectoryName. A projected property containing null does count.
+    if (value === null && row.kind === "entry") continue;
+    stats.count++;
+    if (!s.stats.length || value === null) continue;
+    if (typeof value !== "number") return undefined;
+    stats.sum += value;
+    stats.min = Math.min(stats.min ?? value, value);
+    stats.max = Math.max(stats.max ?? value, value);
+  }
+  if (s.field && !stats.count) return [];
+  stats.avg = stats.count ? stats.sum / stats.count : null;
+  return [measure(stats.count, stats, s)];
+}
+
+function noElementGroups(rows: Row[], key: string): Row[] | undefined {
+  const groups = new Map<string | number | null, Extract<Row, { kind: "group" }>>();
+  for (const row of rows) {
+    const value = field(row, key);
+    if (value === undefined) return undefined;
+    const id = typeof value === "string" ? value.toLocaleLowerCase() : value;
+    const group = groups.get(id);
+    if (group) group.count++;
+    else groups.set(id, { kind: "group", name: String(value ?? ""), value, count: 1 });
+  }
+  return [...groups.values()].sort((a, b) => compareValues(a.value ?? null, b.value ?? null));
+}
+
+async function outputRows(
+  rows: Row[],
+  stages: Stage[],
+  member: string | undefined,
+  plan: ShellPlan,
+  ctx: Context,
+) {
+  let stageCode = 0;
+  const culture = ctx.fs().shellCulture;
+  const render = (data: Row[], rest: Stage[], property?: string, files = false) =>
+    renderObjects(data, rest, property, plan.cwd, ctx.signal, files, culture);
+  for (let i = 0; i < stages.length; i++) {
+    const s = stages[i];
+    ctx.signal?.throwIfAborted();
+    stageCode = 0;
+    if (s.op === "rollup") {
+      rows = await rollup(rows, s, ctx);
+      continue;
+    }
+    if (s.op === "sls") {
+      const targets = rows.map((r) => {
+        supported(r.kind === "entry" && !r.dir);
+        return { path: r.path, display: r.path };
+      });
+      const result = await grepRows(
+        plan,
+        { op: "grep", style: "sls", pattern: s.search.pattern, options: s.search.options, numbers: true },
+        targets,
+        ctx,
+        stages.slice(i + 1),
+      );
+      rows = result.rows;
+      continue;
+    }
+    if (s.op === "select") {
+      const selected = slice(rows, s);
+      if (s.columns) {
+        const objects = selected.map((row) => project(row, s.columns!));
+        if (objects.every((obj) => obj !== undefined)) {
+          rows = objects;
+          continue;
+        }
+      } else if (s.expand) {
+        const key = s.expand;
+        const expanded = selected.map((row): Row | undefined => {
+          const v = field(row, key);
+          return v == null ? undefined : { kind: "text", value: v, double: doubleField(row, key) };
+        });
+        if (expanded.every((r) => r !== undefined)) {
+          rows = expanded;
+          continue;
+        }
+      } else {
+        rows = selected;
+        continue;
+      }
+    }
+    if (s.op === "measure") {
+      const measured = measureRows(rows, s);
+      if (measured) {
+        rows = measured;
+        continue;
+      }
+    }
+    if (s.op === "group" && s.noElement) {
+      const groups = noElementGroups(rows, s.field);
+      if (groups) {
+        rows = groups;
+        continue;
+      }
+    }
+    if (s.op === "wc") {
+      rows = [scalar(await wcValue(rows.length, plan.cwd))];
+      continue;
+    }
+    if (s.op === "sort" && s.external) {
+      if (!windows && rows.length) {
+        const flags = [s.desc ? "r" : "", s.human ? "h" : s.numeric ? "n" : "", s.unique ? "u" : ""].join("");
+        const sorted = await filterProcess(
+          "sort",
+          flags ? ["-" + flags] : [],
+          plan.cwd,
+          strings(rows).join("\n") + "\n",
+          ctx.signal,
+        );
+        rows = sorted.toString("utf8").replace(/\n$/, "").split("\n").map(scalar);
+      } else rows = textSort(strings(rows), s);
+      continue;
+    }
+    if (s.op === "sort") {
+      const keyed = rows.map((row) => ({
+        row,
+        key: s.key
+          ? field(row, s.key)
+          : row.kind === "text"
+            ? row.value
+            : row.kind === "object"
+              ? ""
+              : row.kind === "entry"
+                ? row.name
+                : undefined,
+      }));
+      if (keyed.every((item) => item.key !== undefined)) {
+        keyed.sort((a, b) => compareValues(a.key!, b.key!) * (s.desc ? -1 : 1));
+        rows = keyed.map((item) => item.row);
+        continue;
+      }
+    }
+    if (s.op === "linegrep") {
+      const re = s.literal ? null : new RegExp(s.pattern, s.insensitive ? "i" : "");
+      rows = strings(rows)
+        .filter(
+          (v) =>
+            (re
+              ? re.test(v)
+              : s.insensitive
+                ? v.toLowerCase().includes(s.pattern.toLowerCase())
+                : v.includes(s.pattern)) !== s.invert,
+        )
+        .map(scalar);
+      stageCode = rows.length ? 0 : 1;
+      continue;
+    }
+    if (s.op === "out" && !s.string) continue;
+    // Out-String emits one pipeline string, including the formatter's final newline.
+    if (s.op === "out" || s.op === "format") {
+      let end = i;
+      if (s.op === "format") {
+        while (stages[end + 1]?.op === "out") {
+          const next = stages[++end];
+          if (next.op === "out" && next.string) break;
+        }
+      }
+      const last = stages[end];
+      if (last.op === "out" && last.string) {
+        const formatted = await render(rows, stages.slice(i, end + 1));
+        rows = [scalar(formatted.slice(0, -eol.length))];
+        i = end;
+        continue;
+      }
+    }
+    // Formatting and object cmdlets may precede another native stage. Preserve the
+    // ordered identities across that boundary instead of rerunning the traversal.
+    const boundary = stages.findIndex(
+      (stage, j) =>
+        j > i &&
+        (stage.op === "sls" ||
+          stage.op === "rollup" ||
+          stage.op === "wc" ||
+          stage.op === "linegrep" ||
+          (stage.op === "sort" && stage.external)),
+    );
+    if (boundary > i) {
+      const files = stages[boundary].op === "sls" || stages[boundary].op === "rollup";
+      const data = await render(rows, stages.slice(i, boundary), undefined, files);
+      if (files) {
+        const inputs = new Map(rows.flatMap((r) => (r.kind === "entry" ? [[r.path, r] as const] : [])));
+        const names: unknown = JSON.parse(data);
+        supported(Array.isArray(names));
+        rows = names.map((path) => {
+          const row = inputs.get(path);
+          supported(row);
+          return row;
+        });
+      } else
+        rows = data
+          ? data
+              .replace(/\r?\n$/, "")
+              .split(/\r?\n/)
+              .map(scalar)
+          : [];
+      i = boundary - 1;
+      continue;
+    }
+    return { text: await render(rows, stages.slice(i), member), code: 0 };
+  }
+  if (member) {
+    if (member === "array_count") rows = [scalar(rows.length)];
+    else if (
+      rows.length === 1 &&
+      (rows[0].kind === "measure" || rows[0].kind === "object" || rows[0].kind === "group")
+    ) {
+      const key = member === "sum" ? "Sum" : "Count";
+      let v = field(rows[0], key);
+      if (v === undefined && member === "count") v = 1;
+      rows = v == null ? [] : [{ kind: "text", value: v, double: doubleField(rows[0], key) }];
+    } else if (member === "count") rows = [scalar(rows.length)];
+    else return { text: await render(rows, [], member), code: stageCode };
+  }
+  const text = await render(rows, []);
+  return { text, code: stageCode };
+}
+
+export async function tryExecuteFastPath(
+  cmd: string,
+  cwd: string,
+  ctx: Context,
+): Promise<TerminalOutput | null> {
+  ctx.signal?.throwIfAborted();
+  const plan = planFastPath(cmd, cwd);
+  if (!plan) return null;
+  const start = performance.now();
+  try {
+    supported(
+      (await stat(cwd)).isDirectory() &&
+        (await stat(plan.cwd)).isDirectory() &&
+        !(await expandsInBash(plan)) &&
+        !(await customIgnores(plan)),
+    );
+    for (const loc of plan.locations) supported((await stat(loc)).isDirectory());
+    ctx.signal?.throwIfAborted();
+    const stages = [...plan.stages];
+    let rows: Row[],
+      code = 0,
+      member = plan.member;
+    if (plan.source.op === "tree") {
+      const result = await tree(plan, plan.source, stages, ctx);
+      rows = result.rows;
+      code = result.code;
+      if (result.consumedMember) member = undefined;
+    } else if (plan.source.op === "du") rows = await disk(plan, plan.source, ctx);
+    else {
+      const result = await grepRows(plan, plan.source, plan.targets, ctx, stages, true);
+      rows = result.rows;
+      code = result.code;
+    }
+    const result = await outputRows(rows, stages, member, plan, ctx);
+    let diagnostic = "";
+    if ((plan.source.style === "where" || plan.source.style === "dir") && code === 1 && !plan.silent)
+      diagnostic = await noMatchMessage(plan.source.style, plan.cwd);
+    if (
+      plan.stages.length &&
+      !(windows && plan.lastExit && !plan.stages.some((s) => s.op === "wc" || s.op === "linegrep"))
+    )
+      code = result.code;
+    ctx.signal?.throwIfAborted();
+    const bytes = Buffer.from(diagnostic + result.text);
+    const output = new OutputBuffer(Math.min(MAX_OUTPUT_BYTES, (ctx.maxTokens ?? 8000) * 4));
+    output.originalBytes = bytes.length;
+    output.append(bytes);
+    let full_output_path: string | undefined;
+    const partial = bytes.length > 16 * 1024 * 1024;
+    if (output.truncated) {
+      full_output_path = join(ctx.outputDirectory, ctx.allocLogId() + ".log");
+      await writeFile(full_output_path, bytes.subarray(0, 16 * 1024 * 1024), { flag: "wx", mode: 0o600 });
+      ctx.retainLog(full_output_path);
+    }
+    return {
+      output: output.text,
+      exit_code: code,
+      wall_time_seconds: Math.round((performance.now() - start) / 100) / 10,
+      original_token_count: Math.ceil(bytes.length / 4),
+      ...(full_output_path
+        ? { truncated: true, full_output_path, ...(partial ? { log_truncated: true } : {}) }
+        : {}),
+    };
+  } catch {
+    ctx.signal?.throwIfAborted();
+    return null;
+  }
+}

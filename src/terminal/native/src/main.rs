@@ -1,3 +1,4 @@
+mod fs;
 mod output;
 #[cfg(unix)]
 mod unix;
@@ -676,13 +677,35 @@ fn run_conpty_utf8_exec(shell: &OsStr, args: &[OsString]) -> ! {
 }
 
 fn main() -> Result<()> {
-    #[cfg(windows)]
-    {
-        let raw_args: Vec<OsString> = std::env::args_os().collect();
-        if raw_args.get(1).and_then(|arg| arg.to_str()) == Some("--conpty-utf8-exec") {
+    let raw_args: Vec<OsString> = std::env::args_os().collect();
+    match raw_args.get(1).and_then(|arg| arg.to_str()) {
+        #[cfg(windows)]
+        Some("--conpty-utf8-exec") => {
             let shell = raw_args.get(2).context("missing shell executable")?;
             run_conpty_utf8_exec(shell, &raw_args[3..]);
         }
+        Some("--fs-bridge") => {
+            #[cfg(windows)]
+            clear_std_handle_inherit()?;
+            return fs::run_bridge();
+        }
+        Some("--du") => return fs::run_du_cli(&raw_args[2..]),
+        Some("--service-status") if raw_args.len() == 2 => {
+            println!("{}", fs::service_status());
+            return Ok(());
+        }
+        Some(
+            mode @ ("--install-service"
+            | "--uninstall-service"
+            | "--fs-service"
+            | "--service-status"),
+        ) => {
+            #[cfg(windows)]
+            return fs::win_service::run(mode, &raw_args[2..]);
+            #[cfg(not(windows))]
+            bail!("{mode} is only supported on Windows");
+        }
+        _ => {}
     }
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)

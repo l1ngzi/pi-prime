@@ -6,6 +6,8 @@ import { delimiter, dirname, isAbsolute, join, resolve } from "node:path";
 import { createInterface } from "node:readline";
 import { fileURLToPath } from "node:url";
 import { MAX_OUTPUT_BYTES, OutputBuffer } from "./output.ts";
+import { FsRuntime } from "./fs-runtime.ts";
+import { tryExecuteFastPath } from "./fast-path.ts";
 import { artifactDirectory } from "../artifacts.ts";
 
 const WINDOWS = process.platform === "win32";
@@ -143,6 +145,9 @@ async function withLock<T>(locks: Map<number, Promise<void>>, id: number, signal
 }
 
 export class TerminalRuntime {
+  private fs?: FsRuntime;
+  private readonly fastShutdown = new AbortController();
+  private readonly fastRequests = new Set<Promise<TerminalOutput | null>>();
   private readonly child: ChildProcessWithoutNullStreams;
   readonly ready: Promise<void>;
   readonly sessions = new Map<number, Session>();
@@ -252,6 +257,20 @@ export class TerminalRuntime {
     });
   }
 
+  private getFs(): FsRuntime {
+    if (this.stopped || this.failure) throw this.failure ?? new Error("terminal session has ended");
+    if (!this.fs || this.fs.failed) this.fs = new FsRuntime();
+    return this.fs;
+  }
+
+  private allocId(): number {
+    if (this.usedIds.size === 900_000) throw new Error("terminal session IDs exhausted; reload to start a new runtime");
+    let id: number;
+    do { id = randomInt(100_000, 1_000_000); } while (this.usedIds.has(id));
+    this.usedIds.add(id);
+    return id;
+  }
+
   private async open(cmd: string, cwd: string, tty: boolean, signal?: AbortSignal): Promise<Session> {
     // ID zero is reserved for allocation; waits on different sessions remain parallel.
     return withLock(this.locks, 0, signal, async () => {
@@ -265,10 +284,7 @@ export class TerminalRuntime {
         this.retainedLogs.add(victim.logPath);
         await this.close(victim.id);
       }
-      if (this.usedIds.size === 900_000) throw new Error("terminal session IDs exhausted; reload to start a new runtime");
-      let id: number;
-      do { id = randomInt(100_000, 1_000_000); } while (this.usedIds.has(id));
-      this.usedIds.add(id);
+      const id = this.allocId();
       await this.request({ op: "spawn", session_id: id, cmd, cwd, tty });
       const session: Session = {
         id, cmd, tty, cwd, busy: true, pendingInputs: 0, pendingInterrupts: 0, lastUsed: performance.now(), exitCode: null,
@@ -392,6 +408,28 @@ export class TerminalRuntime {
     const started = performance.now();
     validateUnicode(options.cmd, "cmd");
     validateUnicode(options.cwd, "cwd");
+    options.signal?.throwIfAborted();
+    let waitMs = Math.min(MAX_WAIT_MS, Math.max(0, options.yield_time_ms ?? DEFAULT_WAIT_MS));
+    if (!options.tty && waitMs > 0 && process.env.PI_PRIME_FAST_PATH !== "0") {
+      const timeout = AbortSignal.timeout(waitMs);
+      const signals = [this.fastShutdown.signal, timeout];
+      if (options.signal) signals.push(options.signal);
+      const request = tryExecuteFastPath(options.cmd, options.cwd, {
+        fs: () => this.getFs(), maxTokens: options.max_output_tokens, signal: AbortSignal.any(signals),
+        outputDirectory: this.outputDirectory, allocLogId: () => this.allocId(), retainLog: path => this.retainedLogs.add(path),
+      });
+      this.fastRequests.add(request);
+      try {
+        const output = await request;
+        if (output) return output;
+      } catch (error) {
+        options.signal?.throwIfAborted();
+        if (!timeout.aborted || this.stopped) throw error;
+        // The remaining work needs a resumable session. Its first poll is immediate.
+        waitMs = 0;
+      } finally { this.fastRequests.delete(request); }
+      options.signal?.throwIfAborted();
+    }
     const session = await this.open(options.cmd, options.cwd, options.tty ?? false, options.signal);
     try {
       options.update?.({
@@ -400,7 +438,7 @@ export class TerminalRuntime {
         session_id: session.id,
         original_token_count: 0,
       });
-      return await withLock(this.locks, session.id, undefined, () => this.collect(session, started, Math.min(MAX_WAIT_MS, Math.max(0, options.yield_time_ms ?? DEFAULT_WAIT_MS)), options.max_output_tokens, options.signal, { settleOutput: session.tty && options.yield_time_ms === undefined, polling: true, update: options.update }));
+      return await withLock(this.locks, session.id, undefined, () => this.collect(session, started, waitMs, options.max_output_tokens, options.signal, { settleOutput: session.tty && options.yield_time_ms === undefined, polling: true, update: options.update }));
     } finally { session.busy = false; session.lastUsed = performance.now(); }
   }
 
@@ -502,6 +540,7 @@ export class TerminalRuntime {
   dispose(): Promise<void> {
     if (this.shutdown) return this.shutdown;
     this.stopped = true;
+    this.fastShutdown.abort(new Error("terminal session has ended"));
     this.shutdown = new Promise<void>((resolve, reject) => {
       const timer = setTimeout(() => this.child.kill(), 3000);
       const finish = () => {
@@ -512,7 +551,7 @@ export class TerminalRuntime {
         this.child.stdin.destroy();
         this.child.stdout.destroy();
         this.child.stderr.destroy();
-        this.finishLogs().then(() => resolve(), reject);
+        Promise.all([this.fs?.dispose(), Promise.allSettled(this.fastRequests)]).then(() => this.finishLogs()).then(resolve, reject);
       };
       this.child.once("exit", finish);
       this.child.once("close", finish);

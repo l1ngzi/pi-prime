@@ -6,6 +6,7 @@ import {
 import { fileURLToPath } from "node:url";
 import { Type } from "typebox";
 import { resolveFilePath } from "../file-contract.ts";
+import { probeServiceStatus, installMftService, uninstallMftService } from "./fs-runtime.ts";
 import { terminalOutputSchema } from "./output.ts";
 import { execRenderers, writeRenderers } from "./render.ts";
 import { MAX_WAIT_MS, resolveBinaryPath, shellPath, TerminalRuntime, type TerminalOutput } from "./runtime.ts";
@@ -227,10 +228,26 @@ export default function betterTerminal(pi: ExtensionAPI): void {
   });
 
   pi.registerCommand("terminal", {
-    description: "List terminal sessions, or /terminal close <session_id|all> to terminate live process trees.",
+    description: "List terminal sessions, /terminal close <id|all>, or /terminal fs [status|install|uninstall].",
     async handler(args, ctx) {
-      const active = await get();
       const [command, target, extra] = args.trim().split(/\s+/);
+      if (command === "fs") {
+        if (extra || target && !["status", "install", "uninstall"].includes(target)) throw new Error("Usage: /terminal fs [status|install|uninstall]");
+        if (!windows && target && target !== "status") {
+          ctx.ui.notify("Native parallel filesystem queries are active by default. The optional NTFS service is available on Windows.", "info");
+          return;
+        }
+        if (target === "install") await installMftService();
+        if (target === "uninstall") await uninstallMftService();
+        const status = await probeServiceStatus();
+        if (target === "install" && !status.reachable) throw new Error("pi-prime-fs-svc was installed but its metadata pipe is unavailable.");
+        if (target === "uninstall" && status.installed) throw new Error("pi-prime-fs-svc is still registered.");
+        const state = status.reachable ? "pi-prime-fs-svc is active ($MFT + USN)." :
+          status.supported ? `pi-prime-fs-svc is ${status.installed ? "unavailable" : "not installed"}. Enable with /terminal fs install.` : "";
+        ctx.ui.notify(["Native parallel filesystem queries are active by default.", state].filter(Boolean).join(" "), "info");
+        return;
+      }
+      const active = await get();
       if (!command) {
         const lines = active.list().map(session => `${session.session_id} ${session.status === "running" ? "running" : `exited ${session.exit_code}`} ${session.tty ? "TTY" : "pipe"} ${session.command}`);
         ctx.ui.notify(lines.join("\n") || "No terminal sessions.", "info");

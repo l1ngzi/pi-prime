@@ -5,12 +5,13 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test, { after, beforeEach } from "node:test";
 import { pathToFileURL } from "node:url";
-import { contentText, createAssistantMessageEventStream, getCurrentSystemPrompt, InMemoryCredentialStore, type Api, type AssistantMessage,
-	type Model, type ModelsSimpleStreamOptions, type TranscriptContext, type Usage } from "@earendil-works/pi-ai";
+import { contentText, createAssistantMessageEventStream, getCurrentSystemPrompt, InMemoryCredentialStore, InMemoryModelsStore, type Api, type AssistantMessage,
+	type Model, type ModelsSimpleStreamOptions, type Provider, type TranscriptContext, type Usage } from "@earendil-works/pi-ai";
 import { AgentSession, createAgentSession, DefaultResourceLoader, ModelRegistry, ModelRuntime, SessionManager, SettingsManager, type CompactionResult, type ExtensionAPI,
 	type ExtensionContext, type ExtensionHandler, type SessionBeforeCompactEvent, type SessionBeforeCompactResult,
 	type ToolDefinition, type ToolExposure } from "@earendil-works/pi-coding-agent";
 import compact from "../src/compact.ts";
+import google from "../src/google.ts";
 import { constraintFooter } from "../src/constraint-memory.ts";
 import sessionRecall from "../src/session-recall.ts";
 import { piRoot } from "./pi-sdk.mjs";
@@ -911,7 +912,7 @@ test("Pi's manual compaction activates recall and a later native handoff preserv
 
 test("Google merges its JSON schema into config and other APIs can return fenced JSON", async () => {
 	await configure({ serviceTier: "priority", openRouterRouting: { zdr: true } });
-	for (const api of ["google-generative-ai", "google-vertex", "anthropic-messages", "bedrock-converse-stream", "pi-messages"] as const) {
+	for (const api of ["google-interactions", "google-generative-ai", "google-vertex", "anthropic-messages", "bedrock-converse-stream", "pi-messages"] as const) {
 		const model = { ...active, api, reasoning: false };
 		const f = setup({ model, reply: () => assistant("```json\n" + draft(" Handoff ", ["Keep the originals"]) + "\n```") });
 		const result = await f.success();
@@ -921,10 +922,46 @@ test("Google merges its JSON schema into config and other APIs can return fenced
 		assert.ok(!("reasoning" in call.options));
 		assert.match(call.system, /Return only valid JSON with keys summary, remember, and forget/);
 		const base = { config: { temperature: 0 }, fixture: true };
-		if (api === "google-generative-ai" || api === "google-vertex") {
+		if (api === "google-interactions") {
+			assert.deepEqual(call.payload(base), { ...base, response_format: { type: "text", mime_type: "application/json", schema }, service_tier: "priority" });
+			assert.equal(call.payload({ service_tier: "standard" }).service_tier, "standard");
+		} else if (api === "google-generative-ai" || api === "google-vertex") {
 			assert.deepEqual(call.payload(base), { ...base, config: { temperature: 0, responseMimeType: "application/json", responseJsonSchema: schema } });
 		} else {
 			assert.equal(call.payload(base), base);
 		}
 	}
+});
+
+test("ModelRuntime sends Interactions structured output on the draft and preserves the tier on its plain-text rewrite", async t => {
+	const dir = process.env.PI_CODING_AGENT_DIR!;
+	const id = "gemini-4-hydrogen", baseUrl = "https://regional.example/v1beta";
+	await configure({ provider: "google", model: id, serviceTier: "flex" });
+	const modelsPath = join(dir, "models.json");
+	await writeFile(modelsPath, JSON.stringify({ providers: { google: { baseUrl, headers: { "x-route": "handoff" } } } }));
+	const credentials = new InMemoryCredentialStore();
+	await credentials.modify("google", async () => ({ type: "api_key", key: "offline" }));
+	const runtime = await ModelRuntime.create({ credentials, modelsPath, modelsStore: new InMemoryModelsStore(), refreshOnCreate: false });
+	await google({ registerProvider: (provider: Provider) => runtime.registerNativeProvider(provider) } as ExtensionAPI);
+	const f = setup({ registry: new ModelRegistry(runtime) });
+	const requests: any[] = [];
+	t.mock.method(globalThis, "fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
+		const request = new Request(input, init);
+		assert.equal(request.url, baseUrl + "/interactions");
+		assert.equal(request.headers.get("x-goog-api-key"), "offline");
+		assert.equal(request.headers.get("x-route"), "handoff");
+		requests.push(await request.json());
+		const text = requests.length === 1 ? draft("a".repeat(7800)) : "Final handoff";
+		const event = { event_type: "interaction.completed", interaction: { id: "handoff", status: "completed",
+			steps: [{ type: "model_output", content: [{ type: "text", text }] }], usage: { total_input_tokens: 12, total_output_tokens: 4 } } };
+		return new Response("data: " + JSON.stringify(event) + "\n\n", { headers: { "content-type": "text/event-stream" } });
+	});
+	const result = await f.success();
+	assert.match(result.summary, /^Final handoff/);
+	assert.equal(result.usage.totalTokens, 32);
+	assert.deepEqual(requests.map(r => r.generation_config.thinking_level), ["medium", "low"]);
+	assert.ok(requests.every(r => r.model === id && r.service_tier === "flex" && r.system_instruction && !r.previous_interaction_id));
+	assert.deepEqual(requests[0].response_format, { type: "text", mime_type: "application/json", schema });
+	assert.equal(requests[1].response_format, undefined);
+	assert.deepEqual(f.notices, []);
 });
