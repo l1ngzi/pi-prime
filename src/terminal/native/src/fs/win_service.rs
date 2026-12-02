@@ -1001,6 +1001,46 @@ impl ServiceConfig {
         valid_target(&path).ok()?;
         Some(path)
     }
+    fn user_sid(&self) -> Option<String> {
+        let mut argc = 0;
+        let argv = unsafe { (shell32().ok()?.argv)(self.command.as_ptr(), &mut argc) };
+        if argv.is_null() {
+            return None;
+        }
+        let _release = Local(argv.cast());
+        let args: Vec<_> = unsafe { std::slice::from_raw_parts(argv, argc as usize) }
+            .iter()
+            .map(|&arg| unsafe { from_wide_z(arg) })
+            .collect();
+        if args.len() == 4 && args[1] == "--fs-service" && args[2] == "--user-sid" {
+            return canonical_sid(args[3].to_str()?).ok();
+        }
+        None
+    }
+    fn is_local_system(&self) -> bool {
+        let n = self
+            .account
+            .iter()
+            .position(|&c| c == 0)
+            .unwrap_or(self.account.len());
+        let name = String::from_utf16_lossy(&self.account[..n]);
+        let trimmed = name.trim();
+        trimmed.is_empty()
+            || trimmed.eq_ignore_ascii_case("LocalSystem")
+            || trimmed.eq_ignore_ascii_case(r".\LocalSystem")
+            || trimmed.eq_ignore_ascii_case(r"NT AUTHORITY\SYSTEM")
+    }
+    fn is_managed_by(&self, caller_sid: &str) -> Option<PathBuf> {
+        if self.kind != SERVICE_WIN32_OWN_PROCESS
+            || self.start != SERVICE_AUTO_START
+            || self.error_control != SERVICE_ERROR_NORMAL
+            || !self.is_local_system()
+            || self.user_sid().as_deref() != Some(caller_sid)
+        {
+            return None;
+        }
+        self.installed_copy()
+    }
 }
 impl Sc {
     fn new(h: SC_HANDLE) -> io::Result<Self> {
@@ -1112,30 +1152,247 @@ impl Drop for Sc {
         }
     }
 }
-fn service_process() -> io::Result<Option<SERVICE_STATUS_PROCESS>> {
-    Sc::manager(SC_MANAGER_CONNECT)?
-        .service(SERVICE_QUERY_STATUS)?
-        .map(|s| s.status())
-        .transpose()
+fn service_process_and_config()
+-> io::Result<Option<(SERVICE_STATUS_PROCESS, Option<ServiceConfig>)>> {
+    let scm = Sc::manager(SC_MANAGER_CONNECT)?;
+    match scm.service(SERVICE_QUERY_STATUS | SERVICE_QUERY_CONFIG) {
+        Ok(Some(s)) => {
+            let st = s.status()?;
+            let cfg = s.config().ok();
+            Ok(Some((st, cfg)))
+        }
+        Ok(None) => Ok(None),
+        Err(e) if e.raw_os_error() == Some(ERROR_ACCESS_DENIED as i32) => scm
+            .service(SERVICE_QUERY_STATUS)?
+            .map(|s| Ok((s.status()?, None)))
+            .transpose(),
+        Err(e) => Err(e),
+    }
 }
+fn service_process() -> io::Result<Option<SERVICE_STATUS_PROCESS>> {
+    service_process_and_config().map(|opt| opt.map(|(st, _)| st))
+}
+fn classify_pipe_error(err: &anyhow::Error) -> &'static str {
+    for cause in err.chain() {
+        if let Some(io_err) = cause.downcast_ref::<io::Error>() {
+            if let Some(code) = io_err.raw_os_error() {
+                let code = code as u32;
+                if code == ERROR_ACCESS_DENIED {
+                    return "access_denied";
+                }
+                if code == ERROR_PIPE_BUSY {
+                    return "busy";
+                }
+                if code == ERROR_SEM_TIMEOUT || code == WAIT_TIMEOUT {
+                    return "timeout";
+                }
+            }
+            if io_err.kind() == io::ErrorKind::TimedOut {
+                return "timeout";
+            }
+        }
+    }
+    let msg = err.to_string();
+    if msg.contains("timed out") || msg.contains("Timed out") {
+        return "timeout";
+    }
+    "unavailable"
+}
+
+fn parse_semver(input: &str) -> Option<([&str; 3], Option<Vec<&str>>)> {
+    let trimmed = input.trim();
+    let trimmed = trimmed.strip_prefix('v').unwrap_or(trimmed);
+    let without_build = match trimmed.split_once('+') {
+        Some((head, build)) => {
+            if build.is_empty()
+                || build.split('.').any(|id| {
+                    id.is_empty() || !id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+                })
+            {
+                return None;
+            }
+            head
+        }
+        None => trimmed,
+    };
+    let (core, pre) = match without_build.split_once('-') {
+        Some((c, p)) => (c, Some(p)),
+        None => (without_build, None),
+    };
+    let mut parts = core.split('.');
+    let major = parts.next()?;
+    let minor = parts.next()?;
+    let patch = parts.next()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    let valid_num = |s: &str| {
+        !s.is_empty()
+            && s.bytes().all(|b| b.is_ascii_digit())
+            && (s.len() == 1 || !s.starts_with('0'))
+    };
+    if !valid_num(major) || !valid_num(minor) || !valid_num(patch) {
+        return None;
+    }
+    let prerelease = match pre {
+        None => None,
+        Some(p) => {
+            let ids: Vec<&str> = p.split('.').collect();
+            if ids.is_empty() {
+                return None;
+            }
+            for id in &ids {
+                if id.is_empty() || !id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') {
+                    return None;
+                }
+                if id.bytes().all(|b| b.is_ascii_digit()) && id.len() > 1 && id.starts_with('0') {
+                    return None;
+                }
+            }
+            Some(ids)
+        }
+    };
+    Some(([major, minor, patch], prerelease))
+}
+
+fn cmp_decimal(a: &str, b: &str) -> std::cmp::Ordering {
+    a.len().cmp(&b.len()).then_with(|| a.cmp(b))
+}
+
+fn compare_semver(a: &str, b: &str) -> Option<std::cmp::Ordering> {
+    use std::cmp::Ordering;
+    let (ca, pa) = parse_semver(a)?;
+    let (cb, pb) = parse_semver(b)?;
+    for i in 0..3 {
+        let ord = cmp_decimal(ca[i], cb[i]);
+        if ord != Ordering::Equal {
+            return Some(ord);
+        }
+    }
+    match (pa, pb) {
+        (None, None) => Some(Ordering::Equal),
+        (None, Some(_)) => Some(Ordering::Greater),
+        (Some(_), None) => Some(Ordering::Less),
+        (Some(ia), Some(ib)) => {
+            for (xa, xb) in ia.iter().zip(ib.iter()) {
+                if xa == xb {
+                    continue;
+                }
+                let na = xa.bytes().all(|c| c.is_ascii_digit());
+                let nb = xb.bytes().all(|c| c.is_ascii_digit());
+                return Some(match (na, nb) {
+                    (true, true) => cmp_decimal(xa, xb),
+                    (true, false) => Ordering::Less,
+                    (false, true) => Ordering::Greater,
+                    (false, false) => xa.cmp(xb),
+                });
+            }
+            Some(ia.len().cmp(&ib.len()))
+        }
+    }
+}
+
 pub(super) fn status() -> Value {
-    let deadline = Instant::now() + Duration::from_millis(4);
-    let process = service_process();
-    let installed = match &process {
+    let mut query = service_process_and_config();
+    if matches!(
+        &query,
+        Ok(Some((p, _))) if p.dwCurrentState == SERVICE_START_PENDING
+    ) {
+        let wait_end = Instant::now() + Duration::from_millis(500);
+        while Instant::now() < wait_end {
+            std::thread::sleep(Duration::from_millis(25));
+            query = service_process_and_config();
+            if !matches!(
+                &query,
+                Ok(Some((p, _))) if p.dwCurrentState == SERVICE_START_PENDING
+            ) {
+                break;
+            }
+        }
+    }
+    let current_sid = user_sid().ok();
+    let managed = match &query {
+        Ok(Some((_, Some(cfg)))) => current_sid
+            .as_deref()
+            .is_some_and(|sid| cfg.is_managed_by(sid).is_some()),
+        // If the service exists but SCM denies SERVICE_QUERY_CONFIG, fail closed so we never
+        // loop UAC against an administrator-locked or custom service.
+        Ok(Some((_, None))) => false,
+        _ => true,
+    };
+    let service_state = match &query {
+        Ok(None) => "absent",
+        Ok(Some((p, cfg))) => match p.dwCurrentState {
+            SERVICE_RUNNING => "running",
+            SERVICE_STOPPED => match cfg {
+                Some(c) if c.start == SERVICE_DISABLED => "disabled",
+                Some(c) if c.user_sid().as_deref() != current_sid.as_deref() => "other_account",
+                Some(c)
+                    if c.start != SERVICE_AUTO_START
+                        || !c.is_local_system()
+                        || c.kind != SERVICE_WIN32_OWN_PROCESS
+                        || c.installed_copy().is_none() =>
+                {
+                    "custom"
+                }
+                _ => "stopped",
+            },
+            SERVICE_START_PENDING
+            | SERVICE_STOP_PENDING
+            | SERVICE_CONTINUE_PENDING
+            | SERVICE_PAUSE_PENDING => "pending",
+            _ => "unknown",
+        },
+        Err(_) => "unknown",
+    };
+    let installed = match &query {
         Ok(p) => p.is_some(),
         Err(e) => e.raw_os_error() == Some(ERROR_ACCESS_DENIED as i32),
     };
-    let running = process
+    let running = query
         .ok()
         .flatten()
+        .map(|(p, _)| p)
         .filter(|p| p.dwCurrentState == SERVICE_RUNNING);
-    let version = running.as_ref().and_then(|p| {
-        MftClient::connect(PIPE_NAME, 0, Some(p.dwProcessId))
-            .ok()?
-            .ping(deadline)
-            .ok()
-    });
+    let (version, pipe_error) = match running.as_ref() {
+        None => (None, None),
+        Some(p) => {
+            let overall = Instant::now() + Duration::from_millis(350);
+            let mut last_err: Option<&'static str> = None;
+            let mut got: Option<String> = None;
+            for attempt in 0..2 {
+                let remaining = overall.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    break;
+                }
+                let connect_ms = remaining.as_millis().min(CONNECT_MS as u128).max(1) as u32;
+                match MftClient::connect(PIPE_NAME, connect_ms, Some(p.dwProcessId))
+                    .and_then(|mut client| client.ping(overall))
+                {
+                    Ok(v) => {
+                        got = Some(v);
+                        last_err = None;
+                        break;
+                    }
+                    Err(e) => {
+                        let kind = classify_pipe_error(&e);
+                        last_err = Some(kind);
+                        if kind == "access_denied" || attempt == 1 {
+                            break;
+                        }
+                        if matches!(kind, "busy" | "timeout") {
+                            std::thread::sleep(Duration::from_millis(35));
+                        } else {
+                            break;
+                        }
+                    }
+                }
+            }
+            (got, last_err)
+        }
+    };
     json!({"supported":true,"installed":installed,"running":running.is_some(),"reachable":version.is_some(),
+        "service_state":service_state,"pipe_error":pipe_error,"supports_ensure":true,"managed":managed,
         "version":version,"binary_version":VERSION,"elevated":elevated(),"pipe":PIPE_NAME})
 }
 
@@ -1284,10 +1541,11 @@ fn elevate(args: &[&OsStr]) -> Result<()> {
         return Err(e.into());
     }
     let child = owned(info.hProcess)?;
-    ensure!(
-        unsafe { WaitForSingleObject(child.as_raw_handle().cast(), INFINITE) } == WAIT_OBJECT_0,
-        "Waiting for elevated installer failed"
-    );
+    match unsafe { WaitForSingleObject(child.as_raw_handle().cast(), 120_000) } {
+        WAIT_OBJECT_0 => {}
+        WAIT_TIMEOUT => bail!("Elevated service command timed out after 120 seconds"),
+        _ => bail!("Waiting for elevated installer failed"),
+    }
     let mut code = 0;
     ok(unsafe { GetExitCodeProcess(child.as_raw_handle().cast(), &mut code) })?;
     ensure!(
@@ -1334,10 +1592,70 @@ fn valid_target(path: &Path) -> Result<()> {
     Ok(())
 }
 
+fn trusted_sid(sid: PSID) -> Result<bool> {
+    Ok(matches!(
+        sid_text(sid)?.as_str(),
+        "S-1-5-18"
+            | "S-1-5-32-544"
+            | "S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464"
+    ))
+}
+
+fn verify_trusted_security(h: &OwnedHandle, dangerous: u32) -> Result<()> {
+    use winapi::um::{accctrl::SE_FILE_OBJECT, aclapi::GetSecurityInfo};
+    let (mut owner, mut acl, mut security_descriptor) = (null_mut(), null_mut(), null_mut());
+    let err = unsafe {
+        GetSecurityInfo(
+            h.as_raw_handle().cast(),
+            SE_FILE_OBJECT,
+            OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+            &mut owner,
+            null_mut(),
+            &mut acl,
+            null_mut(),
+            &mut security_descriptor,
+        )
+    };
+    if err != 0 {
+        return Err(io::Error::from_raw_os_error(err as i32).into());
+    }
+    let _release = Local(security_descriptor);
+    ensure!(
+        !owner.is_null() && !acl.is_null() && trusted_sid(owner)?,
+        "Service image path requires an administrator or system owner"
+    );
+    for i in 0..unsafe { (*acl).AceCount } {
+        let mut ace = null_mut();
+        ok(unsafe { GetAce(acl, i.into(), &mut ace) })?;
+        let header = unsafe { &*ace.cast::<ACE_HEADER>() };
+        if header.AceFlags & INHERIT_ONLY_ACE != 0 {
+            continue;
+        }
+        match header.AceType {
+            ACCESS_ALLOWED_ACE_TYPE => {
+                let a = unsafe { &*ace.cast::<ACCESS_ALLOWED_ACE>() };
+                if a.Mask & dangerous != 0 {
+                    ensure!(
+                        trusted_sid(std::ptr::addr_of!(a.SidStart).cast_mut().cast())?,
+                        "Service image path permits modification by a non-administrator"
+                    );
+                }
+            }
+            ACCESS_ALLOWED_OBJECT_ACE_TYPE
+            | ACCESS_ALLOWED_CALLBACK_ACE_TYPE
+            | ACCESS_ALLOWED_CALLBACK_OBJECT_ACE_TYPE
+            | ACCESS_ALLOWED_COMPOUND_ACE_TYPE => {
+                bail!("Cannot verify service image access rules")
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
 // Pin every ancestor during installation and reject directories where an ordinary
 // account could replace a component of the LocalSystem image path.
 fn protected_parent(target: &Path, create: bool) -> Result<Vec<OwnedHandle>> {
-    use winapi::um::{accctrl::SE_FILE_OBJECT, aclapi::GetSecurityInfo};
     let parent = target.parent().context("Missing service image directory")?;
     let root = wide(parent.ancestors().last().unwrap());
     let mut volume = [0; 64];
@@ -1354,14 +1672,6 @@ fn protected_parent(target: &Path, create: bool) -> Result<Vec<OwnedHandle>> {
     );
     let mut guards = Vec::new();
     let sd = descriptor("O:BAG:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;GRGX;;;BU)")?;
-    let trusted = |sid: PSID| -> Result<bool> {
-        Ok(matches!(
-            sid_text(sid)?.as_str(),
-            "S-1-5-18"
-                | "S-1-5-32-544"
-                | "S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464"
-        ))
-    };
     for dir in parent.ancestors().collect::<Vec<_>>().into_iter().rev() {
         let path = wide(dir);
         let open = || {
@@ -1396,58 +1706,12 @@ fn protected_parent(target: &Path, create: bool) -> Result<Vec<OwnedHandle>> {
                 == FILE_ATTRIBUTE_DIRECTORY,
             "Service image directories must be local directories without reparse points"
         );
-        let (mut owner, mut acl, mut security_descriptor) = (null_mut(), null_mut(), null_mut());
-        let err = unsafe {
-            GetSecurityInfo(
-                h.as_raw_handle().cast(),
-                SE_FILE_OBJECT,
-                OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
-                &mut owner,
-                null_mut(),
-                &mut acl,
-                null_mut(),
-                &mut security_descriptor,
-            )
-        };
-        if err != 0 {
-            return Err(io::Error::from_raw_os_error(err as i32).into());
-        }
-        let _release = Local(security_descriptor);
-        ensure!(
-            !owner.is_null() && !acl.is_null() && trusted(owner)?,
-            "Service image directory requires an administrator or system owner"
-        );
         let mut dangerous = DELETE | WRITE_DAC | WRITE_OWNER | FILE_DELETE_CHILD | GENERIC_ALL;
         if dir == parent {
             dangerous |=
                 FILE_ADD_FILE | FILE_ADD_SUBDIRECTORY | GENERIC_WRITE | FILE_WRITE_ATTRIBUTES;
         }
-        for i in 0..unsafe { (*acl).AceCount } {
-            let mut ace = null_mut();
-            ok(unsafe { GetAce(acl, i.into(), &mut ace) })?;
-            let header = unsafe { &*ace.cast::<ACE_HEADER>() };
-            if header.AceFlags & INHERIT_ONLY_ACE != 0 {
-                continue;
-            }
-            match header.AceType {
-                ACCESS_ALLOWED_ACE_TYPE => {
-                    let a = unsafe { &*ace.cast::<ACCESS_ALLOWED_ACE>() };
-                    if a.Mask & dangerous != 0 {
-                        ensure!(
-                            trusted(std::ptr::addr_of!(a.SidStart).cast_mut().cast())?,
-                            "Service image path permits modification by a non-administrator"
-                        );
-                    }
-                }
-                ACCESS_ALLOWED_OBJECT_ACE_TYPE
-                | ACCESS_ALLOWED_CALLBACK_ACE_TYPE
-                | ACCESS_ALLOWED_CALLBACK_OBJECT_ACE_TYPE
-                | ACCESS_ALLOWED_COMPOUND_ACE_TYPE => {
-                    bail!("Cannot verify service image directory access rules")
-                }
-                _ => {}
-            }
-        }
+        verify_trusted_security(&h, dangerous)?;
         guards.push(h);
     }
     Ok(guards)
@@ -1525,16 +1789,17 @@ fn stage(source: &Path, target: &Path) -> Result<Staged> {
         return Ok(temp);
     }
 }
-fn start(service: &Sc) -> Result<()> {
+fn start_expecting(service: &Sc, expected_version: Option<&str>) -> Result<String> {
     ok(unsafe { StartServiceW(service.0, 0, null_mut()) })?;
     let end = Instant::now() + Duration::from_secs(5);
     while Instant::now() < end {
         let state = service.status()?;
         if state.dwCurrentState == SERVICE_RUNNING
             && let Ok(mut client) = MftClient::connect(PIPE_NAME, 0, Some(state.dwProcessId))
-            && client.ping(end).is_ok_and(|v| v == VERSION)
+            && let Ok(v) = client.ping(end)
+            && expected_version.is_none_or(|want| v == want)
         {
-            return Ok(());
+            return Ok(v);
         }
         ensure!(
             state.dwCurrentState != SERVICE_STOPPED,
@@ -1544,6 +1809,10 @@ fn start(service: &Sc) -> Result<()> {
         std::thread::sleep(Duration::from_millis(20));
     }
     bail!("Metadata service did not answer ping within 5 seconds")
+}
+
+fn start(service: &Sc) -> Result<()> {
+    start_expecting(service, Some(VERSION)).map(|_| ())
 }
 
 // The mutex spans file publication, SCM configuration and the startup probe.
@@ -1576,9 +1845,200 @@ impl Drop for Maintenance {
     }
 }
 
+struct LocalEnsureLock(OwnedHandle);
+impl LocalEnsureLock {
+    fn lock() -> Result<Self> {
+        let h = owned(unsafe {
+            CreateMutexW(
+                null_mut(),
+                0,
+                wide(r"Local\pi-prime-fs-svc-ensure").as_ptr(),
+            )
+        })?;
+        ensure!(
+            matches!(
+                unsafe { WaitForSingleObject(h.as_raw_handle().cast(), 60_000) },
+                WAIT_OBJECT_0 | WAIT_ABANDONED
+            ),
+            "Timed out waiting for another startup service check"
+        );
+        Ok(Self(h))
+    }
+}
+impl Drop for LocalEnsureLock {
+    fn drop(&mut self) {
+        unsafe {
+            ReleaseMutex(self.0.as_raw_handle().cast());
+        }
+    }
+}
+
+fn verify_service_image(img: &Path) -> Result<Vec<OwnedHandle>> {
+    valid_target(img)?;
+    let mut guards = protected_parent(img, false)?;
+    // Open the service executable itself with FILE_FLAG_OPEN_REPARSE_POINT and verify both
+    // its file attributes and its own owner/DACL so a non-admin writable binary is never
+    // started under LocalSystem.
+    let h = owned(unsafe {
+        CreateFileW(
+            wide(img).as_ptr(),
+            READ_CONTROL | FILE_READ_ATTRIBUTES,
+            FILE_SHARE_READ,
+            null_mut(),
+            OPEN_EXISTING,
+            FILE_FLAG_OPEN_REPARSE_POINT,
+            null_mut(),
+        )
+    })?;
+    let mut info = std::mem::MaybeUninit::<BY_HANDLE_FILE_INFORMATION>::uninit();
+    ok(unsafe { GetFileInformationByHandle(h.as_raw_handle().cast(), info.as_mut_ptr()) })?;
+    let attrs = unsafe { info.assume_init() }.dwFileAttributes;
+    ensure!(
+        attrs & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT) == 0,
+        "Service image must be a regular non-reparse file"
+    );
+    let dangerous = DELETE
+        | WRITE_DAC
+        | WRITE_OWNER
+        | FILE_WRITE_DATA
+        | FILE_APPEND_DATA
+        | FILE_WRITE_ATTRIBUTES
+        | FILE_WRITE_EA
+        | GENERIC_WRITE
+        | GENERIC_ALL;
+    verify_trusted_security(&h, dangerous)?;
+    guards.push(h);
+    Ok(guards)
+}
+
+fn process_image_path(pid: u32) -> Option<PathBuf> {
+    if pid == 0 {
+        return None;
+    }
+    let h = owned(unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) }).ok()?;
+    let mut buf = vec![0u16; 512];
+    loop {
+        let mut len = buf.len() as u32;
+        if unsafe {
+            QueryFullProcessImageNameW(h.as_raw_handle().cast(), 0, buf.as_mut_ptr(), &mut len)
+        } != 0
+        {
+            return Some(PathBuf::from(OsString::from_wide(&buf[..len as usize])));
+        }
+        if io::Error::last_os_error().raw_os_error() == Some(ERROR_INSUFFICIENT_BUFFER as i32)
+            && buf.len() < 32_768
+        {
+            buf.resize(buf.len() * 2, 0);
+            continue;
+        }
+        return None;
+    }
+}
+
+fn needs_ensure_elevation() -> bool {
+    use std::cmp::Ordering;
+    let st = status();
+    if st["managed"].as_bool() == Some(false) {
+        return false;
+    }
+    if matches!(
+        st["service_state"].as_str(),
+        Some("disabled" | "other_account" | "custom" | "pending" | "unknown")
+    ) {
+        return false;
+    }
+    if st["running"].as_bool() == Some(true) && st["reachable"].as_bool() != Some(true) {
+        return false;
+    }
+    if st["reachable"].as_bool() == Some(true)
+        && let Some(ver) = st["version"].as_str()
+    {
+        return ver != VERSION && compare_semver(ver, VERSION) == Some(Ordering::Less);
+    }
+    true
+}
+
 fn install(target: &Path, sid: &str) -> Result<()> {
-    use std::os::windows::fs::MetadataExt;
     let _maintenance = Maintenance::lock()?;
+    install_locked(target, sid, None)
+}
+
+fn ensure_service(target: &Path, caller_sid: &str) -> Result<()> {
+    use std::cmp::Ordering;
+    let _maintenance = Maintenance::lock()?;
+    let scm = Sc::manager(SC_MANAGER_CONNECT | SC_MANAGER_CREATE_SERVICE)?;
+    let access = SERVICE_QUERY_STATUS | SERVICE_QUERY_CONFIG | SERVICE_START;
+    let Some(service) = scm.service(access)? else {
+        drop(scm);
+        return install_locked(target, caller_sid, None);
+    };
+    let Ok(cfg) = service.config() else {
+        // Cannot inspect existing SCM configuration; never modify automatically.
+        return Ok(());
+    };
+    // Only manage standard pi-prime services owned by this caller (auto-start LocalSystem,
+    // normal error control, exact `--fs-service --user-sid <caller_sid>`). Never touch
+    // admin-disabled, manual-start, custom-account, or other-user registrations.
+    let Some(img) = cfg.is_managed_by(caller_sid) else {
+        return Ok(());
+    };
+    // Verify the registered image, its own owner/DACL, and its ancestor ACLs BEFORE starting or replacing it.
+    let Ok(image_guards) = verify_service_image(&img) else {
+        return Ok(());
+    };
+    let mut state = service.status()?;
+    if state.dwCurrentState == SERVICE_START_PENDING {
+        let wait_end = Instant::now() + Duration::from_millis(1500);
+        while Instant::now() < wait_end && state.dwCurrentState == SERVICE_START_PENDING {
+            std::thread::sleep(Duration::from_millis(25));
+            state = service.status()?;
+        }
+    }
+    let live_version = match state.dwCurrentState {
+        SERVICE_STOPPED => match start_expecting(&service, None) {
+            Ok(v) => Some(v),
+            // If starting failed or timed out before reporting its version, never overwrite
+            // automatically (could downgrade a newer binary or fight an admin policy).
+            Err(_) => return Ok(()),
+        },
+        SERVICE_RUNNING => {
+            // Fail closed if we cannot confirm the running process matches SCM's configured image,
+            // so a newer binary already staged pending restart is never overwritten.
+            let Some(running_img) = process_image_path(state.dwProcessId) else {
+                return Ok(());
+            };
+            if !identical_path(&running_img, &img) {
+                return Ok(());
+            }
+            let deadline = Instant::now() + Duration::from_millis(500);
+            MftClient::connect(PIPE_NAME, CONNECT_MS, Some(state.dwProcessId))
+                .and_then(|mut c| c.ping(deadline))
+                .ok()
+        }
+        _ => return Ok(()),
+    };
+    let Some(live) = live_version else {
+        return Ok(());
+    };
+    if live == VERSION {
+        return Ok(());
+    }
+    match compare_semver(&live, VERSION) {
+        Some(Ordering::Less) => {
+            drop(image_guards);
+            drop(service);
+            drop(scm);
+            // Upgrade in place at the existing verified image path so custom `--target` paths are preserved,
+            // re-verifying managed ownership under SCM before modifying.
+            install_locked(&img, caller_sid, Some(caller_sid))
+        }
+        // Never downgrade a newer or non-semver custom service automatically.
+        _ => Ok(()),
+    }
+}
+
+fn install_locked(target: &Path, sid: &str, require_managed_sid: Option<&str>) -> Result<()> {
+    use std::os::windows::fs::MetadataExt;
     let source = std::env::current_exe()?;
     let _guards = protected_parent(target, true)?;
     let scm = Sc::manager(SC_MANAGER_CONNECT | SC_MANAGER_CREATE_SERVICE)?;
@@ -1590,6 +2050,11 @@ fn install(target: &Path, sid: &str) -> Result<()> {
         | SERVICE_CHANGE_CONFIG;
     let mut service = scm.service(access)?;
     let old = service.as_ref().map(Sc::config).transpose()?;
+    if let (Some(required_sid), Some(old_cfg)) = (require_managed_sid, old.as_ref())
+        && old_cfg.is_managed_by(required_sid).is_none()
+    {
+        return Ok(());
+    }
     let old_copy = old.as_ref().and_then(ServiceConfig::installed_copy);
     let replacing = old_copy.as_ref().is_some_and(|p| identical_path(p, target));
     let present = match fs::symlink_metadata(target) {
@@ -1706,11 +2171,16 @@ pub(crate) fn run(mode: &str, args: &[OsString]) -> Result<()> {
     let mut args = args.iter();
     while let Some(flag) = args.next() {
         match flag.to_str() {
-            Some("--target") if mode == "--install-service" && target.is_none() => {
+            Some("--target")
+                if matches!(mode, "--install-service" | "--ensure-service") && target.is_none() =>
+            {
                 target = Some(PathBuf::from(args.next().context("Missing --target path")?))
             }
             Some("--user-sid")
-                if matches!(mode, "--install-service" | "--fs-service") && sid.is_none() =>
+                if matches!(
+                    mode,
+                    "--install-service" | "--ensure-service" | "--fs-service"
+                ) && sid.is_none() =>
             {
                 sid = Some(canonical_sid(
                     args.next()
@@ -1719,7 +2189,10 @@ pub(crate) fn run(mode: &str, args: &[OsString]) -> Result<()> {
                 )?)
             }
             Some("--elevated-child")
-                if matches!(mode, "--install-service" | "--uninstall-service") && !attempted =>
+                if matches!(
+                    mode,
+                    "--install-service" | "--ensure-service" | "--uninstall-service"
+                ) && !attempted =>
             {
                 attempted = true
             }
@@ -1732,7 +2205,7 @@ pub(crate) fn run(mode: &str, args: &[OsString]) -> Result<()> {
     );
     match mode {
         "--fs-service" => dispatch(sid.map_or_else(user_sid, Ok)?),
-        "--install-service" => {
+        "--install-service" | "--ensure-service" => {
             let target = std::path::absolute(target.map_or_else(default_target, Ok)?)?;
             valid_target(&target)?;
             let sid = if elevated() {
@@ -1741,8 +2214,23 @@ pub(crate) fn run(mode: &str, args: &[OsString]) -> Result<()> {
                 user_sid()?
             };
             if elevated() {
-                install(&target, &sid)
+                if mode == "--ensure-service" {
+                    ensure_service(&target, &sid)
+                } else {
+                    install(&target, &sid)
+                }
             } else {
+                // Serialize concurrent unprivileged `--ensure-service` startups per user session
+                // so two Pi windows opening together only trigger one UAC prompt.
+                let _ensure_guard = if mode == "--ensure-service" {
+                    let guard = LocalEnsureLock::lock()?;
+                    if !needs_ensure_elevation() {
+                        return Ok(());
+                    }
+                    Some(guard)
+                } else {
+                    None
+                };
                 elevate(&[
                     mode.as_ref(),
                     "--target".as_ref(),
@@ -1906,6 +2394,49 @@ mod tests {
         assert!(valid_target(Path::new(r"\\server\share\svc.exe")).is_err());
         assert!(valid_target(Path::new(r"C:\bin\other:svc.exe")).is_err());
         assert!(valid_target(Path::new("relative.exe")).is_err());
+
+        let cfg = ServiceConfig::metadata(
+            Path::new(r"C:\ProgramData\pi-prime\pi-prime-fs-svc.exe"),
+            "S-1-5-18",
+        );
+        assert_eq!(cfg.user_sid().as_deref(), Some("S-1-5-18"));
+        assert!(cfg.is_local_system());
+        assert!(cfg.is_managed_by("S-1-5-18").is_some());
+        assert!(cfg.is_managed_by("S-1-5-21-1-2-3-1001").is_none());
+        let mut custom_start = ServiceConfig::metadata(
+            Path::new(r"C:\ProgramData\pi-prime\pi-prime-fs-svc.exe"),
+            "S-1-5-18",
+        );
+        custom_start.start = SERVICE_DEMAND_START;
+        assert!(custom_start.is_managed_by("S-1-5-18").is_none());
+        let mut custom_acct = ServiceConfig::metadata(
+            Path::new(r"C:\ProgramData\pi-prime\pi-prime-fs-svc.exe"),
+            "S-1-5-18",
+        );
+        custom_acct.account = wide(r"NT AUTHORITY\LocalService");
+        assert!(!custom_acct.is_local_system());
+        assert!(custom_acct.is_managed_by("S-1-5-18").is_none());
+
+        assert_eq!(
+            compare_semver("0.1.8", "0.1.9"),
+            Some(std::cmp::Ordering::Less)
+        );
+        assert_eq!(
+            compare_semver("0.1.10", "0.1.9"),
+            Some(std::cmp::Ordering::Greater)
+        );
+        assert_eq!(
+            compare_semver("0.1.9-rc.1", "0.1.9"),
+            Some(std::cmp::Ordering::Less)
+        );
+        assert_eq!(
+            compare_semver("0.1.9-9007199254740992", "0.1.9-9007199254740993"),
+            Some(std::cmp::Ordering::Less)
+        );
+        assert_eq!(compare_semver("0.1.8-rc..1", "0.1.8"), None);
+        assert_eq!(compare_semver("0.01.8", "0.1.8"), None);
+        assert_eq!(compare_semver("0.1.8-01", "0.1.8"), None);
+        assert_eq!(compare_semver("custom", "0.1.8"), None);
         assert!(valid_target(Path::new(r"C:\ProgramData\pi-prime\svc.exe")).is_ok());
     }
 }

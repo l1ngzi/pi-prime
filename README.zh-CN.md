@@ -53,7 +53,7 @@ pi install npm:pi-prime
 或固定到 GitHub Release 标签：
 
 ```bash
-pi install git:github.com/l1ngzi/pi-prime@v0.1.8
+pi install git:github.com/l1ngzi/pi-prime@v0.1.9
 ```
 
 临时试用（不写入配置）：
@@ -72,12 +72,12 @@ pi -e npm:pi-prime
 
 `pi-prime` 延续 Pi 的极简哲学——不塞入笨重的多 Agent 编排或黑盒流程，而是把最基础的运行时层打磨扎实，让强基座模型少受 harness 摩擦：
 
-- **原生持久终端（`exec_command`、`write_stdin`、`terminal_sessions`、`/terminal`）** — 底层由轻量 Rust 辅助进程驱动，Windows 使用 ConPTY + Job Objects（静态 CRT，并在非 UTF-8 系统区域下自动切齐 UTF-8 控制台），Linux/macOS 使用 PTY + 进程组。支持交互式 TTY、后台常驻任务、`Ctrl+C` 中断以及跨 `/reload` 保持会话存活；单次输出默认 8,000 token 首尾预算，单会话日志最高保留 16 MiB。常见的只读文件枚举、目录体积统计与递归搜索命令（`Get-ChildItem`/`Select-String`、`find`、`du`、`grep -r`、`dir /s /b`、`where /r`、`fd`、`rg`）会在 `exec_command` 内部无感路由到原生 Rust 并行引擎——在 Windows 上通过 `/terminal fs install` 启用可选的只读 NTFS `$MFT` + USN 服务后还会自动升级——不新增任何模型工具也不修改提示词。若缺少 helper 或 shell，会自动保留 Pi 原生终端工具不中断使用。
+- **原生持久终端（`exec_command`、`write_stdin`、`terminal_sessions`、`/terminal`）** — 底层由轻量 Rust 辅助进程驱动，Windows 使用 ConPTY + Job Objects（静态 CRT，并在非 UTF-8 系统区域下自动切齐 UTF-8 控制台），Linux/macOS 使用 PTY + 进程组。支持交互式 TTY、后台常驻任务、`Ctrl+C` 中断以及跨 `/reload` 保持会话存活；单次输出默认 8,000 token 首尾预算，单会话日志最高保留 16 MiB。常见的只读文件枚举、目录体积统计与递归搜索命令（`Get-ChildItem`/`Select-String`、`find`、`du`、`grep -r`、`dir /s /b`、`where /r`、`fd`、`rg`）会在 `exec_command` 内部无感路由到原生 Rust 并行引擎——在 Windows 交互式启动时默认自动安装并维护只读 NTFS `$MFT` + USN 服务（`pi-prime-fs-svc`，需要时会弹出 UAC；可在 `~/.pi/agent/pi-prime-terminal.json` 中关闭）——不新增任何模型工具也不修改提示词。若缺少 helper 或 shell，会自动保留 Pi 原生终端工具不中断使用。
 - **无损严格文件 I/O（`read`、`edit`、`write`）** — 原位替换原生文件工具：严格 UTF-8 校验、UTF-16/NUL 二进制拦截、拒绝模糊匹配以保留原有混合换行符与 UTF-8 BOM、Windows 保留设备名/路径安全校验，并完整兼容图片 `autoResize`。
 - **自适应 Code Mode 与 Tool Search** — 自动接管内置 `codemode` 与 `tool-search`，针对 GPT 系模型自动切换为 `codemode: only`（收敛工具调用轮次），其他模型保留原生直调工具 + 可选 `codemode`；提供源码行号映射的 QuickJS 报错诊断、紧凑参数校验提示、脚本中途失败时的嵌套调用结果恢复以及精简终端卡片渲染。
 - **精简压缩与约束记忆** — 用一份简短的交接摘要保留目标、已做的决定和下一步。用户指令按分支保存，用户更正要求时可更新或撤销。压缩后用 `session_recall({constraints:true})` 分页读取完整指令，用 `{entryId}` 回看引用的原文，或用 `{query, role?}` 做 BM25 检索。分页遵循 `context_edit` 的替换结果和 Unicode 字符边界。
 - **上游协议与运行环境适配** — 向系统提示词注入 cgroup 感知的 CPU 并行度与内存上限；为 OpenRouter 上的 Claude 路由补全 Anthropic inline tools 支持及临时 `402` 额度退避重试；为 OpenRouter Gemini 路由保护工具回执文本不被上游误解析。Google AI Studio 聊天模型使用 Gemini Interactions API，工具调用后可沿用匹配的会话历史。
-- **TUI 交互升级** — 增强 `/model`（`Ctrl+L`），支持根目录全局模糊搜索、后台目录刷新、收藏（`Ctrl+D`）、拖拽或 `Alt+↑`/`↓` 排序、按模型持久化 thinking level（`→` 后 `↑`/`↓`）与 `Ctrl+S` 快速设为默认（配置保存在 `~/.pi/agent/pi-prime-models.json`）；底部状态栏新增实时与最终估算输出速率（`≈ tok/s`）。
+- **TUI 交互与视觉脱敏** — 增强 `/model`（`Ctrl+L`），支持根目录全局模糊搜索、后台目录刷新、收藏（`Ctrl+D`）、拖拽或 `Alt+↑`/`↓` 排序、按模型持久化 thinking level（`→` 后 `↑`/`↓`）与 `Ctrl+S` 快速设为默认（配置保存在 `~/.pi/agent/pi-prime-models.json`）；底部状态栏新增实时与最终估算输出速率（`≈ tok/s`）；并在实时 TUI 工具渲染层自动对敏感信息进行视觉脱敏（API Key、JWT、PEM 私钥、URL/请求头/Cookie 凭据、密码及敏感环境变量），绝不改动模型收到的原始结果、落盘会话日志或 `/export` 导出数据（可设 `PI_PRIME_REDACT_TUI=0` 关闭）。
 
 ---
 
@@ -106,12 +106,27 @@ pi -e npm:pi-prime
 
 `provider` 和 `model` 需成对设置。`thinking` 支持 `off`、`minimal`、`low`、`medium`、`high`、`xhigh`、`max`。可选的 `serviceTier` 接受服务商支持的档位，例如 `"ultrafast"` 或 `"flex"`。使用 OpenRouter 模型时，可通过 `openRouterRouting` 传入路由配置，例如 `{"zdr":true}`。设置 `"enabled": false` 即可使用 Pi 原生压缩。配置或生成失败时也会回退到原生压缩，当前分支仍可读取此前保存的指令。
 
+### Windows `$MFT` 服务
+
+在 Windows 交互式 TUI 启动时，`pi-prime` 会检查只读 NTFS `$MFT` + USN 服务（`pi-prime-fs-svc`）是否已生效且不低于当前版本，未生效或过旧时自动安装/升级（需要时会弹出 UAC；无头与 `--mode rpc` 模式跳过自动安装，绝不自动降级机器上更新版本的服务，也不抢占其他 Windows 账号正在运行的服务）。如果取消 UAC 弹窗，非提权并行 `NtQueryDirectoryFile` 引擎仍会继续工作，同时 Pi 会提醒可在配置中手动关闭。如需关闭启动自动安装，写入 `~/.pi/agent/pi-prime-terminal.json`（或通过 `PI_PRIME_TERMINAL_CONFIG` 指定路径）：
+
+```json
+{
+  "mftService": false
+}
+```
+
+如需卸载已安装的服务，可运行 `/terminal fs uninstall`。
+
 <details>
 <summary>可选环境变量</summary>
 
 | 变量 | 说明 |
 |---|---|
 | `PI_PRIME_COMPACT_CONFIG` | 指定精简压缩的 JSON 配置文件路径。 |
+| `PI_PRIME_TERMINAL_CONFIG` | 指定终端配置文件（`pi-prime-terminal.json`）路径。 |
+| `PI_PRIME_MFT_SERVICE` | 设为 `0` 可关闭 Windows 启动时的 `$MFT` 服务自动安装。 |
+| `PI_PRIME_REDACT_TUI` | 设为 `0` 可关闭 TUI 工具结果中的视觉隐私脱敏。 |
 | `PI_PRIME_FAST_PATH` | 设为 `0` 可关闭 `exec_command` 内部的透明原生快路径路由。 |
 | `PI_PRIME_ARTIFACTS_DIR` | 终端完整日志与 codemode 恢复报告的存放目录。Unix 默认 `<tmpdir>/pi-prime-artifacts-<uid>`，Windows 默认 `<tmpdir>/pi-prime-artifacts`，非活跃文件 14 天后自动清理。 |
 | `PI_PRIME_TERMINAL_BIN` | 指定已有 `pi-prime-terminal` 可执行文件路径（跳过安装步骤；路径不存在时报错）。 |

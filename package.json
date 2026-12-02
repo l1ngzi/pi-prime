@@ -1,6 +1,6 @@
 {
   "name": "pi-prime",
-  "version": "0.1.8",
+  "version": "0.1.9",
   "description": "A sharpened, reliable core harness package for Pi: native PTY terminal, strict UTF-8 file tools, adaptive codemode & tool search, lean compaction & session recall, OpenRouter fixes, and TUI polish.",
   "type": "module",
   "license": "Apache-2.0",
@@ -44,7 +44,7 @@
     "build": "node scripts/install-native.mjs --build",
     "check": "tsc --noEmit",
     "pretest": "npm run build",
-    "test": "tsx --test tests/artifacts.test.ts tests/execution-resources.test.ts tests/install-native.test.ts tests/third-party-notices.test.ts tests/tool-mode.test.ts tests/tool-search.test.ts tests/read.test.ts tests/edit.test.ts tests/write.test.ts tests/codemode.test.ts tests/tool-result-content.test.ts tests/openrouter.test.ts tests/google-interactions.test.ts tests/schema.test.ts tests/session-recall.test.ts tests/compact.test.ts tests/tps.test.ts tests/terminal-shell.test.ts tests/terminal-fast-path.test.ts tests/terminal-tty.test.ts tests/terminal-process.test.ts tests/terminal-integration.test.ts tests/terminal-render.test.ts tests/pi-prime.test.mjs tests/model-selector.test.mjs"
+    "test": "tsx --test tests/artifacts.test.ts tests/execution-resources.test.ts tests/install-native.test.ts tests/third-party-notices.test.ts tests/tool-mode.test.ts tests/tool-search.test.ts tests/read.test.ts tests/edit.test.ts tests/write.test.ts tests/codemode.test.ts tests/tool-result-content.test.ts tests/tui-redaction.test.ts tests/openrouter.test.ts tests/google-interactions.test.ts tests/schema.test.ts tests/session-recall.test.ts tests/compact.test.ts tests/tps.test.ts tests/terminal-shell.test.ts tests/terminal-fast-path.test.ts tests/terminal-tty.test.ts tests/terminal-process.test.ts tests/terminal-integration.test.ts tests/terminal-render.test.ts tests/pi-prime.test.mjs tests/model-selector.test.mjs"
   },
   "peerDependencies": {
     "@earendil-works/pi-ai": "*",

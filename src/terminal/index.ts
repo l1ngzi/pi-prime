@@ -6,7 +6,19 @@ import {
 import { fileURLToPath } from "node:url";
 import { Type } from "typebox";
 import { resolveFilePath } from "../file-contract.ts";
-import { probeServiceStatus, installMftService, uninstallMftService } from "./fs-runtime.ts";
+import {
+  ensureMftService,
+  formatServiceStatusSummary,
+  installMftService,
+  isInteractiveTui,
+  isServiceActive,
+  probeServiceStatus,
+  readTerminalConfig,
+  terminalConfigPath,
+  uninstallMftService,
+  type EnsureMftServiceOutcome,
+  type ServiceStatus,
+} from "./fs-runtime.ts";
 import { terminalOutputSchema } from "./output.ts";
 import { execRenderers, writeRenderers } from "./render.ts";
 import { MAX_WAIT_MS, resolveBinaryPath, shellPath, TerminalRuntime, type TerminalOutput } from "./runtime.ts";
@@ -17,7 +29,24 @@ const waitTime = (usage: string) => Type.Optional(Type.Integer({
 }));
 const budget = Type.Optional(Type.Integer({ minimum: 0, description: "Approximate output budget (default 8000 tokens). Use 0 for status only. Truncated output keeps the head and tail; full_output_path points to the log when available." }));
 const reloadKey = Symbol.for("pi-prime.terminal.reload");
-const processState = globalThis as typeof globalThis & { [reloadKey]?: WeakMap<ExtensionContext["sessionManager"], { runtime: TerminalRuntime; timer: NodeJS.Timeout }> };
+const mftKey = Symbol.for("pi-prime.terminal.mftAutoInstall");
+type MftNotify = (message: string, level?: "info" | "warning" | "error") => void;
+type MftAutoInstallState = {
+  controller: AbortController;
+  promise: Promise<EnsureMftServiceOutcome>;
+  ownerSession?: ExtensionContext["sessionManager"];
+  notify?: MftNotify;
+  pendingNotice?: { message: string; level?: "info" | "warning" | "error" };
+  retryOnBind?: boolean;
+  settled?: boolean;
+  manualTail: Promise<void>;
+  activeManualOps: number;
+  coalescedInstall?: Promise<ServiceStatus>;
+};
+const processState = globalThis as typeof globalThis & {
+  [reloadKey]?: WeakMap<ExtensionContext["sessionManager"], { runtime: TerminalRuntime; timer: NodeJS.Timeout }>;
+  [mftKey]?: MftAutoInstallState;
+};
 const reloads = processState[reloadKey] ??= new WeakMap();
 const closeNotes = {
   termination_requested: "Requested termination of the managed process tree.",
@@ -220,6 +249,103 @@ export default function betterTerminal(pi: ExtensionAPI): void {
     },
   });
 
+  const cleanupIfIdle = (state: MftAutoInstallState) => {
+    if (
+      state.controller.signal.aborted &&
+      state.ownerSession === undefined &&
+      state.settled &&
+      state.activeManualOps === 0 &&
+      processState[mftKey] === state
+    ) {
+      delete processState[mftKey];
+    }
+  };
+
+  const startStartupMftCheck = (ctx: ExtensionContext, waitBeforeStart?: Promise<unknown>) => {
+    const controller = new AbortController();
+    const state: MftAutoInstallState = {
+      controller,
+      ownerSession: ctx.sessionManager,
+      notify: (message, level) => ctx.ui.notify(message, level),
+      promise: Promise.resolve("skipped"),
+      manualTail: Promise.resolve(),
+      activeManualOps: 0,
+    };
+    const noticeCtx = {
+      hasUI: ctx.hasUI,
+      mode: ctx.mode,
+      ui: {
+        notify(message: string, level?: "info" | "warning" | "error") {
+          if (state.notify) state.notify(message, level);
+          else if (!controller.signal.aborted) state.pendingNotice = { message, level };
+        },
+      },
+    };
+    state.promise = (async (): Promise<EnsureMftServiceOutcome> => {
+      if (waitBeforeStart) await waitBeforeStart.catch(() => {});
+      if (controller.signal.aborted) return "skipped";
+      return await ensureMftService(noticeCtx, {
+        signal: controller.signal,
+        canStartInstall: () => Boolean(state.notify),
+      });
+    })().catch(error => {
+      console.warn("[pi-prime] Windows $MFT service check failed:", error);
+      return "failed" as const;
+    });
+    processState[mftKey] = state;
+    void state.promise.then(outcome => {
+      state.settled = true;
+      // If skipped only because UI detached during /new, /resume, /fork, or /reload before install began,
+      // keep a retry marker so the next interactive TUI bind completes the check once.
+      if (outcome === "skipped" && !controller.signal.aborted && !state.pendingNotice && processState[mftKey] === state) {
+        state.retryOnBind = true;
+      }
+      cleanupIfIdle(state);
+    });
+  };
+
+  const getOrCreateMftState = (ownerSession?: ExtensionContext["sessionManager"]): MftAutoInstallState => {
+    let state = processState[mftKey];
+    if (!state) {
+      const controller = new AbortController();
+      controller.abort();
+      state = {
+        controller,
+        ownerSession,
+        settled: true,
+        promise: Promise.resolve("skipped"),
+        manualTail: Promise.resolve(),
+        activeManualOps: 0,
+      };
+      processState[mftKey] = state;
+    }
+    return state;
+  };
+
+  const settleStartupMftCheck = async (state: MftAutoInstallState): Promise<EnsureMftServiceOutcome> => {
+    state.notify = undefined;
+    state.pendingNotice = undefined;
+    state.retryOnBind = false;
+    state.controller.abort();
+    return await state.promise.catch(() => "failed" as const);
+  };
+
+  const enqueueManualOp = <T>(
+    holder: MftAutoInstallState,
+    op: () => Promise<T>,
+  ): Promise<T> => {
+    holder.activeManualOps++;
+    const run = holder.manualTail.catch(() => {}).then(op);
+    holder.manualTail = run.then(
+      () => {},
+      () => {},
+    );
+    return run.finally(() => {
+      holder.activeManualOps--;
+      cleanupIfIdle(holder);
+    });
+  };
+
   pi.on("session_start", async (event, ctx) => {
     await stop();
     ended = false;
@@ -229,8 +355,46 @@ export default function betterTerminal(pi: ExtensionAPI): void {
       clearTimeout(saved.timer);
       runtime = saved.runtime;
     }
+    if (windows && isInteractiveTui(ctx)) {
+      const existing = processState[mftKey];
+      if (existing?.controller.signal.aborted) {
+        // Previous session quit mid-probe, mid-install, or with a manual op still winding down.
+        // Never let a fresh TUI startup inherit the aborted state; chain a clean check after any in-flight work.
+        if (event.reason === "startup" && existing.ownerSession === undefined) {
+          startStartupMftCheck(
+            ctx,
+            Promise.allSettled([existing.promise, existing.manualTail]),
+          );
+        }
+      } else if (existing?.retryOnBind && existing.activeManualOps === 0) {
+        startStartupMftCheck(ctx);
+      } else if (existing) {
+        // Rebind notifications to the active TUI session and flush any notice buffered across reload/switch.
+        existing.ownerSession = ctx.sessionManager;
+        existing.notify = (message, level) => ctx.ui.notify(message, level);
+        if (existing.pendingNotice) {
+          const { message, level } = existing.pendingNotice;
+          existing.pendingNotice = undefined;
+          existing.notify(message, level);
+        }
+      } else if (event.reason === "startup" || event.reason === "reload") {
+        startStartupMftCheck(ctx);
+      }
+    }
   });
   pi.on("session_shutdown", async (event, ctx) => {
+    const pending = processState[mftKey];
+    if (pending && pending.ownerSession === ctx.sessionManager) {
+      pending.notify = undefined;
+      if (event.reason === "quit") {
+        pending.ownerSession = undefined;
+        pending.pendingNotice = undefined;
+        pending.retryOnBind = false;
+        pending.controller.abort();
+        // Keep the handle alive until any in-flight native installer or manual command finishes.
+        cleanupIfIdle(pending);
+      }
+    }
     if (event.reason !== "reload" || !runtime) return stop();
     const active = runtime;
     runtime = undefined;
@@ -255,13 +419,63 @@ export default function betterTerminal(pi: ExtensionAPI): void {
           ctx.ui.notify("Native parallel filesystem queries are active by default. The optional NTFS service is available on Windows.", "info");
           return;
         }
-        if (target === "install") await installMftService();
-        if (target === "uninstall") await uninstallMftService();
-        const status = await probeServiceStatus();
-        if (target === "install" && !status.reachable) throw new Error("pi-prime-fs-svc was installed but its metadata pipe is unavailable.");
-        if (target === "uninstall" && status.installed) throw new Error("pi-prime-fs-svc is still registered.");
-        const state = status.reachable ? "pi-prime-fs-svc is active ($MFT + USN)." :
-          status.supported ? `pi-prime-fs-svc is ${status.installed ? "unavailable" : "not installed"}. Enable with /terminal fs install.` : "";
+        let status: ServiceStatus;
+        if (target === "install") {
+          const holder = getOrCreateMftState(ctx.sessionManager);
+          if (holder.coalescedInstall) {
+            status = await holder.coalescedInstall;
+          } else {
+            const startupWasInFlight = !holder.settled;
+            const runInstall = enqueueManualOp(holder, async (): Promise<ServiceStatus> => {
+              const startupOutcome = await settleStartupMftCheck(holder);
+              // Only reuse the startup auto-install if it was actively in flight when `/terminal fs install`
+              // was invoked; once startup has settled, explicit `/terminal fs install` always reinstalls.
+              if (startupWasInFlight && startupOutcome === "installed") {
+                const verified = await probeServiceStatus();
+                if (isServiceActive(verified)) return verified;
+              }
+              await installMftService();
+              const verified = await probeServiceStatus();
+              if (!isServiceActive(verified)) {
+                throw new Error("pi-prime-fs-svc was installed but its metadata pipe is unavailable.");
+              }
+              return verified;
+            });
+            holder.coalescedInstall = runInstall;
+            try {
+              status = await runInstall;
+            } finally {
+              if (holder.coalescedInstall === runInstall) holder.coalescedInstall = undefined;
+            }
+          }
+        } else if (target === "uninstall") {
+          const holder = getOrCreateMftState(ctx.sessionManager);
+          // Clear any tail-coalesced install so a later install queues strictly after this uninstall.
+          holder.coalescedInstall = undefined;
+          status = await enqueueManualOp(holder, async (): Promise<ServiceStatus> => {
+            await settleStartupMftCheck(holder);
+            await uninstallMftService();
+            const verified = await probeServiceStatus();
+            if (verified.installed) throw new Error("pi-prime-fs-svc is still registered.");
+            return verified;
+          });
+        } else {
+          status = await probeServiceStatus();
+        }
+        const configPath = terminalConfigPath();
+        const envDisabled = process.env.PI_PRIME_FAST_PATH === "0" || process.env.PI_PRIME_MFT_SERVICE === "0";
+        const configDisabled = !(await readTerminalConfig(configPath).then(config => config.mftService, () => true));
+        const disableNote = configDisabled
+          ? ` Auto-install is disabled in ${configPath}.`
+          : envDisabled
+            ? " Auto-install is disabled by environment variable."
+            : "";
+        const state = formatServiceStatusSummary(status, {
+          target,
+          configPath,
+          disableNote,
+          showUninstallOptOut: !(configDisabled || envDisabled),
+        });
         ctx.ui.notify(["Native parallel filesystem queries are active by default.", state].filter(Boolean).join(" "), "info");
         return;
       }

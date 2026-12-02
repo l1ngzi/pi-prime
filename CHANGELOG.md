@@ -1,5 +1,15 @@
 # Changelog
 
+## [0.1.9] - 2026-12-02
+
+- **Default Windows `$MFT` + USN service auto-install & lifecycle hardening**:
+  - Automatically ensures the read-only Windows NTFS `$MFT` + USN service (`pi-prime-fs-svc`) is installed, running, and up to date on interactive TUI startup (`ctx.hasUI && ctx.mode === "tui"` on a real TTY, skipping headless/print/json/`--mode rpc`).
+  - Added atomic `--ensure-service` maintenance mode in `win_service.rs` with strict SemVer 2.0 comparison, per-user cross-process `Local\pi-prime-fs-svc-ensure` deduplication (avoiding duplicate UAC prompts across simultaneous Pi windows), pre-UAC SCM config inspection (`disabled`/`other_account`/`custom`), executable + ancestor ACL verification before `StartServiceW`, running-image vs. SCM `ImagePath` verification, and in-place upgrades preserving custom `--target` paths. Never downgrades newer machine-wide services or hijacks services owned by another Windows account or customized by an administrator.
+  - Cancelling UAC falls back seamlessly to unprivileged parallel `NtQueryDirectoryFile` queries and notifies how to disable auto-install via `~/.pi/agent/pi-prime-terminal.json` (`{"mftService": false}`, UTF-8 BOM-safe) or `PI_PRIME_MFT_SERVICE=0`. Serialized manual `/terminal fs install|uninstall` commands in strict FIFO order and buffered startup notices across `/reload` and session switches.
+- **TUI visual secret & environment-variable redaction (`src/tui-redaction.ts`)**:
+  - Added an outermost `pi.registerToolRenderer` pass that visually masks secrets (provider API keys, JWTs, PEM private keys across multiline/diff/template/split-block outputs, URL userinfo & query tokens, HTTP `Authorization`/`X-API-Key`/`Cookie`/`Set-Cookie` headers, CLI `--password`/`--token` flags including streaming partial frames, `.env`/YAML/PowerShell `$Env:`/`Get-ChildItem Env:`/grep outputs, and live sensitive `process.env` values) during live TUI tool rendering without mutating model inputs, saved session logs, or `/export` snapshots (disable with `PI_PRIME_REDACT_TUI=0`).
+  - Built on an O(N) linear scanner and zero-precision-loss iterative JSON token redactor (preserving 64-bit integer IDs, original formatting, arbitrary nesting depth, and normal source code/type annotations) with render-time error boundaries so crashing downstream renderers never expose unredacted fallback text.
+
 ## [0.1.8] - 2026-12-02
 
 - **Zero-ceiling streaming spill sink (`fs/spill.rs`)**: Eliminated the `max_collect` entry ceiling for plain-line listings (`Get-ChildItem | Select-Object -ExpandProperty FullName`, `gci -Name`, `rg --files`, `fd`, `find`, `cmd /c dir /s /b`, `cmd /c where /r`). Streams bounded head/tail buffers and lazily writes truncated spill logs directly in Rust with O(1) memory, O(N) min-heap support for `Select-Object -Last N`, automatic orphan cleanup on cancellation/drop, and strict rejection on the read-only Windows SYSTEM service pipe.

@@ -81,6 +81,12 @@ test('fresh Pi sessions use the model-specific tool surface and honor explicit s
 });
 
 test('pi-prime registers core tools, replaces built-in codemode/tool-search without extra config, and cleans up on reload', async t => {
+  const prevRedact = process.env.PI_PRIME_REDACT_TUI;
+  delete process.env.PI_PRIME_REDACT_TUI;
+  t.after(() => {
+    if (prevRedact === undefined) delete process.env.PI_PRIME_REDACT_TUI;
+    else process.env.PI_PRIME_REDACT_TUI = prevRedact;
+  });
   const loaded = await discoverAndLoadExtensions([entryFile], testsDir, testsDir);
   assert.deepEqual(loaded.errors, []);
   assert.equal(loaded.extensions.length, 1);
@@ -90,7 +96,7 @@ test('pi-prime registers core tools, replaces built-in codemode/tool-search with
     new Set(extension.tools.keys()),
     new Set(['session_recall', 'tool_search', 'codemode', 'read', 'edit', 'write', ...terminalTools]),
   );
-  assert.equal(extension.toolRenderers.length, 1);
+  assert.equal(extension.toolRenderers.length, 2);
   assert.equal(extension.handlers.get('session_before_compact')?.length, 1);
 
   const cwd = await mkdtemp(join(tmpdir(), 'pi-prime-loader-'));

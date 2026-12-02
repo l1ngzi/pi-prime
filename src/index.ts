@@ -13,6 +13,7 @@ import sessionRecall from "./session-recall.ts";
 import compact from "./compact.ts";
 import terminal from "./terminal/index.ts";
 import executionResources from "./execution-resources.ts";
+import tuiRedaction from "./tui-redaction.ts";
 
 const PROMPT_GUIDELINES = [
 	"Deliver the intended result in the form the request, history, and project instructions call for, and complete the implied steps within scope. Preserve user work, keep secrets out of commits and shared outputs, and push, publish, send, or make destructive changes only as authorized.",
@@ -26,6 +27,7 @@ export default async function piPrime(pi: ExtensionAPI): Promise<void> {
 		systemPromptOptions.sections.docs ??= `Pi documentation (read only when asked about the pi harness itself): ${getReadmePath()}`;
 	});
 	modelSelector(pi);
+	tuiRedaction(pi);
 	sessionRecall(pi);
 	compact(pi);
 	await openRouter(pi).catch(error => {

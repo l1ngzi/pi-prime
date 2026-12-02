@@ -894,6 +894,7 @@ fn main() -> Result<()> {
         }
         Some(
             mode @ ("--install-service"
+            | "--ensure-service"
             | "--uninstall-service"
             | "--fs-service"
             | "--service-status"),
