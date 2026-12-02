@@ -2629,14 +2629,10 @@ mod tests {
         o.entry_kind = "files".into();
         let g = tree_query(&t.0, &o, &RUN, &one).unwrap();
         assert_eq!(g.groups.len(), 1);
-        assert_eq!(
-            (
-                g.groups[0].key.as_str(),
-                g.groups[0].count,
-                g.groups[0].total_size
-            ),
-            (".TXT", 80, 320)
-        );
+        assert!(matches!(g.groups[0].key.as_str(), ".txt" | ".TXT"));
+        assert_eq!((g.groups[0].count, g.groups[0].total_size), (80, 320));
+        #[cfg(windows)]
+        assert_eq!(g.groups[0].key.as_str(), ".TXT");
         // Mid-walk cancellation must abort cleanly.
         let cancelled = AtomicBool::new(true);
         assert!(tree_query(&t.0, &o, &cancelled, &one).is_err());
@@ -2713,26 +2709,70 @@ mod tests {
 
     #[test]
     fn group_ext_preserves_first_seen_casing() {
-        let t = Temp::new();
-        t.write("a.txt", "12");
-        t.write("b.TXT", "345");
-        let p = pool("group-ext-case").unwrap();
         let o = TreeQueryOptions {
             mode: "group_ext".into(),
             entry_kind: "files".into(),
             powershell_order: true,
             ..Default::default()
         };
-        let r = tree_query(&t.0, &o, &RUN, &p).unwrap();
-        assert_eq!(r.groups.len(), 1);
+        let lower = DirEntryInfo {
+            name: "a.txt".into(),
+            is_file: true,
+            logical_size: 2,
+            ..Default::default()
+        };
+        let upper = DirEntryInfo {
+            name: "b.TXT".into(),
+            is_file: true,
+            logical_size: 3,
+            ..Default::default()
+        };
+        // Verify first-seen spelling wins both within an accumulator and across merges,
+        // independent of OS readdir hash order.
+        let q1 = Query::new(Path::new("."), &o).unwrap();
+        q1.record(Path::new("a.txt"), &lower, 1, &[], || Ok(false))
+            .unwrap();
+        let mut batch = q1.new_accumulator();
+        q1.record_into(&mut batch, Path::new("b.TXT"), &upper, 1, &[], || Ok(false))
+            .unwrap();
+        q1.merge_directory(batch).unwrap();
+        let r1 = q1.finish("test").unwrap();
+        assert_eq!(r1.groups.len(), 1);
         assert_eq!(
             (
-                r.groups[0].key.as_str(),
-                r.groups[0].count,
-                r.groups[0].total_size
+                r1.groups[0].key.as_str(),
+                r1.groups[0].count,
+                r1.groups[0].total_size
             ),
             (".txt", 2, 5)
         );
+
+        let q2 = Query::new(Path::new("."), &o).unwrap();
+        q2.record(Path::new("b.TXT"), &upper, 1, &[], || Ok(false))
+            .unwrap();
+        q2.record(Path::new("a.txt"), &lower, 1, &[], || Ok(false))
+            .unwrap();
+        let r2 = q2.finish("test").unwrap();
+        assert_eq!(r2.groups[0].key.as_str(), ".TXT");
+
+        // On Windows NTFS, directory enumeration yields `a.txt` before `b.TXT`.
+        #[cfg(windows)]
+        {
+            let t = Temp::new();
+            t.write("a.txt", "12");
+            t.write("b.TXT", "345");
+            let p = pool("group-ext-case").unwrap();
+            let r = tree_query(&t.0, &o, &RUN, &p).unwrap();
+            assert_eq!(r.groups.len(), 1);
+            assert_eq!(
+                (
+                    r.groups[0].key.as_str(),
+                    r.groups[0].count,
+                    r.groups[0].total_size
+                ),
+                (".txt", 2, 5)
+            );
+        }
     }
 
     #[cfg(windows)]
