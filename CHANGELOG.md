@@ -1,5 +1,19 @@
 # Changelog
 
+## [0.1.10] - 2026-12-03
+
+- **Zero-copy relative-handle Windows directory engine (`fs/platform.rs`, `fs/tree.rs`, `fs/ops.rs`)**:
+  - Replaced per-directory Win32 path-string opens and `Vec<DirEntryInfo>` allocations with parent-handle-relative `NtOpenFile` (`OBJECT_ATTRIBUTES.RootDirectory`) and direct streaming decoding from thread-local 64 KiB `NtQueryDirectoryFile` buffers (`FileFullDirectoryInformation` / `FileIdFullDirectoryInformation`), with transparent entry-by-entry Win32 fallback via `GetFinalPathNameByHandleW` when a filesystem rejects NT directory information classes.
+  - Added a shared work-stealing walker (`FastWalkState`) for unordered Windows tree queries with `Weak`-backed on-demand helper tasks, automatic idle helper release so slow linear directory chains never pin shared Rayon pool threads, and immediate handle/queue release on cancellation or error.
+  - Preserved exact literal names (including trailing dots/spaces such as `pkg.`) across fast walks, ordered `empty_only` directory checks, and `.gitignore` rule loading (`fs/workspace.rs`), and fixed `wide_exact` to preserve trailing separators on `\\?\Volume{GUID}\` and `\\?\UNC\server\share\` roots.
+  - Routed SSD/NVMe Windows `tree_query` and `du` directly to the in-process relative-handle engine while reserving the `$MFT` service path for spinning HDD volumes—delivering 3.5x–3.9x faster large-tree scans and `du` on Windows SSDs and matching or beating `fd` on single-volume and multi-drive parallel scans.
+- **Concurrent `$MFT` service & USN cache hardening (`fs/ntfs_mft.rs`, `fs/win_service.rs`)**:
+  - Upgraded the per-volume `$MFT` cache lock to a reader-writer gate with generation tracking (`publish_gen`) and atomic write-to-read downgrade so concurrent queries on the same warm or cold volume overlap instead of serializing, while preserving warm graphs on mid-USN cancellation and preventing partial mutation on invalid USN updates.
+  - Parallelized unordered `$MFT` tree traversal with per-worker RAII `ImpersonationGuard` token restoration, relative `NtOpenFile` authorization with full `GetFileInformationByHandle` identity verification (volume serial, file ID, and non-reparse check), lazy child-handle opening in `walk_tree`, and atomic live-MFT torn-record handling for active driver-cached records.
+- **Cross-platform traversal correctness & stack safety**:
+  - Fixed `Select-Object -Last N` (`tail_only`) queries in both disk and `$MFT` walkers so per-worker and inline accumulators retain bottom-K (`Rows::Bottom`) entries rather than evicting them into top-K, and restored first-seen extension casing in `group_ext`.
+  - Switched parallel recursive tree and `du` traversals (`tree.rs`, `ops.rs`, `ntfs_mft.rs`) to heap-backed iterative DFS at depth 32 on Windows and Unix, preventing worker stack overflows on deep linear or branching directory trees, and tightened cancellation checks across failing child directory opens in `du`.
+
 ## [0.1.9] - 2026-12-02
 
 - **Default Windows `$MFT` + USN service auto-install & lifecycle hardening**:

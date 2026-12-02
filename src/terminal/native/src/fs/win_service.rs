@@ -417,35 +417,75 @@ fn answer<T: Serialize>(w: &mut impl Write, id: u64, result: Result<Option<T>>) 
     }
 }
 
-thread_local! { static AS_CLIENT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) }; }
+/// Explicit caller authorization context passed into every NTFS volume graph query.
+/// Missing or un-impersonated worker contexts cannot compile or silently bypass checks.
+#[derive(Clone)]
+pub(super) enum CallerAuth {
+    Token(Arc<OwnedHandle>),
+    CurrentProcess,
+    #[cfg(test)]
+    TestBypass,
+}
 
-// Authorize each enumerated directory against the caller's token. Comparing file
-// IDs also prevents a replaced path or junction from authorizing a different node.
-pub(super) fn check_client_access(
-    path: &Path,
-    serial: u64,
-    reference: u64,
-    dir: bool,
-) -> Result<()> {
-    if !AS_CLIENT.get() {
-        return Ok(());
+thread_local! {
+    static ACTIVE_TOKENS: RefCell<Vec<Option<Arc<OwnedHandle>>>> = const { RefCell::new(Vec::new()) };
+}
+
+fn token_raw(tok: Option<&Arc<OwnedHandle>>) -> HANDLE {
+    tok.map_or(null_mut(), |h| h.as_raw_handle().cast())
+}
+
+/// Non-`Send` RAII proof that the current OS thread is actively executing under `CallerAuth`.
+/// Maintains a per-thread token stack so nested Rayon tasks and cross-client work stealing on
+/// a shared thread pool always run under their own caller token and restore the enclosing token.
+pub(super) struct ImpersonationGuard {
+    #[cfg(test)]
+    bypass: bool,
+    _not_send: std::marker::PhantomData<*mut ()>,
+}
+
+impl Drop for ImpersonationGuard {
+    fn drop(&mut self) {
+        ACTIVE_TOKENS.with_borrow_mut(|stack| {
+            let popped = stack.pop().flatten();
+            let prev = stack.last().and_then(|t| t.as_ref());
+            let popped_raw = token_raw(popped.as_ref());
+            let prev_raw = token_raw(prev);
+            if popped_raw != prev_raw && unsafe { SetThreadToken(null_mut(), prev_raw) } == 0 {
+                std::process::abort();
+            }
+        });
     }
-    let name = super::platform::wide_path(path)?;
-    let handle = owned(unsafe {
-        CreateFileW(
-            name.as_ptr(),
-            if dir {
-                FILE_LIST_DIRECTORY
-            } else {
-                FILE_READ_ATTRIBUTES
-            },
-            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-            null_mut(),
-            OPEN_EXISTING,
-            FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
-            null_mut(),
-        )
-    })?;
+}
+
+impl CallerAuth {
+    pub(super) fn impersonate(&self) -> Result<ImpersonationGuard> {
+        let (next, bypass) = match self {
+            Self::Token(tok) => (Some(Arc::clone(tok)), false),
+            Self::CurrentProcess => (None, false),
+            #[cfg(test)]
+            Self::TestBypass => (None, true),
+        };
+        #[cfg(not(test))]
+        let _ = bypass;
+        ACTIVE_TOKENS.with_borrow_mut(|stack| -> Result<()> {
+            let prev_raw = token_raw(stack.last().and_then(|t| t.as_ref()));
+            let next_raw = token_raw(next.as_ref());
+            if prev_raw != next_raw {
+                ok(unsafe { SetThreadToken(null_mut(), next_raw) })?;
+            }
+            stack.push(next);
+            Ok(())
+        })?;
+        Ok(ImpersonationGuard {
+            #[cfg(test)]
+            bypass,
+            _not_send: std::marker::PhantomData,
+        })
+    }
+}
+
+fn verify_handle_identity(handle: &OwnedHandle, serial: u64, reference: u64) -> Result<()> {
     let mut info = std::mem::MaybeUninit::uninit();
     ok(unsafe { GetFileInformationByHandle(handle.as_raw_handle().cast(), info.as_mut_ptr()) })?;
     let info = unsafe { info.assume_init() };
@@ -458,25 +498,108 @@ pub(super) fn check_client_access(
     );
     Ok(())
 }
+
+/// Authorize the root path against the caller's token using a verbatim `\\?\` path
+/// (preserving trailing dots and >260-char paths) and return the verified handle for
+/// relative child opens.
+pub(super) fn open_client_root(
+    guard: &ImpersonationGuard,
+    path: &Path,
+    serial: u64,
+    reference: u64,
+    dir: bool,
+) -> Result<Option<OwnedHandle>> {
+    #[cfg(test)]
+    if guard.bypass {
+        return Ok(None);
+    }
+    let _ = guard;
+    let name = super::platform::wide_exact(path)?;
+    let handle = owned(unsafe {
+        CreateFileW(
+            name.as_ptr(),
+            if dir {
+                FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES | SYNCHRONIZE
+            } else {
+                FILE_READ_ATTRIBUTES | SYNCHRONIZE
+            },
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            null_mut(),
+            OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+            null_mut(),
+        )
+    })?;
+    verify_handle_identity(&handle, serial, reference)?;
+    Ok(Some(handle))
+}
+
+/// Authorize a direct child relative to an already-verified parent directory handle via
+/// NT native `NtOpenFile` (exact raw UTF-16 component, kernel ACL/TRAVERSE/reparse checks).
+pub(super) fn open_client_child(
+    guard: &ImpersonationGuard,
+    parent: Option<&OwnedHandle>,
+    name_utf16: &[u16],
+    serial: u64,
+    reference: u64,
+    dir: bool,
+) -> Result<Option<OwnedHandle>> {
+    #[cfg(test)]
+    if guard.bypass {
+        return Ok(None);
+    }
+    let _ = guard;
+    let parent = parent.context("Missing verified parent handle")?;
+    let access = if dir {
+        FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES | SYNCHRONIZE
+    } else {
+        FILE_READ_ATTRIBUTES | SYNCHRONIZE
+    };
+    let handle = super::platform::open_dir_child_access(parent, name_utf16, access, dir)?;
+    // Always verify volume serial, file reference, and absence of reparse attributes
+    // (including catching cross-volume Shadow Bind Links which omit FILE_ATTRIBUTE_REPARSE_POINT).
+    verify_handle_identity(&handle, serial, reference)?;
+    Ok(Some(handle))
+}
+
 impl Connection {
-    fn as_caller<T>(&self, query: impl FnOnce() -> Result<T>) -> Result<T> {
+    fn caller_auth(&self) -> Result<CallerAuth> {
         #[cfg(test)]
         if self.fixture {
-            return query();
+            return Ok(CallerAuth::TestBypass);
         }
         ok(unsafe { ImpersonateNamedPipeClient(self.pipe.raw()) })?;
         struct Revert;
         impl Drop for Revert {
             fn drop(&mut self) {
-                AS_CLIENT.set(false);
                 if unsafe { RevertToSelf() } == 0 {
                     std::process::abort()
                 }
             }
         }
         let _revert = Revert;
-        AS_CLIENT.set(true);
-        query()
+        let mut raw_tok = null_mut();
+        ok(unsafe {
+            OpenThreadToken(
+                GetCurrentThread(),
+                TOKEN_IMPERSONATE | TOKEN_DUPLICATE | TOKEN_QUERY,
+                1,
+                &mut raw_tok,
+            )
+        })?;
+        let raw_tok = owned(raw_tok)?;
+        let mut dup_tok = null_mut();
+        ok(unsafe {
+            DuplicateTokenEx(
+                raw_tok.as_raw_handle().cast(),
+                TOKEN_IMPERSONATE | TOKEN_QUERY,
+                null_mut(),
+                SecurityImpersonation,
+                TokenImpersonation,
+                &mut dup_tok,
+            )
+        })?;
+        Ok(CallerAuth::Token(Arc::new(owned(dup_tok)?)))
     }
 }
 struct Connection {
@@ -534,9 +657,10 @@ fn handle(client: &Connection, manager: &NtfsVolumeManager, stop: &AtomicBool) -
                 answer(&mut writer, id, Ok(Some(stats)))?;
             }
             Operation::Du { path, options } => {
-                let result = manager
-                    .query(&path, cancel, |g| {
-                        client.as_caller(|| g.du(&path, &options, cancel))
+                let result = client
+                    .caller_auth()
+                    .and_then(|auth| {
+                        manager.query(&path, cancel, |g| g.du(&path, &options, &auth, cancel))
                     })
                     .map(|r| {
                         r.map(|mut du| {
@@ -562,8 +686,10 @@ fn handle(client: &Connection, manager: &NtfsVolumeManager, stop: &AtomicBool) -
                     client.busy.store(false, Ordering::Relaxed);
                     continue;
                 }
-                let result = manager.query(&path, cancel, |g| {
-                    client.as_caller(|| g.query_tree(&path, &options, cancel))
+                let result = client.caller_auth().and_then(|auth| {
+                    manager.query(&path, cancel, |g| {
+                        g.query_tree(&path, &options, &auth, cancel)
+                    })
                 });
                 answer(
                     &mut writer,
@@ -588,8 +714,10 @@ fn handle(client: &Connection, manager: &NtfsVolumeManager, stop: &AtomicBool) -
                     client.busy.store(false, Ordering::Relaxed);
                     continue;
                 }
-                let result = manager.query(&path, cancel, |g| {
-                    client.as_caller(|| g.query_tree(&path, &options, cancel))
+                let result = client.caller_auth().and_then(|auth| {
+                    manager.query(&path, cancel, |g| {
+                        g.query_tree(&path, &options, &auth, cancel)
+                    })
                 });
                 answer(
                     &mut writer,
@@ -605,13 +733,15 @@ fn handle(client: &Connection, manager: &NtfsVolumeManager, stop: &AtomicBool) -
             Operation::LsDir { path } => answer(
                 &mut writer,
                 id,
-                manager.query(&path, cancel, |g| client.as_caller(|| Ok(g.ls_dir(&path)))),
+                client
+                    .caller_auth()
+                    .and_then(|auth| manager.query(&path, cancel, |g| Ok(g.ls_dir(&path, &auth)))),
             )?,
             Operation::WalkDir { path } => answer(
                 &mut writer,
                 id,
-                manager.query(&path, cancel, |g| {
-                    client.as_caller(|| g.walk_tree(&path, cancel))
+                client.caller_auth().and_then(|auth| {
+                    manager.query(&path, cancel, |g| g.walk_tree(&path, &auth, cancel))
                 }),
             )?,
         }
@@ -891,8 +1021,9 @@ pub(super) fn query_tree(
         return Ok(Some(result));
     }
     if elevated() {
+        let auth = CallerAuth::CurrentProcess;
         let result = ntfs_mft::local()
-            .query(path, cancel, |g| g.query_tree(path, opts, cancel))
+            .query(path, cancel, |g| g.query_tree(path, opts, &auth, cancel))
             .ok()
             .flatten();
         check_cancel(cancel)?;
@@ -913,8 +1044,9 @@ pub(super) fn du(path: &Path, opts: &DuOptions, cancel: &AtomicBool) -> Result<O
         return Ok(Some(result));
     }
     if elevated() {
+        let auth = CallerAuth::CurrentProcess;
         let result = ntfs_mft::local()
-            .query(path, cancel, |g| g.du(path, opts, cancel))
+            .query(path, cancel, |g| g.du(path, opts, &auth, cancel))
             .ok()
             .flatten();
         check_cancel(cancel)?;
@@ -930,8 +1062,9 @@ pub(super) fn walk(
         return Ok(Some((entries, "mft_service")));
     }
     if elevated() {
+        let auth = CallerAuth::CurrentProcess;
         let result = ntfs_mft::local()
-            .query(path, cancel, |g| g.walk_tree(path, cancel))
+            .query(path, cancel, |g| g.walk_tree(path, &auth, cancel))
             .ok()
             .flatten();
         check_cancel(cancel)?;
@@ -2438,5 +2571,63 @@ mod tests {
         assert_eq!(compare_semver("0.1.8-01", "0.1.8"), None);
         assert_eq!(compare_semver("custom", "0.1.8"), None);
         assert!(valid_target(Path::new(r"C:\ProgramData\pi-prime\svc.exe")).is_ok());
+    }
+
+    #[test]
+    fn impersonation_guard_nests_and_restores_thread_token_cleanly() {
+        let mut proc_tok = null_mut();
+        ok(unsafe {
+            OpenProcessToken(
+                GetCurrentProcess(),
+                TOKEN_DUPLICATE | TOKEN_QUERY,
+                &mut proc_tok,
+            )
+        })
+        .unwrap();
+        let proc_tok = owned(proc_tok).unwrap();
+        let dup = || {
+            let mut h = null_mut();
+            ok(unsafe {
+                DuplicateTokenEx(
+                    proc_tok.as_raw_handle().cast(),
+                    TOKEN_IMPERSONATE | TOKEN_QUERY,
+                    null_mut(),
+                    SecurityImpersonation,
+                    TokenImpersonation,
+                    &mut h,
+                )
+            })
+            .unwrap();
+            CallerAuth::Token(Arc::new(owned(h).unwrap()))
+        };
+        let has_thread_token = || {
+            let mut h = null_mut();
+            let res = unsafe { OpenThreadToken(GetCurrentThread(), TOKEN_QUERY, 1, &mut h) };
+            if res != 0 {
+                let _ = owned(h);
+                true
+            } else {
+                false
+            }
+        };
+        assert!(!has_thread_token());
+        let a = dup();
+        let b = dup();
+        {
+            let _g1 = a.impersonate().unwrap();
+            assert!(has_thread_token());
+            {
+                let _g2 = a.impersonate().unwrap();
+                assert!(has_thread_token());
+                {
+                    let _g3 = b.impersonate().unwrap();
+                    assert!(has_thread_token());
+                }
+                // Dropping inner token B must restore enclosing token A, NOT revert to NULL!
+                assert!(has_thread_token());
+            }
+            assert!(has_thread_token());
+        }
+        assert!(!has_thread_token());
     }
 }

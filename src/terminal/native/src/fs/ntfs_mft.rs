@@ -3,7 +3,8 @@
 use super::check_cancel;
 use super::ops::{Du, DuOptions, DuRows, Totals};
 use super::platform::DirEntryInfo;
-use super::tree::{Excludes, Query, TreeQueryOptions, TreeQueryResult};
+use super::tree::{Accumulator, Excludes, Query, RawEntryView, TreeQueryOptions, TreeQueryResult};
+use super::win_service::{CallerAuth, ImpersonationGuard};
 use anyhow::{Context, Result, bail, ensure};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -13,11 +14,11 @@ use std::fs::File;
 use std::io;
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::os::windows::fs::FileExt;
-use std::os::windows::io::{AsRawHandle, FromRawHandle};
+use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::path::{Component, Path, PathBuf, Prefix};
 use std::ptr::null_mut;
 use std::sync::{
-    Arc, Mutex, OnceLock,
+    Arc, Condvar, Mutex, OnceLock, RwLock, RwLockReadGuard, RwLockWriteGuard,
     atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
 };
 use std::time::{Duration, Instant};
@@ -32,6 +33,14 @@ const REF_MASK: u64 = (1 << 48) - 1;
 const ATTR_LIST: u32 = 0x20;
 const DATA: u32 = 0x80;
 const IDLE: Duration = Duration::from_secs(30 * 60);
+// Nested Rayon `into_par_iter` frames consume ~12 KiB each on Windows; switch to iterative DFS
+// at depth 32 to guarantee a large safety margin on 2 MiB worker stacks even for branching trees.
+const MAX_RELATIVE_HANDLE_DEPTH: usize = 32;
+
+fn mft_query_pool() -> &'static rayon::ThreadPool {
+    static POOL: OnceLock<rayon::ThreadPool> = OnceLock::new();
+    POOL.get_or_init(|| super::pool("mft-query").expect("MFT query pool"))
+}
 
 fn field<const N: usize>(buf: &[u8], at: usize) -> Result<[u8; N]> {
     buf.get(at..)
@@ -266,6 +275,23 @@ impl MftNode {
             multiple_links: !self.directory() && self.links.len() > 1,
         }
     }
+    fn raw_view<'a>(&self, name: &'a [u16]) -> RawEntryView<'a> {
+        let (logical_size, allocated_size) = self.sizes.unwrap_or_default();
+        RawEntryView {
+            name_utf16: name,
+            attributes: self.attributes,
+            is_dir: self.is_dir,
+            is_reparse_point: self.reparse(),
+            is_symlink: matches!(
+                self.tag,
+                Some(IO_REPARSE_TAG_SYMLINK | IO_REPARSE_TAG_MOUNT_POINT)
+            ),
+            is_hidden: self.attributes & FILE_ATTRIBUTE_HIDDEN != 0,
+            logical_size,
+            allocated_size,
+            mtime_ns: (i128::from(self.modified) - 116_444_736_000_000_000) * 100,
+        }
+    }
     fn entry(&self, name: &[u16], id: u32, serial: u64) -> DirEntryInfo {
         let (logical_size, allocated_size) = self.sizes.unwrap_or_default();
         DirEntryInfo {
@@ -479,6 +505,25 @@ impl VolumeIndex {
         Ok(())
     }
     fn apply_updates(&mut self, updates: Vec<(u32, Option<MftNode>)>) -> Result<()> {
+        // Validate every parent reference and pre-allocate before mutating any graph slot so
+        // an error can never leave a partially updated volume index behind.
+        let mut max_id: Option<u32> = None;
+        for (id, node) in &updates {
+            if let Some(node) = node {
+                max_id = Some(max_id.map_or(*id, |m| m.max(*id)));
+                for link in &node.links {
+                    let _ = index(link.parent)?;
+                }
+            }
+            if let Some(Some(old)) = self.nodes.get(*id as usize) {
+                for link in &old.links {
+                    let _ = index(link.parent)?;
+                }
+            }
+        }
+        if let Some(max) = max_id {
+            self.resize(max as usize + 1)?;
+        }
         let mut detached: HashMap<u32, HashSet<u32>> = HashMap::new();
         let mut attached = Vec::new();
         for (id, node) in updates {
@@ -492,7 +537,8 @@ impl VolumeIndex {
             }
             if let Some(old) = old {
                 for link in old.links {
-                    detached.entry(index(link.parent)?).or_default().insert(id);
+                    let parent = (link.parent & REF_MASK) as u32;
+                    detached.entry(parent).or_default().insert(id);
                 }
             }
             if slot.is_some() {
@@ -560,9 +606,10 @@ impl VolumeIndex {
             .collect::<Option<Vec<_>>>()?;
         self.resolve_path(&parts)
     }
-    pub fn ls_dir(&self, path: &Path) -> Option<Vec<DirEntryInfo>> {
+    pub fn ls_dir(&self, path: &Path, auth: &CallerAuth) -> Option<Vec<DirEntryInfo>> {
         let id = self.path_id(path)?;
-        self.check_access(path, id).ok()?;
+        let guard = auth.impersonate().ok()?;
+        let _handle = self.open_root(&guard, path, id).ok()?;
         self.nodes[id as usize].as_ref()?.directory().then(|| {
             self.children[id as usize]
                 .iter()
@@ -573,20 +620,62 @@ impl VolumeIndex {
                 .collect()
         })
     }
-    pub fn walk_tree(&self, path: &Path, cancel: &AtomicBool) -> Result<Option<Vec<MftTreeEntry>>> {
+    pub fn walk_tree(
+        &self,
+        path: &Path,
+        auth: &CallerAuth,
+        cancel: &AtomicBool,
+    ) -> Result<Option<Vec<MftTreeEntry>>> {
         let Some(root) = self.path_id(path) else {
             return Ok(None);
         };
         if !self.nodes[root as usize].as_ref().unwrap().directory() {
             return Ok(None);
         }
+        enum WalkTask<'a> {
+            Root {
+                id: u32,
+                parent_out: u32,
+                handle: Option<OwnedHandle>,
+            },
+            Child {
+                id: u32,
+                parent_out: u32,
+                parent_handle: Arc<Option<OwnedHandle>>,
+                name: &'a [u16],
+            },
+        }
+        let guard = auth.impersonate()?;
+        let root_handle = self.open_root(&guard, path, root)?;
         let mut out = Vec::new();
         let mut seen = Seen::new(self.nodes.len());
         seen.insert(root);
-        let mut todo = vec![(root, 0, path.to_owned())];
-        while let Some((id, parent, dir)) = todo.pop() {
-            self.check_access(&dir, id)?;
+        let mut todo: Vec<WalkTask<'_>> = vec![WalkTask::Root {
+            id: root,
+            parent_out: 0,
+            handle: root_handle,
+        }];
+        while let Some(task) = todo.pop() {
             check_cancel(cancel)?;
+            let (id, parent, handle) = match task {
+                WalkTask::Root {
+                    id,
+                    parent_out,
+                    handle,
+                } => (id, parent_out, handle),
+                WalkTask::Child {
+                    id,
+                    parent_out,
+                    parent_handle,
+                    name,
+                } => {
+                    let h = self.open_child(&guard, parent_handle.as_ref().as_ref(), name, id)?;
+                    drop(parent_handle);
+                    (id, parent_out, h)
+                }
+            };
+            let mut shared_parent: Option<Arc<Option<OwnedHandle>>> = None;
+            let mut handle = Some(handle);
             for &e in &self.children[id as usize] {
                 check_cancel(cancel)?;
                 if out.len() >= 100_000 {
@@ -598,21 +687,308 @@ impl VolumeIndex {
                         info: node.entry(name, e.child, self.serial),
                     });
                     if node.directory() && seen.insert(e.child) {
-                        todo.push((
-                            e.child,
-                            u32::try_from(out.len())?,
-                            dir.join(OsString::from_wide(name)),
-                        ));
+                        let parent_handle = Arc::clone(
+                            shared_parent.get_or_insert_with(|| Arc::new(handle.take().unwrap())),
+                        );
+                        todo.push(WalkTask::Child {
+                            id: e.child,
+                            parent_out: u32::try_from(out.len())?,
+                            parent_handle,
+                            name,
+                        });
                     }
                 }
             }
         }
         Ok(Some(out))
     }
+    fn dir_is_empty(&self, id: u32) -> bool {
+        self.children[id as usize]
+            .iter()
+            .all(|&e| self.edge(id, e).is_none())
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn visit_tree_iterative(
+        &self,
+        query: &Query,
+        opts: &TreeQueryOptions,
+        guard: &ImpersonationGuard,
+        id: u32,
+        handle: Option<OwnedHandle>,
+        rel: &Path,
+        base_depth: usize,
+        needs_rel: bool,
+        ancestors: &mut Vec<u32>,
+        cancel: &AtomicBool,
+        acc: &mut Accumulator,
+    ) -> Result<()> {
+        struct IterFrame {
+            id: u32,
+            handle: Option<OwnedHandle>,
+            next: usize,
+        }
+        let saved_ancestors = ancestors.len();
+        let mut cur_rel = if needs_rel {
+            rel.to_path_buf()
+        } else {
+            PathBuf::new()
+        };
+        let mut scratch_rel = PathBuf::new();
+        let mut stack = vec![IterFrame {
+            id,
+            handle,
+            next: 0,
+        }];
+        let result: Result<()> = loop {
+            if stack.is_empty() {
+                break Ok(());
+            }
+            if let Err(e) = check_cancel(cancel) {
+                break Err(e);
+            }
+            let entry_depth = base_depth + stack.len();
+            let can_descend = opts.max_depth.is_none_or(|n| entry_depth < n);
+            let top = stack.last_mut().unwrap();
+            let parent_id = top.id;
+            let children = &self.children[parent_id as usize];
+            if top.next >= children.len() {
+                stack.pop();
+                if !stack.is_empty() {
+                    ancestors.pop();
+                    if needs_rel {
+                        cur_rel.pop();
+                    }
+                }
+                continue;
+            }
+            let edge = children[top.next];
+            top.next += 1;
+            let is_last = top.next == children.len();
+            let Some((child, name)) = self.edge(parent_id, edge) else {
+                continue;
+            };
+            let view = child.raw_view(name);
+            if query.prune_raw(&cur_rel, &mut scratch_rel, &view) {
+                continue;
+            }
+            let parent_handle = stack.last().unwrap().handle.as_ref();
+            if let Err(e) = query.record_raw_into(
+                acc,
+                &cur_rel,
+                &mut scratch_rel,
+                &view,
+                entry_depth,
+                &[],
+                || {
+                    self.open_child(guard, parent_handle, name, edge.child)?;
+                    Ok(self.dir_is_empty(edge.child))
+                },
+            ) {
+                break Err(e);
+            }
+            if can_descend && child.directory() && !ancestors.contains(&edge.child) {
+                let parent_handle = stack.last().unwrap().handle.as_ref();
+                let child_res = self.open_child(guard, parent_handle, name, edge.child);
+                if is_last {
+                    // Release parent handle once its final edge has been opened.
+                    stack.last_mut().unwrap().handle = None;
+                }
+                match child_res {
+                    Ok(child_handle) => {
+                        ancestors.push(edge.child);
+                        if needs_rel {
+                            cur_rel.push(OsString::from_wide(name));
+                        }
+                        stack.push(IterFrame {
+                            id: edge.child,
+                            handle: child_handle,
+                            next: 0,
+                        });
+                    }
+                    Err(e) if opts.ignore_errors && e.downcast_ref::<io::Error>().is_some() => {}
+                    Err(e) => break Err(e),
+                }
+            }
+        };
+        ancestors.truncate(saved_ancestors);
+        result
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn visit_tree_parallel(
+        &self,
+        query: &Query,
+        opts: &TreeQueryOptions,
+        auth: &CallerAuth,
+        guard: &ImpersonationGuard,
+        mut id: u32,
+        mut handle: Option<OwnedHandle>,
+        rel: &Path,
+        mut depth: usize,
+        needs_rel: bool,
+        ancestors: &mut Vec<u32>,
+        cancel: &AtomicBool,
+        acc: &mut Accumulator,
+    ) -> Result<()> {
+        let saved_ancestors = ancestors.len();
+        let mut owned_rel: Option<PathBuf> = None;
+        let mut scratch_rel = PathBuf::new();
+        let mut subdirs: Vec<(u32, &[u16])> = Vec::new();
+        let result: Result<()> = loop {
+            if let Err(e) = check_cancel(cancel) {
+                break Err(e);
+            }
+            if depth >= MAX_RELATIVE_HANDLE_DEPTH {
+                let cur_rel = owned_rel.as_deref().unwrap_or(rel);
+                break self.visit_tree_iterative(
+                    query, opts, guard, id, handle, cur_rel, depth, needs_rel, ancestors, cancel,
+                    acc,
+                );
+            }
+            let cur_rel = owned_rel.as_deref().unwrap_or(rel);
+            let can_descend = opts.max_depth.is_none_or(|n| depth + 1 < n);
+            subdirs.clear();
+            let mut iter_err: Option<anyhow::Error> = None;
+            for (idx, &edge) in self.children[id as usize].iter().enumerate() {
+                if idx & 1023 == 0
+                    && let Err(e) = check_cancel(cancel)
+                {
+                    iter_err = Some(e);
+                    break;
+                }
+                let Some((child, name)) = self.edge(id, edge) else {
+                    continue;
+                };
+                let view = child.raw_view(name);
+                if query.prune_raw(cur_rel, &mut scratch_rel, &view) {
+                    continue;
+                }
+                if let Err(e) = query.record_raw_into(
+                    acc,
+                    cur_rel,
+                    &mut scratch_rel,
+                    &view,
+                    depth + 1,
+                    &[],
+                    || {
+                        self.open_child(guard, handle.as_ref(), name, edge.child)?;
+                        Ok(self.dir_is_empty(edge.child))
+                    },
+                ) {
+                    iter_err = Some(e);
+                    break;
+                }
+                if can_descend && child.directory() && !ancestors.contains(&edge.child) {
+                    subdirs.push((edge.child, name));
+                }
+            }
+            if let Some(e) = iter_err {
+                break Err(e);
+            }
+            if subdirs.is_empty() {
+                break Ok(());
+            }
+            if subdirs.len() == 1 {
+                let (child_id, child_name) = subdirs[0];
+                let child_res = self.open_child(guard, handle.as_ref(), child_name, child_id);
+                drop(handle);
+                match child_res {
+                    Ok(h) => handle = h,
+                    Err(e) if opts.ignore_errors && e.downcast_ref::<io::Error>().is_some() => {
+                        break Ok(());
+                    }
+                    Err(e) => break Err(e),
+                }
+                if needs_rel {
+                    let buf = owned_rel.get_or_insert_with(|| rel.to_path_buf());
+                    buf.push(OsString::from_wide(child_name));
+                }
+                ancestors.push(child_id);
+                id = child_id;
+                depth += 1;
+                continue;
+            }
+            let cur_rel = owned_rel.as_deref().unwrap_or(rel);
+            let parent_handle = handle.as_ref();
+            let ancestors_slice = ancestors.as_slice();
+            let reduced = subdirs
+                .into_par_iter()
+                .try_fold(
+                    || query.new_accumulator(),
+                    |mut local, (child_id, child_name)| -> Result<Accumulator> {
+                        let worker_guard = auth.impersonate()?;
+                        let child_handle = match self.open_child(
+                            &worker_guard,
+                            parent_handle,
+                            child_name,
+                            child_id,
+                        ) {
+                            Ok(h) => h,
+                            Err(e)
+                                if opts.ignore_errors
+                                    && e.downcast_ref::<io::Error>().is_some() =>
+                            {
+                                return Ok(local);
+                            }
+                            Err(e) => return Err(e),
+                        };
+                        let mut child_ancestors = Vec::with_capacity(ancestors_slice.len() + 1);
+                        child_ancestors.extend_from_slice(ancestors_slice);
+                        child_ancestors.push(child_id);
+                        if needs_rel {
+                            let child_rel = cur_rel.join(OsString::from_wide(child_name));
+                            self.visit_tree_parallel(
+                                query,
+                                opts,
+                                auth,
+                                &worker_guard,
+                                child_id,
+                                child_handle,
+                                &child_rel,
+                                depth + 1,
+                                true,
+                                &mut child_ancestors,
+                                cancel,
+                                &mut local,
+                            )?;
+                        } else {
+                            self.visit_tree_parallel(
+                                query,
+                                opts,
+                                auth,
+                                &worker_guard,
+                                child_id,
+                                child_handle,
+                                Path::new(""),
+                                depth + 1,
+                                false,
+                                &mut child_ancestors,
+                                cancel,
+                                &mut local,
+                            )?;
+                        }
+                        Ok(local)
+                    },
+                )
+                .try_reduce(
+                    || query.new_accumulator(),
+                    |mut a, b| {
+                        query.merge_into(&mut a, b)?;
+                        Ok(a)
+                    },
+                );
+            break match reduced {
+                Ok(r) => query.merge_into(acc, r),
+                Err(e) => Err(e),
+            };
+        };
+        ancestors.truncate(saved_ancestors);
+        result
+    }
     pub fn query_tree(
         &self,
         path: &Path,
         opts: &TreeQueryOptions,
+        auth: &CallerAuth,
         cancel: &AtomicBool,
     ) -> Result<Option<TreeQueryResult>> {
         let Some(root) = self.path_id(path) else {
@@ -620,18 +996,43 @@ impl VolumeIndex {
         };
         let node = self.nodes[root as usize].as_ref().unwrap();
         let query = Query::new(path, opts)?;
-        let empty = |id: u32| {
-            self.children[id as usize]
-                .iter()
-                .all(|&e| self.edge(id, e).is_none())
-        };
+        let guard = auth.impersonate()?;
+        let root_handle = self.open_root(&guard, path, root)?;
         let name: Vec<_> = path.file_name().unwrap_or_default().encode_wide().collect();
         let info = node.entry(&name, root, self.serial);
-        self.check_access(path, root)?;
-        query.record(Path::new(""), &info, 0, &[], || Ok(empty(root)))?;
+        query.record(Path::new(""), &info, 0, &[], || Ok(self.dir_is_empty(root)))?;
+        if !node.directory() || opts.max_depth == Some(0) {
+            return Ok(Some(query.finish("mft")?));
+        }
+        if !query.ordered {
+            drop(guard);
+            let needs_rel = query.needs_rel_path();
+            let mut acc = query.new_accumulator();
+            mft_query_pool().install(|| -> Result<()> {
+                let worker_guard = auth.impersonate()?;
+                let mut ancestors = vec![root];
+                self.visit_tree_parallel(
+                    &query,
+                    opts,
+                    auth,
+                    &worker_guard,
+                    root,
+                    root_handle,
+                    Path::new(""),
+                    0,
+                    needs_rel,
+                    &mut ancestors,
+                    cancel,
+                    &mut acc,
+                )
+            })?;
+            query.merge_directory(acc)?;
+            return Ok(Some(query.finish("mft")?));
+        }
         // DFS retains only active directory frames. Hard links have separate names.
         struct Frame {
             id: u32,
+            handle: Option<OwnedHandle>,
             next: usize,
             sorted: Option<Vec<Edge>>,
             subtree_ranks: Vec<usize>,
@@ -639,7 +1040,7 @@ impl VolumeIndex {
         }
         let ordered = query.ordered;
         let per_dir = ordered && (opts.powershell_order || opts.directory_order);
-        let frame = |id: u32, order| {
+        let frame = |id: u32, handle: Option<OwnedHandle>, order| {
             let sorted = (ordered && (opts.powershell_order || opts.directory_order)).then(|| {
                 let mut edges = self.children[id as usize].clone();
                 edges.sort_by_cached_key(|&e| {
@@ -679,6 +1080,7 @@ impl VolumeIndex {
             }
             Frame {
                 id,
+                handle,
                 next: 0,
                 sorted,
                 subtree_ranks,
@@ -686,86 +1088,128 @@ impl VolumeIndex {
             }
         };
         let mut rel = PathBuf::new();
-        if node.directory() && opts.max_depth != Some(0) {
-            let mut stack = vec![frame(root, vec![])];
-            while !stack.is_empty() {
-                check_cancel(cancel)?;
-                let depth = stack.len();
-                let top = stack.last_mut().unwrap();
-                let ordinal = top.next;
-                let subtree_rank = top.subtree_ranks.get(ordinal).copied().unwrap_or(ordinal);
-                let Some(&edge) = top
-                    .sorted
-                    .as_ref()
-                    .unwrap_or(&self.children[top.id as usize])
-                    .get(ordinal)
-                else {
-                    stack.pop();
-                    rel.pop();
-                    continue;
-                };
-                top.next += 1;
-                let Some((child, name)) = self.edge(top.id, edge) else {
-                    continue;
-                };
-                let info = child.entry(name, edge.child, self.serial);
-                rel.push(&info.name);
-                if !query.prune(&rel, &info)? {
-                    let mut order = top.order.clone();
-                    if per_dir {
-                        order.push(0);
-                    }
-                    if ordered {
-                        order.push(ordinal);
-                    }
-                    query.record(&rel, &info, depth, &order, || {
-                        self.check_access(&path.join(&rel), edge.child)?;
-                        Ok(empty(edge.child))
-                    })?;
-                    if child.directory()
-                        && opts.max_depth.is_none_or(|n| depth < n)
-                        && !stack.iter().any(|f| f.id == edge.child)
-                    {
-                        match self.check_access(&path.join(&rel), edge.child) {
-                            Ok(()) => {
-                                if per_dir {
-                                    let i = order.len() - 2;
-                                    order[i] = 1;
-                                    order[i + 1] = subtree_rank;
-                                }
-                                stack.push(frame(edge.child, order));
-                                continue;
+        let mut scratch_rel = PathBuf::new();
+        let mut batch = query.new_accumulator();
+        let mut stack = vec![frame(root, root_handle, vec![])];
+        while !stack.is_empty() {
+            check_cancel(cancel)?;
+            let depth = stack.len();
+            let top = stack.last_mut().unwrap();
+            let ordinal = top.next;
+            let subtree_rank = top.subtree_ranks.get(ordinal).copied().unwrap_or(ordinal);
+            let Some(&edge) = top
+                .sorted
+                .as_ref()
+                .unwrap_or(&self.children[top.id as usize])
+                .get(ordinal)
+            else {
+                stack.pop();
+                rel.pop();
+                continue;
+            };
+            top.next += 1;
+            let parent_id = top.id;
+            let Some((child, name)) = self.edge(parent_id, edge) else {
+                continue;
+            };
+            let view = child.raw_view(name);
+            if !query.prune_raw(&rel, &mut scratch_rel, &view) {
+                let mut order = top.order.clone();
+                if per_dir {
+                    order.push(0);
+                }
+                if ordered {
+                    order.push(ordinal);
+                }
+                let parent_handle = stack.last().unwrap().handle.as_ref();
+                query.record_raw_into(
+                    &mut batch,
+                    &rel,
+                    &mut scratch_rel,
+                    &view,
+                    depth,
+                    &order,
+                    || {
+                        self.open_child(&guard, parent_handle, name, edge.child)?;
+                        Ok(self.dir_is_empty(edge.child))
+                    },
+                )?;
+                if child.directory()
+                    && opts.max_depth.is_none_or(|n| depth < n)
+                    && !stack.iter().any(|f| f.id == edge.child)
+                {
+                    let parent_handle = stack.last().unwrap().handle.as_ref();
+                    match self.open_child(&guard, parent_handle, name, edge.child) {
+                        Ok(child_handle) => {
+                            if per_dir {
+                                let i = order.len() - 2;
+                                order[i] = 1;
+                                order[i + 1] = subtree_rank;
                             }
-                            Err(e)
-                                if opts.ignore_errors
-                                    && e.downcast_ref::<io::Error>().is_some() => {}
-                            Err(e) => return Err(e),
+                            rel.push(OsString::from_wide(name));
+                            stack.push(frame(edge.child, child_handle, order));
+                            continue;
                         }
+                        Err(e) if opts.ignore_errors && e.downcast_ref::<io::Error>().is_some() => {
+                        }
+                        Err(e) => return Err(e),
                     }
                 }
-                rel.pop();
             }
         }
+        query.merge_directory(batch)?;
         Ok(Some(query.finish("mft")?))
     }
 
-    fn check_access(&self, path: &Path, id: u32) -> Result<()> {
+    fn open_root(
+        &self,
+        guard: &ImpersonationGuard,
+        path: &Path,
+        id: u32,
+    ) -> Result<Option<OwnedHandle>> {
         let node = self.nodes[id as usize].as_ref().unwrap();
         let reference = (u64::from(node.sequence) << 48) | u64::from(id);
-        super::win_service::check_client_access(path, self.serial, reference, node.directory())
+        super::win_service::open_client_root(guard, path, self.serial, reference, node.directory())
     }
 
-    pub fn du(&self, path: &Path, opts: &DuOptions, cancel: &AtomicBool) -> Result<Option<Du>> {
+    fn open_child(
+        &self,
+        guard: &ImpersonationGuard,
+        parent: Option<&OwnedHandle>,
+        name: &[u16],
+        id: u32,
+    ) -> Result<Option<OwnedHandle>> {
+        let node = self.nodes[id as usize].as_ref().unwrap();
+        let reference = (u64::from(node.sequence) << 48) | u64::from(id);
+        super::win_service::open_client_child(
+            guard,
+            parent,
+            name,
+            self.serial,
+            reference,
+            node.directory(),
+        )
+    }
+
+    pub fn du(
+        &self,
+        path: &Path,
+        opts: &DuOptions,
+        auth: &CallerAuth,
+        cancel: &AtomicBool,
+    ) -> Result<Option<Du>> {
         let start = Instant::now();
         let Some(root) = self.path_id(path) else {
             return Ok(None);
         };
         let node = self.nodes[root as usize].as_ref().unwrap();
+        let guard = auth.impersonate()?;
+        let root_handle = self.open_root(&guard, path, root)?;
         let mut seen = Seen::new(self.nodes.len());
         seen.insert(root);
         let mut rows = DuRows::default();
-        self.check_access(path, root)?;
         let excludes = Excludes::new(&opts.exclude_globs)?;
+        let has_excludes = !opts.exclude_globs.is_empty();
         let totals = |n: &MftNode| {
             let mut t = n.totals();
             if opts.files_only_size && n.directory() {
@@ -776,42 +1220,74 @@ impl VolumeIndex {
         };
         let mut rel = PathBuf::new();
         // Each frame accumulates its subtree once and passes the totals to its parent.
-        let mut stack = vec![(root, 0usize, totals(node))];
+        struct DuFrame {
+            id: u32,
+            handle: Option<OwnedHandle>,
+            next: usize,
+            totals: Totals,
+            pushed_rel: bool,
+        }
+        let mut stack = vec![DuFrame {
+            id: root,
+            handle: root_handle,
+            next: 0,
+            totals: totals(node),
+            pushed_rel: false,
+        }];
         let mut order = Vec::new();
         let totals = loop {
             check_cancel(cancel)?;
             let depth = stack.len() - 1;
-            let (id, next, _) = stack.last_mut().unwrap();
-            if let Some(&e) = self.children[*id as usize].get(*next) {
-                *next += 1;
-                let Some((child, name)) = self.edge(*id, e) else {
+            let frame = stack.last_mut().unwrap();
+            let id = frame.id;
+            if let Some(&e) = self.children[id as usize].get(frame.next) {
+                let edge_idx = frame.next;
+                frame.next += 1;
+                let Some((child, name)) = self.edge(id, e) else {
                     continue;
                 };
-                rel.push(OsString::from_wide(name));
                 let skip_hidden = if depth == 0 {
                     opts.skip_root_hidden.unwrap_or(opts.skip_hidden)
                 } else {
                     opts.skip_hidden
                 };
-                if excludes.matches(&rel)
-                    || depth == 0 && opts.skip_root_dotfiles && name.first() == Some(&46)
+                if depth == 0 && opts.skip_root_dotfiles && name.first() == Some(&46)
                     || skip_hidden && child.attributes & FILE_ATTRIBUTE_HIDDEN != 0
-                    || (!opts.count_links || child.directory()) && !seen.insert(e.child)
                 {
-                    rel.pop();
+                    continue;
+                }
+                let need_rel = has_excludes || depth < opts.max_depth;
+                if need_rel {
+                    rel.push(OsString::from_wide(name));
+                    if has_excludes && excludes.matches(&rel) {
+                        rel.pop();
+                        continue;
+                    }
+                }
+                if (!opts.count_links || child.directory()) && !seen.insert(e.child) {
+                    if need_rel {
+                        rel.pop();
+                    }
                     continue;
                 }
                 if opts.shell_order {
-                    order.push(*next - 1);
+                    order.push(edge_idx);
                 }
                 let item = totals(child);
                 if child.directory() {
-                    match self.check_access(&path.join(&rel), e.child) {
-                        Ok(()) => stack.push((e.child, 0, item)),
+                    let parent_handle = stack.last().unwrap().handle.as_ref();
+                    match self.open_child(&guard, parent_handle, name, e.child) {
+                        Ok(child_handle) => stack.push(DuFrame {
+                            id: e.child,
+                            handle: child_handle,
+                            next: 0,
+                            totals: item,
+                            pushed_rel: need_rel,
+                        }),
                         Err(err) if err.downcast_ref::<io::Error>().is_some() => {
                             let mut unreadable = item;
                             unreadable.error_count += 1;
-                            stack.last_mut().unwrap().2.add(unreadable);
+                            stack.last_mut().unwrap().totals.add(unreadable);
                             if depth < opts.max_depth {
                                 if opts.shell_order {
                                     order.push(usize::MAX);
@@ -824,36 +1300,42 @@ impl VolumeIndex {
                             if opts.shell_order {
                                 order.pop();
                             }
-                            rel.pop();
+                            if need_rel {
+                                rel.pop();
+                            }
                         }
                         Err(err) => return Err(err),
                     }
                 } else {
-                    stack.last_mut().unwrap().2.add(item);
+                    stack.last_mut().unwrap().totals.add(item);
                     if depth < opts.max_depth {
                         rows.collect(opts, &rel, depth + 1, false, item, &order);
                     }
                     if opts.shell_order {
                         order.pop();
                     }
-                    rel.pop();
+                    if need_rel {
+                        rel.pop();
+                    }
                 }
             } else {
-                let (_, _, item) = stack.pop().unwrap();
+                let done = stack.pop().unwrap();
                 let Some(parent) = stack.last_mut() else {
-                    break item;
+                    break done.totals;
                 };
-                parent.2.add(item);
+                parent.totals.add(done.totals);
                 if depth <= opts.max_depth {
                     if opts.shell_order {
                         order.push(usize::MAX);
                     }
-                    rows.collect(opts, &rel, depth, true, item, &order);
+                    rows.collect(opts, &rel, depth, true, done.totals, &order);
                     if opts.shell_order {
                         order.pop();
                     }
                 }
-                rel.pop();
+                if done.pushed_rel {
+                    rel.pop();
+                }
                 if opts.shell_order {
                     order.pop();
                 }
@@ -1454,14 +1936,6 @@ impl Volume {
             check_cancel(cancel)?;
             updates.push((id, self.live(id)?));
         }
-        if let Some(max) = updates
-            .iter()
-            .filter(|(_, node)| node.is_some())
-            .map(|(id, _)| *id)
-            .max()
-        {
-            graph.resize(max as usize + 1)?;
-        }
         graph.apply_updates(updates)?;
         mark.next = cursor;
         Ok(())
@@ -1474,9 +1948,179 @@ struct Cached {
     mark: Journal,
 }
 #[derive(Default)]
+struct GateState {
+    readers: usize,
+    writer: bool,
+    writers_waiting: usize,
+    publish_gen: u64,
+}
+#[derive(Default)]
 struct Slot {
-    cached: Mutex<Option<Cached>>,
+    gate: Mutex<GateState>,
+    cv: Condvar,
+    cached: RwLock<Option<Cached>>,
     nodes: AtomicUsize,
+}
+enum SlotAccess<'a> {
+    Read(SlotReadGuard<'a>, u64),
+    Write(SlotWriteGuard<'a>),
+}
+struct SlotReadGuard<'a> {
+    guard: Option<RwLockReadGuard<'a, Option<Cached>>>,
+    slot: &'a Slot,
+}
+impl<'a> SlotReadGuard<'a> {
+    fn get(&self) -> Option<&Cached> {
+        self.guard.as_ref().unwrap().as_ref()
+    }
+}
+impl Drop for SlotReadGuard<'_> {
+    fn drop(&mut self) {
+        self.guard.take();
+        let mut g = self.slot.gate.lock().unwrap();
+        g.readers -= 1;
+        if g.readers == 0 && g.writers_waiting > 0 {
+            self.slot.cv.notify_all();
+        }
+    }
+}
+struct SlotWriteGuard<'a> {
+    guard: Option<RwLockWriteGuard<'a, Option<Cached>>>,
+    slot: &'a Slot,
+    released: bool,
+}
+impl<'a> SlotWriteGuard<'a> {
+    fn get_mut(&mut self) -> &mut Option<Cached> {
+        self.guard.as_mut().unwrap()
+    }
+    fn downgrade(mut self) -> Result<SlotReadGuard<'a>> {
+        // Drop the write lock and acquire the read lock while `gate.writer == true`,
+        // preventing any other writer from intervening before readers are woken.
+        self.guard.take();
+        let read = self
+            .slot
+            .cached
+            .try_read()
+            .map_err(|_| anyhow::anyhow!("NTFS volume state unavailable"))?;
+        let slot = self.slot;
+        {
+            let mut g = slot.gate.lock().unwrap();
+            g.writer = false;
+            g.readers += 1;
+            g.publish_gen = g.publish_gen.wrapping_add(1);
+            slot.cv.notify_all();
+        }
+        self.released = true;
+        Ok(SlotReadGuard {
+            guard: Some(read),
+            slot,
+        })
+    }
+}
+impl Drop for SlotWriteGuard<'_> {
+    fn drop(&mut self) {
+        if self.released {
+            return;
+        }
+        self.guard.take();
+        let mut g = self.slot.gate.lock().unwrap();
+        g.writer = false;
+        self.slot.cv.notify_all();
+    }
+}
+impl Slot {
+    fn finish_read_locked(
+        &self,
+        mut g: std::sync::MutexGuard<'_, GateState>,
+    ) -> Result<(SlotReadGuard<'_>, u64)> {
+        g.readers += 1;
+        let publish_gen = g.publish_gen;
+        drop(g);
+        let guard = match self.cached.try_read() {
+            Ok(guard) => guard,
+            Err(_) => {
+                let mut g = self.gate.lock().unwrap();
+                g.readers -= 1;
+                self.cv.notify_all();
+                bail!("NTFS volume state unavailable");
+            }
+        };
+        Ok((
+            SlotReadGuard {
+                guard: Some(guard),
+                slot: self,
+            },
+            publish_gen,
+        ))
+    }
+    fn acquire_read(&self, cancel: &AtomicBool) -> Result<(SlotReadGuard<'_>, u64)> {
+        let mut g = self.gate.lock().unwrap();
+        while g.writer || g.writers_waiting > 0 {
+            if cancel.load(Ordering::Relaxed) {
+                bail!("Operation aborted");
+            }
+            let (next, _) = self.cv.wait_timeout(g, Duration::from_millis(10)).unwrap();
+            g = next;
+        }
+        check_cancel(cancel)?;
+        self.finish_read_locked(g)
+    }
+    fn acquire_write_or_fresh_read(
+        &self,
+        cancel: &AtomicBool,
+        observed_gen: u64,
+    ) -> Result<SlotAccess<'_>> {
+        let mut g = self.gate.lock().unwrap();
+        if !g.writer && g.publish_gen != observed_gen && g.writers_waiting == 0 {
+            check_cancel(cancel)?;
+            let (read, publish_gen) = self.finish_read_locked(g)?;
+            return Ok(SlotAccess::Read(read, publish_gen));
+        }
+        g.writers_waiting += 1;
+        loop {
+            if cancel.load(Ordering::Relaxed) {
+                g.writers_waiting -= 1;
+                if g.writers_waiting == 0 {
+                    self.cv.notify_all();
+                }
+                bail!("Operation aborted");
+            }
+            if !g.writer && g.publish_gen != observed_gen {
+                g.writers_waiting -= 1;
+                if g.writers_waiting == 0 {
+                    self.cv.notify_all();
+                }
+                let (read, publish_gen) = self.finish_read_locked(g)?;
+                return Ok(SlotAccess::Read(read, publish_gen));
+            }
+            if !g.writer && g.readers == 0 {
+                break;
+            }
+            let (next, _) = self.cv.wait_timeout(g, Duration::from_millis(10)).unwrap();
+            g = next;
+        }
+        g.writers_waiting -= 1;
+        if cancel.load(Ordering::Relaxed) {
+            self.cv.notify_all();
+            bail!("Operation aborted");
+        }
+        g.writer = true;
+        drop(g);
+        let guard = match self.cached.try_write() {
+            Ok(guard) => guard,
+            Err(_) => {
+                let mut g = self.gate.lock().unwrap();
+                g.writer = false;
+                self.cv.notify_all();
+                bail!("NTFS volume state unavailable");
+            }
+        };
+        Ok(SlotAccess::Write(SlotWriteGuard {
+            guard: Some(guard),
+            slot: self,
+            released: false,
+        }))
+    }
 }
 #[derive(Default)]
 pub(super) struct NtfsVolumeManager {
@@ -1561,26 +2205,59 @@ impl NtfsVolumeManager {
             volumes.push_back((letter, Instant::now(), slot.clone()));
             slot
         };
-        let mut cached = loop {
-            match slot.cached.try_lock() {
-                Ok(guard) => break guard,
-                Err(std::sync::TryLockError::WouldBlock) => {
-                    check_cancel(cancel)?;
-                    std::thread::sleep(Duration::from_millis(10));
+        let mut observed_gen = 0u64;
+        // Fast concurrent shared-read path: if the cached graph is already at the latest
+        // USN watermark, run immediately in parallel with other readers on the same volume.
+        if slot.nodes.load(Ordering::Relaxed) != 0 {
+            let (read, publish_gen) = slot.acquire_read(cancel)?;
+            observed_gen = publish_gen;
+            if let Some(v) = read.get()
+                && v.graph.serial == serial
+                && v.volume
+                    .journal()
+                    .ok()
+                    .is_some_and(|end| end.id == v.mark.id && end.next == v.mark.next)
+            {
+                self.syncs.fetch_add(1, Ordering::Relaxed);
+                return query(&v.graph);
+            }
+        }
+        let mut write = loop {
+            match slot.acquire_write_or_fresh_read(cancel, observed_gen)? {
+                SlotAccess::Read(read, publish_gen) => {
+                    observed_gen = publish_gen;
+                    if let Some(v) = read.get()
+                        && v.graph.serial == serial
+                        && v.volume
+                            .journal()
+                            .ok()
+                            .is_some_and(|end| end.id == v.mark.id && end.next == v.mark.next)
+                    {
+                        self.syncs.fetch_add(1, Ordering::Relaxed);
+                        return query(&v.graph);
+                    }
                 }
-                Err(std::sync::TryLockError::Poisoned(_)) => bail!("NTFS volume state unavailable"),
+                SlotAccess::Write(write) => break write,
             }
         };
         check_cancel(cancel)?;
-        if let Some(v) = cached.as_mut() {
-            if v.graph.serial == serial
-                && v.volume.sync_usn(&mut v.graph, &mut v.mark, cancel).is_ok()
-            {
-                self.syncs.fetch_add(1, Ordering::Relaxed);
-                slot.nodes.store(v.graph.count, Ordering::Relaxed);
-                return query(&v.graph);
+        if let Some(v) = write.get_mut().as_mut() {
+            if v.graph.serial == serial {
+                match v.volume.sync_usn(&mut v.graph, &mut v.mark, cancel) {
+                    Ok(()) => {
+                        self.syncs.fetch_add(1, Ordering::Relaxed);
+                        slot.nodes.store(v.graph.count, Ordering::Relaxed);
+                        let read = write.downgrade()?;
+                        return query(&read.get().unwrap().graph);
+                    }
+                    Err(e) if cancel.load(Ordering::Relaxed) => {
+                        // Cancellation occurs before graph mutation; retain the warm graph.
+                        return Err(e);
+                    }
+                    Err(_) => {}
+                }
             }
-            *cached = None;
+            *write.get_mut() = None;
             slot.nodes.store(0, Ordering::Relaxed);
             check_cancel(cancel)?;
         }
@@ -1591,6 +2268,7 @@ impl NtfsVolumeManager {
             let mut graph = volume.snapshot(cancel)?;
             check_cancel(cancel)?;
             let Some(mut mark) = watermark else {
+                drop(write);
                 return query(&graph);
             };
             if let Err(e) = volume.sync_usn(&mut graph, &mut mark, cancel) {
@@ -1602,12 +2280,13 @@ impl NtfsVolumeManager {
             }
             self.syncs.fetch_add(1, Ordering::Relaxed);
             slot.nodes.store(graph.count, Ordering::Relaxed);
-            *cached = Some(Cached {
+            *write.get_mut() = Some(Cached {
                 volume,
                 graph,
                 mark,
             });
-            return query(&cached.as_ref().unwrap().graph);
+            let read = write.downgrade()?;
+            return query(&read.get().unwrap().graph);
         }
         unreachable!()
     }
@@ -1897,12 +2576,13 @@ pub(super) mod tests {
         assert_eq!(g.resolve_path(&["lAb", "NESTED", "alias"]), Some(18));
         assert_eq!(g.resolve_path(&["Lab", "junction", "unreachable"]), None);
         assert_eq!(g.resolve_path(&["lab", "ALPHA~1"]), None);
-        assert!(g.ls_dir(Path::new(r"R:\Lab")).is_none());
-        assert!(g.ls_dir(Path::new(r"Q:\Lab\junction")).is_none());
-        let ls = g.ls_dir(root).unwrap();
+        let auth = CallerAuth::TestBypass;
+        assert!(g.ls_dir(Path::new(r"R:\Lab"), &auth).is_none());
+        assert!(g.ls_dir(Path::new(r"Q:\Lab\junction"), &auth).is_none());
+        let ls = g.ls_dir(root, &auth).unwrap();
         assert_eq!(ls.len(), 6);
         assert!(ls.iter().any(|i| i.name == "symlink" && i.is_symlink));
-        let walk = g.walk_tree(root, &RUN).unwrap().unwrap();
+        let walk = g.walk_tree(root, &auth, &RUN).unwrap().unwrap();
         assert_eq!(walk.len(), 8);
         assert!(walk.iter().any(|r| r.info.name == "alias" && r.parent != 0));
         assert!(!walk.iter().any(|r| r.info.name == "unreachable"));
@@ -1911,7 +2591,7 @@ pub(super) mod tests {
             limit: 99,
             ..Default::default()
         };
-        let du = g.du(root, &opts, &RUN).unwrap().unwrap();
+        let du = g.du(root, &opts, &auth, &RUN).unwrap().unwrap();
         assert_eq!((du.totals.file_count, du.totals.dir_count), (5, 2));
         assert_eq!(
             (du.totals.logical_bytes, du.totals.allocated_bytes),
@@ -1919,7 +2599,7 @@ pub(super) mod tests {
         );
         assert_eq!(du.entries.iter().find(|e| !e.is_dir).unwrap().path, "dense");
         opts.apparent_size = true;
-        let du = g.du(root, &opts, &RUN).unwrap().unwrap();
+        let du = g.du(root, &opts, &auth, &RUN).unwrap().unwrap();
         assert_eq!(
             du.entries.iter().find(|e| !e.is_dir).unwrap().logical_bytes,
             8192
@@ -1927,12 +2607,18 @@ pub(super) mod tests {
         opts.max_depth = 1;
         opts.include_files = false;
         opts.limit = 1;
-        let du = g.du(root, &opts, &RUN).unwrap().unwrap();
+        let du = g.du(root, &opts, &auth, &RUN).unwrap().unwrap();
         assert_eq!(du.entries.len(), 1);
         assert_eq!(du.entries[0].path, "nested");
         opts.max_depth = 0;
-        assert!(g.du(root, &opts, &RUN).unwrap().unwrap().entries.is_empty());
-        assert!(g.walk_tree(root, &AtomicBool::new(true)).is_err());
+        assert!(
+            g.du(root, &opts, &auth, &RUN)
+                .unwrap()
+                .unwrap()
+                .entries
+                .is_empty()
+        );
+        assert!(g.walk_tree(root, &auth, &AtomicBool::new(true)).is_err());
     }
     #[test]
     fn powershell_mft_descends_in_ntfs_order_after_listing_each_directory() {
@@ -1948,7 +2634,7 @@ pub(super) mod tests {
             ..Default::default()
         };
         let r = g
-            .query_tree(Path::new(r"Q:\Lab"), &opts, &RUN)
+            .query_tree(Path::new(r"Q:\Lab"), &opts, &CallerAuth::TestBypass, &RUN)
             .unwrap()
             .unwrap();
         let mut subtrees: Vec<_> = r
@@ -1964,13 +2650,14 @@ pub(super) mod tests {
     fn mft_keeps_system_and_hidden_filters_independent_for_tree_and_du() {
         let mut g = graph();
         let path = Path::new(r"Q:\Lab");
+        let auth = CallerAuth::TestBypass;
         g.nodes[23].as_mut().unwrap().attributes = FILE_ATTRIBUTE_SYSTEM | FILE_ATTRIBUTE_ARCHIVE;
         let mut o = TreeQueryOptions {
             skip_win_hidden: true,
             ..Default::default()
         };
         let has_dense = |o: &TreeQueryOptions| {
-            g.query_tree(path, o, &RUN)
+            g.query_tree(path, o, &auth, &RUN)
                 .unwrap()
                 .unwrap()
                 .entries
@@ -1987,6 +2674,7 @@ pub(super) mod tests {
                     skip_hidden: true,
                     ..Default::default()
                 },
+                &auth,
                 &RUN,
             )
             .unwrap()
@@ -1998,6 +2686,7 @@ pub(super) mod tests {
     fn mft_tree_aggregates_and_excludes_subtrees_before_hardlink_dedup() {
         let g = graph();
         let path = Path::new(r"Q:\Lab");
+        let auth = CallerAuth::TestBypass;
         let mut o = TreeQueryOptions {
             entry_kind: "files".into(),
             sort_by: "size".into(),
@@ -2005,18 +2694,18 @@ pub(super) mod tests {
             limit: Some(1),
             ..Default::default()
         };
-        let r = g.query_tree(path, &o, &RUN).unwrap().unwrap();
+        let r = g.query_tree(path, &o, &auth, &RUN).unwrap().unwrap();
         assert_eq!(r.entries.len(), 1);
         assert_eq!(r.entries[0].size, 8192);
         assert!(!r.truncated);
         o.mode = "count".into();
-        let r = g.query_tree(path, &o, &RUN).unwrap().unwrap();
+        let r = g.query_tree(path, &o, &auth, &RUN).unwrap().unwrap();
         assert!(r.total_matched > 1 && r.entries.is_empty());
         let opts = DuOptions {
             exclude_globs: vec!["nested".into(), "dense".into()],
             ..Default::default()
         };
-        let r = g.du(path, &opts, &RUN).unwrap().unwrap();
+        let r = g.du(path, &opts, &auth, &RUN).unwrap().unwrap();
         assert_eq!(r.totals.dir_count, 1);
         assert!(r.entries.iter().all(|e| e.path != "dense"));
     }
@@ -2112,7 +2801,7 @@ pub(super) mod tests {
                 42,
                 &RUN,
                 || Volume::from_device(b'Q', 42, Box::new(self.clone())),
-                |g| Ok(g.ls_dir(Path::new(r"Q:\Lab"))),
+                |g| Ok(g.ls_dir(Path::new(r"Q:\Lab"), &CallerAuth::TestBypass)),
             )?
             .context("Fixture directory missing")
         }
@@ -2363,5 +3052,267 @@ pub(super) mod tests {
             [108, 105, 118, 101, 46, 108, 111, 103]
         );
         assert_eq!(word(&dirty, 510).unwrap(), 0xBEEF);
+    }
+
+    #[test]
+    fn rw_gate_runs_same_volume_readers_concurrently_and_preserves_warm_graph_on_cancel() {
+        use std::sync::Barrier;
+        let device = Device::new();
+        let m = NtfsVolumeManager::default();
+        assert_eq!(device.query(&m).unwrap().len(), 6);
+        assert_eq!(device.0.lock().unwrap().opens, 1);
+
+        // Two readers on the same warm volume must overlap inside their query closures.
+        let barrier = Arc::new(Barrier::new(2));
+        std::thread::scope(|s| {
+            for _ in 0..2 {
+                let d = device.clone();
+                let b = Arc::clone(&barrier);
+                let m = &m;
+                s.spawn(move || {
+                    let count = m
+                        .query_volume(
+                            b'Q',
+                            42,
+                            &RUN,
+                            || Volume::from_device(b'Q', 42, Box::new(d.clone())),
+                            |g| {
+                                b.wait();
+                                Ok(Some(
+                                    g.ls_dir(Path::new(r"Q:\Lab"), &CallerAuth::TestBypass)
+                                        .unwrap()
+                                        .len(),
+                                ))
+                            },
+                        )
+                        .unwrap()
+                        .unwrap();
+                    assert_eq!(count, 6);
+                });
+            }
+        });
+        assert_eq!(device.0.lock().unwrap().opens, 1);
+
+        // Cancelling during USN sync must NOT evict the warm graph.
+        {
+            let mut d = device.0.lock().unwrap();
+            d.mark.as_mut().unwrap().next = 200;
+            d.changes = usn(2, 18);
+        }
+        let cancelled = AtomicBool::new(true);
+        let res = m.query_volume(
+            b'Q',
+            42,
+            &cancelled,
+            || Volume::from_device(b'Q', 42, Box::new(device.clone())),
+            |_| Ok(Some(())),
+        );
+        assert!(res.is_err());
+        assert_eq!(m.stats()["loaded_volumes"], 1);
+        assert_eq!(device.0.lock().unwrap().opens, 1);
+
+        // Subsequent uncancelled query syncs incrementally without reopening or re-snapshotting.
+        assert_eq!(device.query(&m).unwrap().len(), 6);
+        assert_eq!(device.0.lock().unwrap().opens, 1);
+    }
+
+    #[test]
+    fn apply_updates_rejects_invalid_parent_without_partial_mutation() {
+        let mut g = graph();
+        let orig_count = g.count;
+        let orig_18_exists = g.nodes[18].is_some();
+        let bad_node = MftNode {
+            sequence: 1,
+            links: vec![Link {
+                parent: (1u64 << 40) | 16, // overflows u32 index!
+                name: "bad".encode_utf16().collect(),
+            }],
+            ..Default::default()
+        };
+        let err = g.apply_updates(vec![(18, None), (99, Some(bad_node))]);
+        assert!(err.is_err());
+        assert_eq!(g.count, orig_count);
+        assert_eq!(g.nodes[18].is_some(), orig_18_exists);
+        assert!(g.nodes.get(99).is_none());
+    }
+
+    #[test]
+    fn mft_query_tree_tail_only_returns_last_entries() {
+        let g = graph();
+        let opts = TreeQueryOptions {
+            entry_kind: "files".into(),
+            sort_by: "size".into(),
+            tail: Some(1),
+            ..Default::default()
+        };
+        let r = g
+            .query_tree(Path::new(r"Q:\Lab"), &opts, &CallerAuth::TestBypass, &RUN)
+            .unwrap()
+            .unwrap();
+        assert!(r.total_matched >= 2);
+        assert!(!r.truncated);
+        assert_eq!(r.entries.len(), 1);
+        // Verify tail=1 equals the actual maximum size across all files in `Q:\Lab`.
+        let all = g
+            .query_tree(
+                Path::new(r"Q:\Lab"),
+                &TreeQueryOptions {
+                    entry_kind: "files".into(),
+                    sort_by: "size".into(),
+                    ..Default::default()
+                },
+                &CallerAuth::TestBypass,
+                &RUN,
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(r.entries[0].rel_path, all.entries.last().unwrap().rel_path);
+        assert_eq!(r.entries[0].size, all.entries.last().unwrap().size);
+    }
+
+    #[test]
+    fn mft_unordered_query_handles_two_thousand_deep_chain_without_stack_overflow() {
+        let depth = 2000u32;
+        let mut nodes: Vec<Option<MftNode>> = (0..(depth + 20)).map(|_| None).collect();
+        nodes[ROOT as usize] = Some(MftNode {
+            sequence: 1,
+            is_dir: true,
+            ..Default::default()
+        });
+        let mut parent = ROOT;
+        for i in 0..depth {
+            let id = 16 + i;
+            nodes[id as usize] = Some(MftNode {
+                sequence: 1,
+                is_dir: true,
+                links: vec![Link {
+                    parent: reference(parent),
+                    name: format!("d{i}").encode_utf16().collect(),
+                }],
+                ..Default::default()
+            });
+            parent = id;
+        }
+        // Add branching siblings at levels 0..160 to force Rayon `into_par_iter()` across
+        // MAX_RELATIVE_HANDLE_DEPTH (32) as well as deeper iterative multi-branch DFS.
+        let mut next_extra = 16 + depth;
+        let extra_branches = 160u32;
+        nodes.resize_with((next_extra + extra_branches + 4) as usize, || None);
+        for i in 0..extra_branches {
+            let b_id = next_extra;
+            next_extra += 1;
+            nodes[b_id as usize] = Some(MftNode {
+                sequence: 1,
+                is_dir: true,
+                links: vec![Link {
+                    parent: reference(16 + i),
+                    name: "branch".encode_utf16().collect(),
+                }],
+                ..Default::default()
+            });
+        }
+        let leaf_id = next_extra;
+        nodes[leaf_id as usize] = Some(MftNode {
+            sequence: 1,
+            is_dir: false,
+            sizes: Some((42, 42)),
+            links: vec![Link {
+                parent: reference(parent),
+                name: "leaf.txt".encode_utf16().collect(),
+            }],
+            ..Default::default()
+        });
+        let g = VolumeIndex::build(b'Q', 42, nodes, vec![], &RUN).unwrap();
+        let total = std::thread::Builder::new()
+            .name("mft-deep-stack".into())
+            .stack_size(512 * 1024)
+            .spawn(move || {
+                let r = g
+                    .query_tree(
+                        Path::new(r"Q:\"),
+                        &TreeQueryOptions {
+                            mode: "count".into(),
+                            ..Default::default()
+                        },
+                        &CallerAuth::TestBypass,
+                        &RUN,
+                    )
+                    .unwrap()
+                    .unwrap();
+                r.total_matched
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+        assert_eq!(total, u64::from(depth) + u64::from(extra_branches) + 1);
+    }
+
+    #[test]
+    fn cold_volume_concurrent_readers_overlap_after_initial_publish() {
+        use std::sync::Barrier;
+        let device = Device::new();
+        let m = NtfsVolumeManager::default();
+        let start_barrier = Arc::new(Barrier::new(3));
+        let query_barrier = Arc::new(Barrier::new(3));
+        std::thread::scope(|s| {
+            for _ in 0..3 {
+                let d = device.clone();
+                let sb = Arc::clone(&start_barrier);
+                let qb = Arc::clone(&query_barrier);
+                let m = &m;
+                s.spawn(move || {
+                    sb.wait();
+                    let count = m
+                        .query_volume(
+                            b'Q',
+                            42,
+                            &RUN,
+                            || Volume::from_device(b'Q', 42, Box::new(d.clone())),
+                            |g| {
+                                // All 3 readers must reach this barrier simultaneously; if the 2
+                                // waiters serialized behind the write lock, this would deadlock.
+                                qb.wait();
+                                Ok(Some(
+                                    g.ls_dir(Path::new(r"Q:\Lab"), &CallerAuth::TestBypass)
+                                        .unwrap()
+                                        .len(),
+                                ))
+                            },
+                        )
+                        .unwrap()
+                        .unwrap();
+                    assert_eq!(count, 6);
+                });
+            }
+        });
+        assert_eq!(device.0.lock().unwrap().opens, 1);
+    }
+
+    #[test]
+    fn walk_tree_visits_wide_directory_with_lazy_child_opens() {
+        let mut nodes: Vec<Option<MftNode>> = (0..96).map(|_| None).collect();
+        nodes[ROOT as usize] = Some(MftNode {
+            sequence: 1,
+            is_dir: true,
+            ..Default::default()
+        });
+        for i in 0..64u32 {
+            let id = 16 + i;
+            nodes[id as usize] = Some(MftNode {
+                sequence: 1,
+                is_dir: true,
+                links: vec![Link {
+                    parent: reference(ROOT),
+                    name: format!("sub{i:02}").encode_utf16().collect(),
+                }],
+                ..Default::default()
+            });
+        }
+        let g = VolumeIndex::build(b'Q', 42, nodes, vec![], &RUN).unwrap();
+        let entries = g
+            .walk_tree(Path::new(r"Q:\"), &CallerAuth::TestBypass, &RUN)
+            .unwrap()
+            .unwrap();
+        assert_eq!(entries.len(), 64);
     }
 }

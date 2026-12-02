@@ -16,6 +16,8 @@ use std::sync::{
 };
 
 pub(super) const INLINE_DIRS: usize = 64;
+const MAX_PARALLEL_DISK_WALKS: usize = 4;
+const STREAMING_SPILL_FLUSH_BYTES: usize = 64 * 1024;
 pub(super) static ACTIVE_DISK_WALKS: AtomicUsize = AtomicUsize::new(0);
 
 pub(super) struct DiskWalkGuard;
@@ -463,7 +465,7 @@ impl Default for Rows {
     }
 }
 #[derive(Default)]
-struct Accumulator {
+pub(super) struct Accumulator {
     count: u64,
     stats: MeasureStats,
     groups: BTreeMap<String, GroupRow>,
@@ -471,15 +473,148 @@ struct Accumulator {
     spill_buf: Vec<u8>,
     sink: Option<SpillSink>,
 }
+#[cfg(windows)]
+pub(super) struct RawEntryView<'a> {
+    pub name_utf16: &'a [u16],
+    pub attributes: u32,
+    pub is_dir: bool,
+    pub is_reparse_point: bool,
+    pub is_symlink: bool,
+    pub is_hidden: bool,
+    pub logical_size: u64,
+    pub allocated_size: u64,
+    pub mtime_ns: i128,
+}
+#[cfg(windows)]
+impl<'a> RawEntryView<'a> {
+    #[inline]
+    pub fn from_platform(raw: &'a platform::RawDirEntry<'a>) -> Self {
+        Self {
+            name_utf16: raw.name_utf16,
+            attributes: raw.attributes,
+            is_dir: raw.is_dir(),
+            is_reparse_point: raw.is_reparse_point(),
+            is_symlink: raw.is_symlink(),
+            is_hidden: raw.is_hidden(),
+            logical_size: raw.logical_size,
+            allocated_size: raw.allocated_size,
+            mtime_ns: raw.mtime_ns,
+        }
+    }
+    #[inline]
+    pub fn is_system(&self) -> bool {
+        self.attributes & winapi::um::winnt::FILE_ATTRIBUTE_SYSTEM != 0
+    }
+    #[inline]
+    pub fn traversable(&self) -> bool {
+        self.is_dir && !self.is_symlink && !self.is_reparse_point
+    }
+    #[inline]
+    pub fn searchable(&self) -> bool {
+        !self.is_dir && !self.is_symlink && !self.is_reparse_point
+    }
+    #[inline]
+    fn kind_matches(&self, k: &str) -> bool {
+        match k {
+            "all" => true,
+            "files" => self.searchable(),
+            "dirs" => self.traversable(),
+            "symlinks" => self.is_symlink,
+            "ps_dirs" => self.is_dir,
+            "ps_files" => !self.is_dir,
+            _ => false,
+        }
+    }
+    fn to_entry_info_without_name(&self) -> DirEntryInfo {
+        DirEntryInfo {
+            name: std::ffi::OsString::new(),
+            attributes: Some(self.attributes),
+            is_dir: self.is_dir,
+            is_file: !self.is_dir,
+            is_symlink: self.is_symlink,
+            is_reparse_point: self.is_reparse_point,
+            is_hidden: self.is_hidden,
+            logical_size: self.logical_size,
+            allocated_size: self.allocated_size,
+            mtime_ns: self.mtime_ns,
+            file_id: None,
+            nlink: None,
+        }
+    }
+    fn to_entry_info(&self) -> DirEntryInfo {
+        use std::os::windows::ffi::OsStringExt;
+        let mut info = self.to_entry_info_without_name();
+        info.name = std::ffi::OsString::from_wide(self.name_utf16);
+        info
+    }
+}
+#[cfg(windows)]
+fn record_group_ext_utf16(groups: &mut BTreeMap<String, GroupRow>, name_utf16: &[u16], size: u64) {
+    let ext_slice = name_utf16
+        .iter()
+        .rposition(|&u| u == 46)
+        .filter(|&i| i + 1 < name_utf16.len())
+        .map(|i| &name_utf16[i..]);
+    let Some(ext_units) = ext_slice else {
+        if let Some(row) = groups.get_mut("") {
+            row.count += 1;
+            row.total_size += size;
+        } else {
+            groups.insert(
+                String::new(),
+                GroupRow {
+                    key: String::new(),
+                    count: 1,
+                    total_size: size,
+                },
+            );
+        }
+        return;
+    };
+    if ext_units.len() <= 32 && ext_units.iter().all(|&u| u < 128) {
+        let mut lower_buf = [0u8; 32];
+        let mut raw_buf = [0u8; 32];
+        for (i, &u) in ext_units.iter().enumerate() {
+            let b = u as u8;
+            raw_buf[i] = b;
+            lower_buf[i] = b.to_ascii_lowercase();
+        }
+        // All bytes are validated ASCII (< 128).
+        let lower = unsafe { std::str::from_utf8_unchecked(&lower_buf[..ext_units.len()]) };
+        let raw = unsafe { std::str::from_utf8_unchecked(&raw_buf[..ext_units.len()]) };
+        if let Some(row) = groups.get_mut(lower) {
+            row.count += 1;
+            row.total_size += size;
+        } else {
+            groups.insert(
+                lower.to_owned(),
+                GroupRow {
+                    key: raw.to_owned(),
+                    count: 1,
+                    total_size: size,
+                },
+            );
+        }
+        return;
+    }
+    let raw = String::from_utf16_lossy(ext_units);
+    let lower = raw.to_lowercase();
+    let row = groups.entry(lower).or_insert_with(|| GroupRow {
+        key: raw,
+        ..Default::default()
+    });
+    row.count += 1;
+    row.total_size += size;
+}
 struct Directory {
     rel: PathBuf,
     depth: usize,
     order: Vec<usize>,
     rules: Option<Rules>,
 }
-pub(super) struct Query<'a> {
-    opts: &'a TreeQueryOptions,
-    root: &'a Path,
+pub(super) struct Query {
+    opts: TreeQueryOptions,
+    root: PathBuf,
     predicate: Option<Expr>,
     names: Vec<Filter>,
     all: Vec<Filter>,
@@ -491,6 +626,7 @@ pub(super) struct Query<'a> {
     needs_empty: bool,
     needs_text: bool,
     cap: usize,
+    tail_only: bool,
     pub(super) ordered: bool,
     spill: Option<SpillFormatter>,
     streaming_spill: bool,
@@ -518,8 +654,8 @@ fn lossy_normalized(path: &Path) -> std::borrow::Cow<'_, str> {
     }
 }
 
-impl<'a> Query<'a> {
-    pub fn new(root: &'a Path, opts: &'a TreeQueryOptions) -> Result<Self> {
+impl Query {
+    pub fn new(root: &Path, opts: &TreeQueryOptions) -> Result<Self> {
         ensure!(
             matches!(
                 opts.mode.as_str(),
@@ -601,9 +737,10 @@ impl<'a> Query<'a> {
             result.rows = Rows::Top(BinaryHeap::new());
         }
         Ok(Self {
-            root,
-            opts,
+            root: root.to_path_buf(),
+            opts: opts.clone(),
             cap,
+            tail_only,
             ordered,
             spill,
             streaming_spill,
@@ -621,6 +758,18 @@ impl<'a> Query<'a> {
             result: Mutex::new(result),
         })
     }
+    pub(super) fn new_accumulator(&self) -> Accumulator {
+        let mut acc = Accumulator::default();
+        if self.tail_only && self.cap < usize::MAX {
+            acc.rows = Rows::Bottom(BinaryHeap::new());
+        } else if !self.streaming_spill
+            && self.cap < usize::MAX
+            && (self.opts.limit.is_some() || self.opts.tail.is_some())
+        {
+            acc.rows = Rows::Top(BinaryHeap::new());
+        }
+        acc
+    }
     pub fn prune(&self, rel: &Path, info: &DirEntryInfo) -> Result<bool> {
         Ok(
             self.opts.skip_dotfiles && info.name.as_encoded_bytes().starts_with(b".")
@@ -634,6 +783,40 @@ impl<'a> Query<'a> {
                         .any(|f| f.matches_either(&name, &path))
                 },
         )
+    }
+    #[cfg(windows)]
+    pub(super) fn needs_rel_path(&self) -> bool {
+        self.needs_text || !self.dir_excludes.is_empty() || self.opts.mode == "entries"
+    }
+    #[cfg(windows)]
+    pub(super) fn prune_raw(
+        &self,
+        parent_rel: &Path,
+        scratch_rel: &mut PathBuf,
+        raw: &RawEntryView<'_>,
+    ) -> bool {
+        if self.opts.skip_dotfiles && raw.name_utf16.first() == Some(&46)
+            || self.opts.skip_win_hidden && raw.is_hidden
+            || self.opts.skip_win_system && raw.is_system()
+        {
+            return true;
+        }
+        if raw.traversable() && !self.dir_excludes.is_empty() {
+            use std::os::windows::ffi::OsStringExt;
+            let name_os = std::ffi::OsString::from_wide(raw.name_utf16);
+            scratch_rel.clear();
+            if !parent_rel.as_os_str().is_empty() {
+                scratch_rel.push(parent_rel);
+            }
+            scratch_rel.push(&name_os);
+            let name = name_os.to_string_lossy();
+            let path = lossy_normalized(scratch_rel);
+            return self
+                .dir_excludes
+                .iter()
+                .any(|f| f.matches_either(&name, &path));
+        }
+        false
     }
     pub fn record(
         &self,
@@ -652,7 +835,84 @@ impl<'a> Query<'a> {
             empty,
         )
     }
-    fn record_into(
+    #[cfg(windows)]
+    pub(super) fn record_raw_into(
+        &self,
+        a: &mut Accumulator,
+        parent_rel: &Path,
+        scratch_rel: &mut PathBuf,
+        raw: &RawEntryView<'_>,
+        depth: usize,
+        order: &[usize],
+        empty: impl FnOnce() -> Result<bool>,
+    ) -> Result<()> {
+        let o = &self.opts;
+        ensure!(
+            !o.reject_links || !raw.is_reparse_point && !raw.is_symlink,
+            "Link requires shell traversal"
+        );
+        if depth < o.min_depth || !raw.kind_matches(&o.entry_kind) {
+            return Ok(());
+        }
+        let size = raw.logical_size;
+        if o.min_size.is_some_and(|v| size < v) || o.max_size.is_some_and(|v| size > v) {
+            return Ok(());
+        }
+        let mtime = raw.mtime_ns.div_euclid(1_000_000) as i64;
+        if o.min_mtime_ms.is_some_and(|v| mtime < v) || o.max_mtime_ms.is_some_and(|v| mtime > v) {
+            return Ok(());
+        }
+        let empty = self.needs_empty
+            && if raw.traversable() {
+                empty()?
+            } else {
+                raw.searchable() && size == 0
+            };
+        if o.empty_only && !empty {
+            return Ok(());
+        }
+        if !self.needs_text && o.mode != "entries" {
+            if let Some(predicate) = &self.predicate {
+                let info = raw.to_entry_info_without_name();
+                let s = Subject {
+                    info: &info,
+                    root: &self.root,
+                    rel: "",
+                    native_rel: Path::new(""),
+                    name: "",
+                    empty,
+                    prefix: o.path_prefix.as_deref(),
+                };
+                if !predicate.matches(&s) {
+                    return Ok(());
+                }
+            }
+            a.count += 1;
+            match o.mode.as_str() {
+                "count" => {}
+                "measure" => {
+                    let m = &mut a.stats;
+                    if !o.powershell_order || !raw.is_dir {
+                        m.count += 1;
+                        m.sum += size;
+                        m.min = Some(m.min.unwrap_or(size).min(size));
+                        m.max = Some(m.max.unwrap_or(size).max(size));
+                    }
+                }
+                "group_ext" => record_group_ext_utf16(&mut a.groups, raw.name_utf16, size),
+                _ => {}
+            }
+            return Ok(());
+        }
+        let info = raw.to_entry_info();
+        scratch_rel.clear();
+        if !parent_rel.as_os_str().is_empty() {
+            scratch_rel.push(parent_rel);
+        }
+        scratch_rel.push(&info.name);
+        self.record_into_checked(a, scratch_rel, &info, order, size, mtime, empty)
+    }
+    pub(super) fn record_into(
         &self,
         a: &mut Accumulator,
         rel: &Path,
@@ -661,7 +921,7 @@ impl<'a> Query<'a> {
         order: &[usize],
         empty: impl FnOnce() -> Result<bool>,
     ) -> Result<()> {
-        let o = self.opts;
+        let o = &self.opts;
         ensure!(
             !o.reject_links || !info.is_reparse_point && !info.is_symlink,
             "Link requires shell traversal"
@@ -686,12 +946,26 @@ impl<'a> Query<'a> {
         if o.empty_only && !empty {
             return Ok(());
         }
+        self.record_into_checked(a, rel, info, order, size, mtime, empty)
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn record_into_checked(
+        &self,
+        a: &mut Accumulator,
+        rel: &Path,
+        info: &DirEntryInfo,
+        order: &[usize],
+        size: u64,
+        mtime: i64,
+        empty: bool,
+    ) -> Result<()> {
+        let o = &self.opts;
         if self.needs_text {
             let path = lossy_normalized(rel);
             let name = info.name.to_string_lossy();
             let s = Subject {
                 info,
-                root: self.root,
+                root: &self.root,
                 rel: &path,
                 native_rel: rel,
                 name: &name,
@@ -721,7 +995,7 @@ impl<'a> Query<'a> {
         } else if let Some(predicate) = &self.predicate {
             let s = Subject {
                 info,
-                root: self.root,
+                root: &self.root,
                 rel: "",
                 native_rel: rel,
                 name: "",
@@ -844,31 +1118,47 @@ impl<'a> Query<'a> {
         }
         Ok(())
     }
-    fn merge_directory(&self, batch: Accumulator) -> Result<()> {
-        if batch.count == 0 {
+    pub(super) fn merge_into(&self, dst: &mut Accumulator, batch: Accumulator) -> Result<()> {
+        if batch.count == 0 && batch.spill_buf.is_empty() {
             return Ok(());
         }
-        let mut a = self.result.lock().unwrap();
-        a.count += batch.count;
+        dst.count += batch.count;
         match self.opts.mode.as_str() {
             "entries" => {
-                if let Some(sink) = &mut a.sink {
-                    sink.write_bytes(&batch.spill_buf)?;
+                if self.streaming_spill {
+                    if let Some(sink) = &mut dst.sink {
+                        if !batch.spill_buf.is_empty() {
+                            sink.write_bytes(&batch.spill_buf)?;
+                        }
+                    } else if !batch.spill_buf.is_empty() {
+                        if batch.spill_buf.len() > dst.spill_buf.len() {
+                            let mut combined = batch.spill_buf;
+                            combined.extend_from_slice(&dst.spill_buf);
+                            dst.spill_buf = combined;
+                        } else {
+                            dst.spill_buf.extend_from_slice(&batch.spill_buf);
+                        }
+                    }
                     return Ok(());
                 }
-                let rows = batch.rows.into_vec();
-                if let Rows::All(v) = &mut a.rows
-                    && rows.len() <= self.cap - v.len()
-                {
-                    v.extend(rows);
-                } else {
-                    for row in rows {
-                        a.rows.push(row, self.cap, self.ordered);
+                match (&mut dst.rows, batch.rows) {
+                    (Rows::All(dst_v), Rows::All(mut src_v))
+                        if src_v.len() <= self.cap.saturating_sub(dst_v.len()) =>
+                    {
+                        if src_v.len() > dst_v.len() {
+                            std::mem::swap(dst_v, &mut src_v);
+                        }
+                        dst_v.extend(src_v);
+                    }
+                    (_, src) => {
+                        for row in src.into_vec() {
+                            dst.rows.push(row, self.cap, self.ordered);
+                        }
                     }
                 }
             }
             "measure" => {
-                let m = &mut a.stats;
+                let m = &mut dst.stats;
                 m.count += batch.stats.count;
                 m.sum += batch.stats.sum;
                 if let (Some(min), Some(max)) = (batch.stats.min, batch.stats.max) {
@@ -878,7 +1168,7 @@ impl<'a> Query<'a> {
             }
             "group_ext" => {
                 for (key, group) in batch.groups {
-                    a.groups
+                    dst.groups
                         .entry(key)
                         .and_modify(|g| {
                             g.count += group.count;
@@ -891,13 +1181,36 @@ impl<'a> Query<'a> {
         }
         Ok(())
     }
+    fn flush_streaming_spill(&self, batch: &mut Accumulator) -> Result<()> {
+        if self.streaming_spill && batch.spill_buf.len() >= STREAMING_SPILL_FLUSH_BYTES {
+            let mut a = self.result.lock().unwrap();
+            a.count += batch.count;
+            batch.count = 0;
+            if let Some(sink) = &mut a.sink {
+                sink.write_bytes(&batch.spill_buf)?;
+            }
+            batch.spill_buf.clear();
+        }
+        Ok(())
+    }
+    pub(super) fn merge_directory(&self, batch: Accumulator) -> Result<()> {
+        if batch.count == 0 && batch.spill_buf.is_empty() {
+            return Ok(());
+        }
+        let mut a = self.result.lock().unwrap();
+        self.merge_into(&mut a, batch)
+    }
+    #[cfg_attr(not(any(windows, test)), allow(dead_code))]
     pub fn finish(self, backend: &str) -> Result<TreeQueryResult> {
         self.finish_with_cancel(backend, &AtomicBool::new(false))
     }
     fn finish_with_cancel(self, backend: &str, cancel: &AtomicBool) -> Result<TreeQueryResult> {
+        self.finish_locked(backend, cancel)
+    }
+    fn finish_locked(&self, backend: &str, cancel: &AtomicBool) -> Result<TreeQueryResult> {
         check_cancel(cancel)?;
-        let a = self.result.into_inner().unwrap();
-        let o = self.opts;
+        let a = std::mem::take(&mut *self.result.lock().unwrap());
+        let o = &self.opts;
         if let Some(sink) = a.sink {
             return Ok(TreeQueryResult {
                 backend: backend.into(),
@@ -982,7 +1295,667 @@ impl<'a> Query<'a> {
             spill: None,
         })
     }
-    fn visit_directory(&self, dir: Directory, cancel: &AtomicBool) -> Result<Vec<Directory>> {
+    #[cfg(windows)]
+    fn walk_windows_fast(
+        self,
+        cancel: &AtomicBool,
+        pool: &rayon::ThreadPool,
+    ) -> Result<TreeQueryResult> {
+        use std::os::windows::ffi::OsStringExt;
+        use std::sync::{
+            Arc, Condvar, Weak,
+            atomic::Ordering::{AcqRel, Acquire, Release},
+        };
+        use std::time::Duration;
+
+        enum FastTask {
+            Open {
+                handle: platform::DirHandle,
+                rel: PathBuf,
+                depth: usize,
+            },
+            Child {
+                parent: Arc<platform::DirHandle>,
+                name_utf16: Vec<u16>,
+                rel: PathBuf,
+                depth: usize,
+            },
+        }
+        struct FastWalkInner {
+            global: Vec<FastTask>,
+            active_workers: usize,
+            idle_workers: usize,
+            live_helpers: usize,
+            error: Option<anyhow::Error>,
+            done: bool,
+        }
+        struct FastWalkState {
+            query: Arc<Query>,
+            needs_rel: bool,
+            pool_threads: usize,
+            remaining_dirs: AtomicUsize,
+            idle_hint: AtomicUsize,
+            live_helpers_hint: AtomicUsize,
+            stop: AtomicBool,
+            mutex: Mutex<FastWalkInner>,
+            cv: Condvar,
+            done_cv: Condvar,
+        }
+        struct HelperTicket {
+            state: Weak<FastWalkState>,
+            armed: bool,
+        }
+        impl HelperTicket {
+            fn disarm(&mut self) {
+                self.armed = false;
+            }
+        }
+        impl Drop for HelperTicket {
+            fn drop(&mut self) {
+                if self.armed
+                    && let Some(state) = self.state.upgrade()
+                {
+                    let mut inner = state.mutex.lock().unwrap();
+                    inner.live_helpers -= 1;
+                    state.live_helpers_hint.store(inner.live_helpers, Relaxed);
+                }
+            }
+        }
+        impl FastWalkState {
+            fn target_helpers(&self) -> usize {
+                if self.pool_threads <= 1 {
+                    return 0;
+                }
+                let active_walks = ACTIVE_DISK_WALKS.load(Relaxed).max(1);
+                if active_walks == 1 {
+                    self.pool_threads - 1
+                } else {
+                    (self.pool_threads / active_walks).min(self.pool_threads - 1)
+                }
+            }
+            fn spawn_tickets(tickets: Vec<HelperTicket>, pool: Option<&rayon::ThreadPool>) {
+                for mut ticket in tickets {
+                    let job = move || {
+                        if let Some(state) = ticket.state.upgrade() {
+                            state.run_worker(None, None, Some(&mut ticket));
+                        }
+                    };
+                    if let Some(p) = pool {
+                        p.spawn(job);
+                    } else {
+                        rayon::spawn(job);
+                    }
+                }
+            }
+            fn fail(&self, err: anyhow::Error) {
+                let mut inner = self.mutex.lock().unwrap();
+                if !inner.done && inner.error.is_none() {
+                    inner.error = Some(err);
+                }
+                inner.done = true;
+                inner.global.clear();
+                self.stop.store(true, Release);
+                self.cv.notify_all();
+            }
+            fn cancel_walk(&self) {
+                let mut inner = self.mutex.lock().unwrap();
+                inner.done = true;
+                inner.global.clear();
+                self.stop.store(true, Release);
+                self.cv.notify_all();
+            }
+            fn finish_zero_children(&self) {
+                if self.remaining_dirs.fetch_sub(1, AcqRel) == 1 {
+                    let mut inner = self.mutex.lock().unwrap();
+                    inner.done = true;
+                    self.cv.notify_all();
+                }
+            }
+            fn donate_and_replenish(
+                self: &Arc<Self>,
+                local: &mut Vec<FastTask>,
+                pool: Option<&rayon::ThreadPool>,
+            ) {
+                let target = self.target_helpers();
+                if local.is_empty()
+                    || (self.idle_hint.load(Relaxed) == 0
+                        && self.live_helpers_hint.load(Relaxed) >= target)
+                {
+                    return;
+                }
+                let tickets = {
+                    let mut inner = self.mutex.lock().unwrap();
+                    if inner.done || self.stop.load(Relaxed) {
+                        return;
+                    }
+                    let need_spawn = target.saturating_sub(inner.live_helpers);
+                    if inner.idle_workers == 0 && need_spawn == 0 {
+                        return;
+                    }
+                    let share = (local.len() / 2).max(1);
+                    inner.global.extend(local.drain(..share));
+                    let to_spawn = need_spawn.min(inner.global.len());
+                    let mut tickets = Vec::with_capacity(to_spawn);
+                    if to_spawn > 0 {
+                        inner.live_helpers += to_spawn;
+                        self.live_helpers_hint.store(inner.live_helpers, Relaxed);
+                        for _ in 0..to_spawn {
+                            tickets.push(HelperTicket {
+                                state: Arc::downgrade(self),
+                                armed: true,
+                            });
+                        }
+                    }
+                    self.cv.notify_all();
+                    tickets
+                };
+                if !tickets.is_empty() {
+                    Self::spawn_tickets(tickets, pool);
+                }
+            }
+            fn run_worker(
+                self: &Arc<Self>,
+                cancel: Option<&AtomicBool>,
+                pool: Option<&rayon::ThreadPool>,
+                ticket: Option<&mut HelperTicket>,
+            ) {
+                let is_pool_helper = ticket.is_some();
+                {
+                    let mut inner = self.mutex.lock().unwrap();
+                    if let Some(t) = ticket {
+                        t.disarm();
+                    }
+                    if inner.done || self.stop.load(Acquire) {
+                        if is_pool_helper {
+                            inner.live_helpers -= 1;
+                            self.live_helpers_hint.store(inner.live_helpers, Relaxed);
+                        }
+                        return;
+                    }
+                    inner.active_workers += 1;
+                }
+                struct ExitGuard<'a> {
+                    state: &'a FastWalkState,
+                    is_pool_helper: bool,
+                    slot_released: bool,
+                }
+                impl Drop for ExitGuard<'_> {
+                    fn drop(&mut self) {
+                        let mut inner = self.state.mutex.lock().unwrap();
+                        inner.active_workers -= 1;
+                        if self.is_pool_helper && !self.slot_released {
+                            inner.live_helpers -= 1;
+                            self.state
+                                .live_helpers_hint
+                                .store(inner.live_helpers, Relaxed);
+                        }
+                        if inner.active_workers == 0 {
+                            self.state.done_cv.notify_all();
+                        }
+                    }
+                }
+                let mut exit = ExitGuard {
+                    state: self,
+                    is_pool_helper,
+                    slot_released: false,
+                };
+                let mut local: Vec<FastTask> = Vec::with_capacity(64);
+                let mut acc = self.query.new_accumulator();
+                let mut scratch_rel = PathBuf::new();
+                let mut subdirs: Vec<Vec<u16>> = Vec::new();
+                let mut current: Option<FastTask> = None;
+                let needs_rel = self.needs_rel;
+                let ignore_errors = self.query.opts.ignore_errors;
+                let max_depth = self.query.opts.max_depth;
+                let streaming_spill = self.query.streaming_spill;
+
+                'outer: loop {
+                    if let Some(c) = cancel
+                        && c.load(Relaxed)
+                    {
+                        self.cancel_walk();
+                        break;
+                    }
+                    if self.stop.load(Relaxed) {
+                        break;
+                    }
+                    if is_pool_helper && current.is_none() {
+                        let target = self.target_helpers();
+                        if self.live_helpers_hint.load(Relaxed) > target {
+                            let mut inner = self.mutex.lock().unwrap();
+                            if inner.live_helpers > target {
+                                inner.live_helpers -= 1;
+                                self.live_helpers_hint.store(inner.live_helpers, Relaxed);
+                                exit.slot_released = true;
+                                if !local.is_empty() {
+                                    inner.global.append(&mut local);
+                                    self.cv.notify_all();
+                                }
+                                break;
+                            }
+                        }
+                    }
+                    self.donate_and_replenish(&mut local, pool);
+                    let task = match current.take().or_else(|| local.pop()) {
+                        Some(t) => t,
+                        None => {
+                            let mut inner = self.mutex.lock().unwrap();
+                            let mut helper_waited = false;
+                            loop {
+                                if let Some(c) = cancel
+                                    && c.load(Relaxed)
+                                {
+                                    inner.done = true;
+                                    inner.global.clear();
+                                    self.stop.store(true, Release);
+                                    self.cv.notify_all();
+                                    break 'outer;
+                                }
+                                if self.stop.load(Acquire) || inner.done {
+                                    break 'outer;
+                                }
+                                if !inner.global.is_empty() {
+                                    let share = (inner.global.len() / self.pool_threads.max(1))
+                                        .clamp(1, 16);
+                                    let split = inner.global.len() - share;
+                                    local.extend(inner.global.drain(split..));
+                                    break;
+                                }
+                                if self.remaining_dirs.load(Acquire) == 0 {
+                                    inner.done = true;
+                                    self.cv.notify_all();
+                                    break 'outer;
+                                }
+                                // Pool helpers never pin Rayon threads waiting on a slow linear chain:
+                                // release the pool thread immediately under contention, or after one
+                                // brief grace wait when sole owner.
+                                if is_pool_helper
+                                    && (helper_waited || ACTIVE_DISK_WALKS.load(Relaxed) > 1)
+                                {
+                                    inner.live_helpers -= 1;
+                                    self.live_helpers_hint.store(inner.live_helpers, Relaxed);
+                                    exit.slot_released = true;
+                                    break 'outer;
+                                }
+                                inner.idle_workers += 1;
+                                self.idle_hint.fetch_add(1, Relaxed);
+                                let timeout = if is_pool_helper {
+                                    helper_waited = true;
+                                    Duration::from_millis(2)
+                                } else {
+                                    Duration::from_millis(10)
+                                };
+                                let (next, _) = self.cv.wait_timeout(inner, timeout).unwrap();
+                                inner = next;
+                                inner.idle_workers -= 1;
+                                self.idle_hint.fetch_sub(1, Relaxed);
+                            }
+                            match local.pop() {
+                                Some(t) => t,
+                                None => continue,
+                            }
+                        }
+                    };
+
+                    let (handle, rel, depth) = match task {
+                        FastTask::Open { handle, rel, depth } => (handle, rel, depth),
+                        FastTask::Child {
+                            parent,
+                            name_utf16,
+                            rel,
+                            depth,
+                        } => {
+                            if self.stop.load(Relaxed) {
+                                break;
+                            }
+                            let res = platform::open_dir_child(&parent, &name_utf16);
+                            drop(parent);
+                            match res {
+                                Ok(h) => (h, rel, depth),
+                                Err(_) if ignore_errors => {
+                                    self.finish_zero_children();
+                                    continue;
+                                }
+                                Err(e) => {
+                                    self.fail(e.into());
+                                    break;
+                                }
+                            }
+                        }
+                    };
+
+                    let can_descend = max_depth.is_none_or(|d| depth + 1 < d);
+                    subdirs.clear();
+                    let mut entries_seen: usize = 0;
+                    let mut visit_err: Option<anyhow::Error> = None;
+                    let mut stopped_by_peer = false;
+                    let scan_res = platform::scan_dir_handle_streaming(&handle, false, |raw| {
+                        entries_seen += 1;
+                        if entries_seen & 1023 == 0 {
+                            if self.stop.load(Relaxed) {
+                                stopped_by_peer = true;
+                                return Err(anyhow::anyhow!("__stop__"));
+                            }
+                            if cancel.is_some_and(|c| c.load(Relaxed)) {
+                                visit_err = Some(anyhow::anyhow!("Operation aborted"));
+                                return Err(anyhow::anyhow!("__stop__"));
+                            }
+                        }
+                        let view = RawEntryView::from_platform(raw);
+                        if self.query.prune_raw(&rel, &mut scratch_rel, &view) {
+                            return Ok(());
+                        }
+                        if let Err(e) = self.query.record_raw_into(
+                            &mut acc,
+                            &rel,
+                            &mut scratch_rel,
+                            &view,
+                            depth + 1,
+                            &[],
+                            || {
+                                platform::dir_handle_is_empty(&handle, raw.name_utf16)
+                                    .map_err(Into::into)
+                            },
+                        ) {
+                            visit_err = Some(e);
+                            return Err(anyhow::anyhow!("__stop__"));
+                        }
+                        if streaming_spill && acc.spill_buf.len() >= STREAMING_SPILL_FLUSH_BYTES {
+                            if let Err(e) = self.query.flush_streaming_spill(&mut acc) {
+                                visit_err = Some(e);
+                                return Err(anyhow::anyhow!("__stop__"));
+                            }
+                        }
+                        if can_descend && view.traversable() {
+                            subdirs.push(raw.name_utf16.to_vec());
+                        }
+                        Ok(())
+                    });
+                    if stopped_by_peer {
+                        break;
+                    }
+                    if let Some(err) = visit_err {
+                        self.fail(err);
+                        break;
+                    }
+                    if let Err(err) = scan_res {
+                        if ignore_errors && depth > 0 {
+                            self.finish_zero_children();
+                            continue;
+                        }
+                        self.fail(err);
+                        break;
+                    }
+                    match subdirs.len() {
+                        0 => {
+                            drop(handle);
+                            self.finish_zero_children();
+                        }
+                        1 => {
+                            let child_name = subdirs.pop().unwrap();
+                            let child_res = platform::open_dir_child(&handle, &child_name);
+                            // Linear chain fast-path: release parent handle immediately (0 Arc, 0 atomic ops).
+                            drop(handle);
+                            match child_res {
+                                Ok(child_handle) => {
+                                    let child_rel = if needs_rel {
+                                        rel.join(std::ffi::OsString::from_wide(&child_name))
+                                    } else {
+                                        PathBuf::new()
+                                    };
+                                    current = Some(FastTask::Open {
+                                        handle: child_handle,
+                                        rel: child_rel,
+                                        depth: depth + 1,
+                                    });
+                                }
+                                Err(_) if ignore_errors => self.finish_zero_children(),
+                                Err(e) => {
+                                    self.fail(e.into());
+                                    break;
+                                }
+                            }
+                        }
+                        k => {
+                            // Add (k - 1) BEFORE publishing children so remaining_dirs never prematurely hits 0.
+                            self.remaining_dirs.fetch_add(k - 1, AcqRel);
+                            let parent = Arc::new(handle);
+                            let first_name = subdirs.pop().unwrap();
+                            for name_utf16 in subdirs.drain(..).rev() {
+                                let child_rel = if needs_rel {
+                                    rel.join(std::ffi::OsString::from_wide(&name_utf16))
+                                } else {
+                                    PathBuf::new()
+                                };
+                                local.push(FastTask::Child {
+                                    parent: Arc::clone(&parent),
+                                    name_utf16,
+                                    rel: child_rel,
+                                    depth: depth + 1,
+                                });
+                            }
+                            let first_rel = if needs_rel {
+                                rel.join(std::ffi::OsString::from_wide(&first_name))
+                            } else {
+                                PathBuf::new()
+                            };
+                            current = Some(FastTask::Child {
+                                parent,
+                                name_utf16: first_name,
+                                rel: first_rel,
+                                depth: depth + 1,
+                            });
+                            self.donate_and_replenish(&mut local, pool);
+                        }
+                    }
+                }
+                if !self.stop.load(Acquire) {
+                    if let Err(e) = self.query.merge_directory(acc) {
+                        self.fail(e);
+                    }
+                }
+            }
+        }
+
+        let root_handle = platform::open_dir_root(&self.root)?;
+        let needs_rel = self.needs_rel_path();
+        let can_descend_root = self.opts.max_depth.is_none_or(|d| 1 < d);
+        let mut pending = vec![FastTask::Open {
+            handle: root_handle,
+            rel: PathBuf::new(),
+            depth: 0,
+        }];
+        let mut inline_acc = self.new_accumulator();
+        let mut scratch_rel = PathBuf::new();
+        let mut service_probed = false;
+        while let Some(task) = pending.pop() {
+            check_cancel(cancel)?;
+            let visited = self.inline_dirs.fetch_add(1, Relaxed);
+            if visited >= INLINE_DIRS {
+                if !service_probed
+                    && !self.opts.respect_gitignore
+                    && self.opts.spill.is_none()
+                    && platform::storage_kind(&self.root) == platform::StorageKind::Hdd
+                {
+                    service_probed = true;
+                    if let Some(result) =
+                        super::win_service::query_tree(&self.root, &self.opts, cancel)?
+                    {
+                        return Ok(result);
+                    }
+                }
+                if ACTIVE_DISK_WALKS.load(Relaxed) < MAX_PARALLEL_DISK_WALKS {
+                    pending.push(task);
+                    self.merge_directory(std::mem::take(&mut inline_acc))?;
+                    let _walk_guard = DiskWalkGuard::enter();
+                    let pool_threads = pool.current_num_threads().max(1);
+                    let initial_len = pending.len();
+                    let query = Arc::new(self);
+                    let state = Arc::new(FastWalkState {
+                        query: Arc::clone(&query),
+                        needs_rel,
+                        pool_threads,
+                        remaining_dirs: AtomicUsize::new(initial_len),
+                        idle_hint: AtomicUsize::new(0),
+                        live_helpers_hint: AtomicUsize::new(0),
+                        stop: AtomicBool::new(false),
+                        mutex: Mutex::new(FastWalkInner {
+                            global: pending,
+                            active_workers: 0,
+                            idle_workers: 0,
+                            live_helpers: 0,
+                            error: None,
+                            done: false,
+                        }),
+                        cv: Condvar::new(),
+                        done_cv: Condvar::new(),
+                    });
+                    let initial_helpers = state.target_helpers().min(initial_len.saturating_sub(1));
+                    let tickets = if initial_helpers > 0 {
+                        let mut inner = state.mutex.lock().unwrap();
+                        inner.live_helpers = initial_helpers;
+                        state.live_helpers_hint.store(initial_helpers, Relaxed);
+                        (0..initial_helpers)
+                            .map(|_| HelperTicket {
+                                state: Arc::downgrade(&state),
+                                armed: true,
+                            })
+                            .collect()
+                    } else {
+                        Vec::new()
+                    };
+                    if !tickets.is_empty() {
+                        FastWalkState::spawn_tickets(tickets, Some(pool));
+                    }
+                    state.run_worker(Some(cancel), Some(pool), None);
+                    let mut inner = state.mutex.lock().unwrap();
+                    if cancel.load(Relaxed) && !state.stop.load(Acquire) {
+                        inner.done = true;
+                        inner.global.clear();
+                        state.stop.store(true, Release);
+                        state.cv.notify_all();
+                    }
+                    while inner.active_workers > 0 {
+                        if cancel.load(Relaxed) && !state.stop.load(Acquire) {
+                            inner.done = true;
+                            inner.global.clear();
+                            state.stop.store(true, Release);
+                            state.cv.notify_all();
+                        }
+                        let (next, _) = state
+                            .done_cv
+                            .wait_timeout(inner, Duration::from_millis(10))
+                            .unwrap();
+                        inner = next;
+                    }
+                    // Drop any queued directory handles before returning, and drop `state`
+                    // so queued Weak-backed pool closures exit immediately without pinning handles.
+                    inner.global.clear();
+                    let err = inner.error.take();
+                    drop(inner);
+                    drop(state);
+                    if let Some(err) = err {
+                        return Err(err);
+                    }
+                    return query.finish_locked(platform::DIRECTORY_BACKEND, cancel);
+                }
+            }
+            let (handle, rel, depth) = match task {
+                FastTask::Open { handle, rel, depth } => (handle, rel, depth),
+                FastTask::Child {
+                    parent,
+                    name_utf16,
+                    rel,
+                    depth,
+                } => {
+                    let h = match platform::open_dir_child(&parent, &name_utf16) {
+                        Ok(h) => h,
+                        Err(_) if self.opts.ignore_errors => continue,
+                        Err(e) => return Err(e.into()),
+                    };
+                    (h, rel, depth)
+                }
+            };
+            let can_descend = if depth == 0 {
+                can_descend_root
+            } else {
+                self.opts.max_depth.is_none_or(|d| depth + 1 < d)
+            };
+            let mut subdirs: Vec<Vec<u16>> = Vec::new();
+            let mut entries_seen: usize = 0;
+            let mut visit_err: Option<anyhow::Error> = None;
+            let scan_res = platform::scan_dir_handle_streaming(&handle, false, |raw| {
+                entries_seen += 1;
+                if entries_seen & 1023 == 0 {
+                    if let Err(e) = check_cancel(cancel) {
+                        visit_err = Some(e);
+                        return Err(anyhow::anyhow!("__stop__"));
+                    }
+                }
+                let view = RawEntryView::from_platform(raw);
+                if self.prune_raw(&rel, &mut scratch_rel, &view) {
+                    return Ok(());
+                }
+                if let Err(e) = self.record_raw_into(
+                    &mut inline_acc,
+                    &rel,
+                    &mut scratch_rel,
+                    &view,
+                    depth + 1,
+                    &[],
+                    || platform::dir_handle_is_empty(&handle, raw.name_utf16).map_err(Into::into),
+                ) {
+                    visit_err = Some(e);
+                    return Err(anyhow::anyhow!("__stop__"));
+                }
+                if self.streaming_spill && inline_acc.spill_buf.len() >= STREAMING_SPILL_FLUSH_BYTES
+                {
+                    if let Err(e) = self.flush_streaming_spill(&mut inline_acc) {
+                        visit_err = Some(e);
+                        return Err(anyhow::anyhow!("__stop__"));
+                    }
+                }
+                if can_descend && view.traversable() {
+                    subdirs.push(raw.name_utf16.to_vec());
+                }
+                Ok(())
+            });
+            if let Some(err) = visit_err {
+                return Err(err);
+            }
+            if let Err(err) = scan_res {
+                if self.opts.ignore_errors && depth > 0 {
+                    continue;
+                }
+                return Err(err);
+            }
+            if !subdirs.is_empty() {
+                let parent = Arc::new(handle);
+                for name_utf16 in subdirs.into_iter().rev() {
+                    let child_rel = if needs_rel {
+                        rel.join(std::ffi::OsString::from_wide(&name_utf16))
+                    } else {
+                        PathBuf::new()
+                    };
+                    pending.push(FastTask::Child {
+                        parent: Arc::clone(&parent),
+                        name_utf16,
+                        rel: child_rel,
+                        depth: depth + 1,
+                    });
+                }
+            }
+        }
+        self.merge_directory(inline_acc)?;
+        self.finish_with_cancel(platform::DIRECTORY_BACKEND, cancel)
+    }
+
+    fn visit_directory(
+        &self,
+        dir: Directory,
+        cancel: &AtomicBool,
+        acc: &mut Accumulator,
+    ) -> Result<Vec<Directory>> {
         check_cancel(cancel)?;
         let Directory {
             rel,
@@ -991,6 +1964,24 @@ impl<'a> Query<'a> {
             rules,
         } = dir;
         let dir = self.root.join(&rel);
+        #[cfg(windows)]
+        let (dir_handle, items) = {
+            let open_res = if depth == 0 {
+                platform::open_dir_root(&dir)
+            } else {
+                platform::open_dir_exact(&dir)
+            };
+            let handle = match open_res {
+                Err(_) if self.opts.ignore_errors && depth > 0 => return Ok(Vec::new()),
+                result => result?,
+            };
+            let items = match platform::scan_dir_handle(&handle, false, 0) {
+                Err(_) if self.opts.ignore_errors && depth > 0 => return Ok(Vec::new()),
+                result => result?,
+            };
+            (handle, items)
+        };
+        #[cfg(not(windows))]
         let items = match platform::scan_dir_entries(&dir, true) {
             Err(_) if self.opts.ignore_errors && depth > 0 => return Ok(Vec::new()),
             result => result?,
@@ -1034,17 +2025,23 @@ impl<'a> Query<'a> {
             anyhow::bail!("Custom ignore file requires the original binary");
         }
         let mut children = Vec::new();
-        let mut batch = Accumulator::default();
         let parent_len = order.len();
         let mut position = order;
+        let mut scratch = PathBuf::new();
         for i in 0..items.len() {
-            check_cancel(cancel)?;
+            if i & 1023 == 0 {
+                check_cancel(cancel)?;
+            }
             let raw_index = display_order.as_ref().map_or(i, |indices| indices[i]);
             let info = &items[raw_index];
-            let child = rel.join(&info.name);
-            if self.prune(&child, info)?
+            scratch.clear();
+            if !rel.as_os_str().is_empty() {
+                scratch.push(&rel);
+            }
+            scratch.push(&info.name);
+            if self.prune(&scratch, info)?
                 || rules.as_ref().is_some_and(|r| {
-                    info.name == ".git" || r.ignored(&self.root.join(&child), info.traversable())
+                    info.name == ".git" || r.ignored(&self.root.join(&scratch), info.traversable())
                 })
             {
                 continue;
@@ -1056,9 +2053,22 @@ impl<'a> Query<'a> {
             if ordered {
                 position.push(i);
             }
-            self.record_into(&mut batch, &child, info, depth + 1, &position, || {
-                Ok(std::fs::read_dir(self.root.join(&child))?.next().is_none())
-            })?;
+            #[cfg(windows)]
+            let empty_check = || -> Result<bool> {
+                use std::os::windows::ffi::OsStrExt;
+                let name_utf16: Vec<u16> = info.name.encode_wide().collect();
+                platform::dir_handle_is_empty(&dir_handle, &name_utf16).map_err(Into::into)
+            };
+            #[cfg(not(windows))]
+            let empty_check = || -> Result<bool> {
+                Ok(std::fs::read_dir(self.root.join(&scratch))?
+                    .next()
+                    .is_none())
+            };
+            self.record_into(acc, &scratch, info, depth + 1, &position, empty_check)?;
+            if self.streaming_spill && acc.spill_buf.len() >= STREAMING_SPILL_FLUSH_BYTES {
+                self.flush_streaming_spill(acc)?;
+            }
             if info.traversable() && self.opts.max_depth.is_none_or(|d| depth + 1 < d) {
                 if per_dir {
                     position[parent_len] = 1;
@@ -1068,20 +2078,59 @@ impl<'a> Query<'a> {
                     }
                 }
                 children.push(Directory {
-                    rel: child,
+                    rel: scratch.clone(),
                     depth: depth + 1,
                     order: position.clone(),
                     rules: rules.clone(),
                 });
             }
         }
-        self.merge_directory(batch)?;
         Ok(children)
     }
-    fn walk_parallel(&self, dir: Directory, cancel: &AtomicBool) -> Result<()> {
-        self.visit_directory(dir, cancel)?
+    fn walk_parallel(
+        &self,
+        mut dir: Directory,
+        cancel: &AtomicBool,
+        acc: &mut Accumulator,
+    ) -> Result<()> {
+        let (depth, children) = loop {
+            let depth = dir.depth;
+            let mut children = self.visit_directory(dir, cancel, acc)?;
+            match children.len() {
+                0 => return Ok(()),
+                1 => dir = children.pop().unwrap(),
+                _ => break (depth, children),
+            }
+        };
+        // Nested Rayon `into_par_iter` frames consume ~12 KiB each on Windows; switch to a
+        // heap-backed DFS well before deep branching trees can exhaust a 2 MiB worker stack.
+        if depth >= 32 {
+            let mut stack: Vec<Directory> = children.into_iter().rev().collect();
+            while let Some(next) = stack.pop() {
+                let sub = self.visit_directory(next, cancel, acc)?;
+                stack.extend(sub.into_iter().rev());
+            }
+            return Ok(());
+        }
+        let reduced = children
             .into_par_iter()
-            .try_for_each(|child| self.walk_parallel(child, cancel))
+            .try_fold(
+                || self.new_accumulator(),
+                |mut local, child| -> Result<Accumulator> {
+                    self.walk_parallel(child, cancel, &mut local)?;
+                    Ok(local)
+                },
+            )
+            .try_reduce(
+                || self.new_accumulator(),
+                |mut a, b| {
+                    self.merge_into(&mut a, b)?;
+                    self.flush_streaming_spill(&mut a)?;
+                    Ok(a)
+                },
+            )?;
+        self.merge_into(acc, reduced)?;
+        self.flush_streaming_spill(acc)
     }
     fn walk(
         self,
@@ -1089,39 +2138,73 @@ impl<'a> Query<'a> {
         cancel: &AtomicBool,
         pool: &rayon::ThreadPool,
     ) -> Result<TreeQueryResult> {
+        #[cfg(windows)]
+        if !self.ordered && !self.opts.respect_gitignore && !self.opts.require_git {
+            return self.walk_windows_fast(cancel, pool);
+        }
         let mut pending = vec![Directory {
             rel: PathBuf::new(),
             depth: 0,
             order: Vec::new(),
             rules,
         }];
+        let mut inline_acc = self.new_accumulator();
+        #[cfg(windows)]
+        let mut service_probed = false;
         while let Some(dir) = pending.pop() {
             let visited = self.inline_dirs.fetch_add(1, Relaxed);
-            // Only fan out onto the shared disk pool when it isn't already saturated;
-            // under heavy concurrency each request runs on its own thread with zero HOL wait,
-            // and automatically promotes into the pool the instant the active bulk scan finishes.
-            if visited >= INLINE_DIRS && ACTIVE_DISK_WALKS.load(Relaxed) == 0 {
+            if visited >= INLINE_DIRS {
                 // Keep the elevated SYSTEM service strictly read-only; spill writes stay in-process.
+                // On SSDs, parallel relative-handle NtQueryDirectoryFile already matches or beats
+                // pipe-backed MFT without IPC/USN serialization; keep MFT routing for spinning HDDs.
                 #[cfg(windows)]
-                if !self.opts.respect_gitignore
+                if !service_probed
+                    && !self.opts.respect_gitignore
                     && self.opts.spill.is_none()
-                    && let Some(result) =
-                        super::win_service::query_tree(self.root, self.opts, cancel)?
+                    && platform::storage_kind(&self.root) == platform::StorageKind::Hdd
                 {
-                    return Ok(result);
+                    service_probed = true;
+                    if let Some(result) =
+                        super::win_service::query_tree(&self.root, &self.opts, cancel)?
+                    {
+                        return Ok(result);
+                    }
                 }
-                pending.push(dir);
-                // Spill the whole frontier, including siblings of the last inline directory.
-                let _walk_guard = DiskWalkGuard::enter();
-                pool.install(|| {
-                    pending
-                        .into_par_iter()
-                        .try_for_each(|dir| self.walk_parallel(dir, cancel))
-                })?;
-                break;
+                if ACTIVE_DISK_WALKS.load(Relaxed) < MAX_PARALLEL_DISK_WALKS {
+                    pending.push(dir);
+                    self.merge_directory(std::mem::take(&mut inline_acc))?;
+                    // Spill the whole frontier, including siblings of the last inline directory.
+                    let _walk_guard = DiskWalkGuard::enter();
+                    let reduced = pool.install(|| {
+                        pending
+                            .into_par_iter()
+                            .try_fold(
+                                || self.new_accumulator(),
+                                |mut local, dir| -> Result<Accumulator> {
+                                    self.walk_parallel(dir, cancel, &mut local)?;
+                                    Ok(local)
+                                },
+                            )
+                            .try_reduce(
+                                || self.new_accumulator(),
+                                |mut a, b| {
+                                    self.merge_into(&mut a, b)?;
+                                    self.flush_streaming_spill(&mut a)?;
+                                    Ok(a)
+                                },
+                            )
+                    })?;
+                    self.merge_directory(reduced)?;
+                    break;
+                }
             }
-            pending.extend(self.visit_directory(dir, cancel)?.into_iter().rev());
+            pending.extend(
+                self.visit_directory(dir, cancel, &mut inline_acc)?
+                    .into_iter()
+                    .rev(),
+            );
         }
+        self.merge_directory(inline_acc)?;
         self.finish_with_cancel(platform::DIRECTORY_BACKEND, cancel)
     }
 }
@@ -1526,6 +2609,265 @@ mod tests {
         let r = tree_query(&t.0, &o, &RUN, &pool("empty").unwrap()).unwrap();
         assert_eq!(r.total_matched, 1);
         assert_eq!(r.entries[0].rel_path, "empty");
+    }
+
+    #[test]
+    fn single_thread_pool_promotes_past_inline_threshold_and_groups_ext_deterministically() {
+        let t = Temp::new();
+        for i in 0..80 {
+            let ext = if i % 2 == 0 { "TXT" } else { "txt" };
+            t.write(&format!("d{i:02}/f.{ext}"), "abcd");
+        }
+        let one = crate::fs::pool_sized("single-tree", 1).unwrap();
+        let mut o = TreeQueryOptions {
+            mode: "count".into(),
+            ..Default::default()
+        };
+        let r = tree_query(&t.0, &o, &RUN, &one).unwrap();
+        assert_eq!(r.total_matched, 160);
+        o.mode = "group_ext".into();
+        o.entry_kind = "files".into();
+        let g = tree_query(&t.0, &o, &RUN, &one).unwrap();
+        assert_eq!(g.groups.len(), 1);
+        assert_eq!(
+            (
+                g.groups[0].key.as_str(),
+                g.groups[0].count,
+                g.groups[0].total_size
+            ),
+            (".TXT", 80, 320)
+        );
+        // Mid-walk cancellation must abort cleanly.
+        let cancelled = AtomicBool::new(true);
+        assert!(tree_query(&t.0, &o, &cancelled, &one).is_err());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn fast_windows_walk_traverses_trailing_dot_siblings() {
+        let t = Temp::new();
+        let plain = t.0.join("pkg");
+        let dotted = std::fs::canonicalize(&t.0).unwrap().join("pkg.");
+        std::fs::create_dir(&plain).unwrap();
+        std::fs::create_dir(&dotted).unwrap();
+        std::fs::write(plain.join("a.bin"), b"123").unwrap();
+        std::fs::write(dotted.join("b.bin"), b"4567").unwrap();
+        let pool = pool("trailing-dot").unwrap();
+        let o = TreeQueryOptions {
+            mode: "measure".into(),
+            entry_kind: "files".into(),
+            ..Default::default()
+        };
+        let r = tree_query(&t.0, &o, &RUN, &pool).unwrap();
+        assert_eq!(r.total_matched, 2);
+        assert_eq!(r.measure.unwrap().sum, 7);
+        let _ = std::fs::remove_file(dotted.join("b.bin"));
+        let _ = std::fs::remove_dir(&dotted);
+    }
+
+    #[test]
+    fn tail_only_selects_last_items_across_inline_and_parallel_walks() {
+        let t = Temp::new();
+        t.write("a/a.txt", "x");
+        t.write("b/z.txt", "123456789");
+        let p = pool("tail-inline").unwrap();
+        let o = TreeQueryOptions {
+            entry_kind: "files".into(),
+            sort_by: "name".into(),
+            tail: Some(1),
+            ..Default::default()
+        };
+        let r = tree_query(&t.0, &o, &RUN, &p).unwrap();
+        assert_eq!(r.total_matched, 2);
+        assert!(!r.truncated);
+        assert_eq!(r.entries.len(), 1);
+        assert_eq!(r.entries[0].rel_path, "b/z.txt");
+
+        let by_size = TreeQueryOptions {
+            entry_kind: "files".into(),
+            sort_by: "size".into(),
+            tail: Some(1),
+            ..Default::default()
+        };
+        let r2 = tree_query(&t.0, &by_size, &RUN, &p).unwrap();
+        assert_eq!(r2.total_matched, 2);
+        assert_eq!(r2.entries[0].size, 9);
+
+        // Also exercise parallel promotion (> INLINE_DIRS directories) with tail_only.
+        let big = Temp::new();
+        for i in 0..80usize {
+            big.write(&format!("d{i:02}/f.bin"), vec![b'x'; i + 1]);
+        }
+        let tail3 = TreeQueryOptions {
+            entry_kind: "files".into(),
+            sort_by: "size".into(),
+            tail: Some(3),
+            ..Default::default()
+        };
+        let r3 = tree_query(&big.0, &tail3, &RUN, &p).unwrap();
+        assert_eq!(r3.total_matched, 80);
+        assert!(!r3.truncated);
+        let sizes: Vec<u64> = r3.entries.iter().map(|e| e.size).collect();
+        assert_eq!(sizes, vec![78, 79, 80]);
+    }
+
+    #[test]
+    fn group_ext_preserves_first_seen_casing() {
+        let t = Temp::new();
+        t.write("a.txt", "12");
+        t.write("b.TXT", "345");
+        let p = pool("group-ext-case").unwrap();
+        let o = TreeQueryOptions {
+            mode: "group_ext".into(),
+            entry_kind: "files".into(),
+            powershell_order: true,
+            ..Default::default()
+        };
+        let r = tree_query(&t.0, &o, &RUN, &p).unwrap();
+        assert_eq!(r.groups.len(), 1);
+        assert_eq!(
+            (
+                r.groups[0].key.as_str(),
+                r.groups[0].count,
+                r.groups[0].total_size
+            ),
+            (".txt", 2, 5)
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn ordered_empty_only_distinguishes_trailing_dot_siblings() {
+        let t = Temp::new();
+        let plain = t.0.join("node");
+        let dotted = std::fs::canonicalize(&t.0).unwrap().join("node.");
+        std::fs::create_dir(&plain).unwrap();
+        std::fs::create_dir(&dotted).unwrap();
+        std::fs::write(dotted.join("inside.txt"), b"x").unwrap();
+        let p = pool("empty-dot").unwrap();
+        for sort_by in ["none", "path"] {
+            let o = TreeQueryOptions {
+                entry_kind: "dirs".into(),
+                empty_only: true,
+                max_depth: Some(1),
+                sort_by: sort_by.into(),
+                ..Default::default()
+            };
+            let r = tree_query(&t.0, &o, &RUN, &p).unwrap();
+            let names: Vec<_> = r.entries.into_iter().map(|e| e.rel_path).collect();
+            assert_eq!(names, vec!["node"], "sort_by={sort_by}");
+        }
+        let _ = std::fs::remove_file(dotted.join("inside.txt"));
+        let _ = std::fs::remove_dir(&dotted);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn gitignore_reads_exact_file_inside_trailing_dot_sibling_dir() {
+        let t = Temp::new();
+        std::fs::create_dir(t.0.join(".git")).unwrap();
+        let plain = t.0.join("pkg");
+        let dotted = std::fs::canonicalize(&t.0).unwrap().join("pkg.");
+        std::fs::create_dir(&plain).unwrap();
+        std::fs::create_dir(&dotted).unwrap();
+        std::fs::write(plain.join(".gitignore"), "plain.txt\n").unwrap();
+        std::fs::write(plain.join("plain.txt"), "1").unwrap();
+        std::fs::write(plain.join("dotted.txt"), "2").unwrap();
+        std::fs::write(dotted.join(".gitignore"), "dotted.txt\n").unwrap();
+        std::fs::write(dotted.join("plain.txt"), "1").unwrap();
+        std::fs::write(dotted.join("dotted.txt"), "2").unwrap();
+        let p = pool("ignore-dot").unwrap();
+        let o = TreeQueryOptions {
+            entry_kind: "files".into(),
+            respect_gitignore: true,
+            require_git: true,
+            extensions: vec!["txt".into()],
+            sort_by: "path".into(),
+            ..Default::default()
+        };
+        let r = tree_query(&t.0, &o, &RUN, &p).unwrap();
+        let names: Vec<_> = r.entries.into_iter().map(|e| e.rel_path).collect();
+        assert_eq!(names, vec!["pkg./plain.txt", "pkg/dotted.txt"]);
+        let _ = std::fs::remove_file(dotted.join(".gitignore"));
+        let _ = std::fs::remove_file(dotted.join("plain.txt"));
+        let _ = std::fs::remove_file(dotted.join("dotted.txt"));
+        let _ = std::fs::remove_dir(&dotted);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn fast_walk_error_releases_handles_immediately_even_when_pool_is_saturated() {
+        use std::os::windows::ffi::OsStrExt;
+        use std::sync::{Arc, Barrier};
+        use winapi::um::{
+            fileapi::{CreateFileW, OPEN_EXISTING},
+            handleapi::{CloseHandle, INVALID_HANDLE_VALUE},
+            winbase::FILE_FLAG_BACKUP_SEMANTICS,
+            winnt::GENERIC_READ,
+        };
+
+        let t = Temp::new();
+        let target = t.0.join("target");
+        std::fs::create_dir(&target).unwrap();
+        for i in 0..80 {
+            t.write(&format!("d{i:02}/f.txt"), "x");
+        }
+        // Place a directory link deep enough that walk_windows_fast promotes into the pool
+        // before encountering `reject_links`.
+        t.dir_link(&target, "d79/link");
+
+        let p = crate::fs::pool_sized("saturated-fast", 2).unwrap();
+        let entered = Arc::new(Barrier::new(3));
+        let release = Arc::new(Barrier::new(3));
+        for _ in 0..2 {
+            let e = Arc::clone(&entered);
+            let r = Arc::clone(&release);
+            p.spawn(move || {
+                e.wait();
+                r.wait();
+            });
+        }
+        entered.wait();
+
+        let o = TreeQueryOptions {
+            mode: "count".into(),
+            reject_links: true,
+            ..Default::default()
+        };
+        let err = tree_query(&t.0, &o, &RUN, &p).err().unwrap();
+        assert!(
+            err.to_string().contains("Link requires shell traversal"),
+            "unexpected err: {err}"
+        );
+
+        // Before unblocking the saturated pool, exclusive open of a child dir must succeed
+        // (proving queued Weak-backed closures hold zero directory handles).
+        let wide: Vec<u16> =
+            t.0.join("d70")
+                .as_os_str()
+                .encode_wide()
+                .chain(Some(0))
+                .collect();
+        let exclusive = unsafe {
+            CreateFileW(
+                wide.as_ptr(),
+                GENERIC_READ,
+                0,
+                std::ptr::null_mut(),
+                OPEN_EXISTING,
+                FILE_FLAG_BACKUP_SEMANTICS,
+                std::ptr::null_mut(),
+            )
+        };
+        assert_ne!(
+            exclusive,
+            INVALID_HANDLE_VALUE,
+            "lingering handle kept directory open: {:?}",
+            std::io::Error::last_os_error()
+        );
+        unsafe { CloseHandle(exclusive) };
+
+        release.wait();
     }
 }
 // Compile once per request; both disk and volume walks use the same pruning rules.
