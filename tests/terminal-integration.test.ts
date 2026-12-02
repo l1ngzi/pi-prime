@@ -92,6 +92,9 @@ test("pi-prime integration preserves running terminals and referenced logs acros
     const sessionsTool = session.agent.state.tools.find(tool => tool.name === "terminal_sessions");
     assert.ok(sessionsTool);
     await assert.rejects(sessionsTool.execute("invalid-close", { action: "close" }), /requires session_id/);
+    await assert.rejects(exec.execute("float-yield", { cmd: "exit 0", yield_time_ms: 1.5 }), /integer >= 0/);
+    await assert.rejects(exec.execute("float-budget", { cmd: "exit 0", max_output_tokens: 2.5 }), /integer >= 0/);
+    await assert.rejects(sessionsTool.execute("float-session", { action: "close", session_id: 1.5 }), /integer >= 1/);
     const managed = await exec.execute("managed", { cmd: node('setInterval(() => {}, 1000)'), yield_time_ms: 0 });
     const managedId = (managed.structuredContent as TerminalOutput).session_id;
     assert.ok(managedId);
@@ -100,6 +103,8 @@ test("pi-prime integration preserves running terminals and referenced logs acros
     const idsBefore = await sessionIds();
     await assert.rejects(exec.execute("cancelled-launch", { cmd: node("") }, AbortSignal.abort()), /Cancelled before launch; the command did not start\./);
     const writeTool = session.agent.state.tools.find(tool => tool.name === "write_stdin")!;
+    await assert.rejects(writeTool.execute("float-session", { session_id: 1.5 }), /integer >= 1/);
+    await assert.rejects(writeTool.execute("missing-session", {} as never), /integer >= 1/);
     await assert.rejects(writeTool.execute("cancelled-input", { session_id: managedId, chars: "x" }, AbortSignal.abort()), new RegExp(`Cancelled before reaching session ${managedId}; no input was sent\\.`));
     assert.deepEqual(await sessionIds(), idsBefore);
     const listed = await sessionsTool.execute("list", {});

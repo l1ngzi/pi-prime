@@ -78,9 +78,15 @@ fn drive(path: &Path) -> Result<u8> {
     Err(UnsupportedVolume.into())
 }
 
-fn ordinal(a: &[u16], b: &[u16]) -> bool {
+fn ordinal_cmp(a: &[u16], b: &[u16]) -> std::cmp::Ordering {
     // CompareStringOrdinal uses the Windows uppercase table without linguistic expansions.
-    unsafe { CompareStringOrdinal(a.as_ptr(), a.len() as i32, b.as_ptr(), b.len() as i32, 1) == 2 }
+    let result =
+        unsafe { CompareStringOrdinal(a.as_ptr(), a.len() as i32, b.as_ptr(), b.len() as i32, 1) };
+    if result == 0 {
+        a.cmp(b)
+    } else {
+        result.cmp(&2)
+    }
 }
 pub(super) fn same_route(path: &Path, resolved: &Path) -> bool {
     let Ok(path) = std::path::absolute(path) else {
@@ -99,10 +105,11 @@ pub(super) fn same_route(path: &Path, resolved: &Path) -> bool {
             (None, None) => return true,
             (Some(Component::Normal(x)), Some(Component::Normal(y)))
                 if x == y
-                    || ordinal(
+                    || ordinal_cmp(
                         &x.encode_wide().collect::<Vec<_>>(),
                         &y.encode_wide().collect::<Vec<_>>(),
-                    ) => {}
+                    )
+                    .is_eq() => {}
             _ => return false,
         }
     }
@@ -264,7 +271,7 @@ impl MftNode {
         DirEntryInfo {
             name: OsString::from_wide(name),
             attributes: Some(self.attributes),
-            is_hidden: self.attributes & (FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM) != 0,
+            is_hidden: self.attributes & FILE_ATTRIBUTE_HIDDEN != 0,
             is_dir: self.is_dir,
             is_file: !self.is_dir,
             is_symlink: matches!(
@@ -518,7 +525,9 @@ impl VolumeIndex {
             }
             let mut matches = self.children[id as usize].iter().filter_map(|&e| {
                 let (_, name) = self.edge(id, e)?;
-                ordinal(name, &target).then_some((e.child, name == target))
+                ordinal_cmp(name, &target)
+                    .is_eq()
+                    .then_some((e.child, name == target))
             });
             let (first, exact) = matches.next()?;
             id = if exact {
@@ -625,9 +634,10 @@ impl VolumeIndex {
             id: u32,
             next: usize,
             sorted: Option<Vec<Edge>>,
+            subtree_ranks: Vec<usize>,
             order: Vec<usize>,
         }
-        let ordered = opts.mode == "entries";
+        let ordered = query.ordered;
         let per_dir = ordered && (opts.powershell_order || opts.directory_order);
         let frame = |id: u32, order| {
             let sorted = (ordered && (opts.powershell_order || opts.directory_order)).then(|| {
@@ -646,10 +656,32 @@ impl VolumeIndex {
                 });
                 edges
             });
+            let mut subtree_ranks = Vec::new();
+            if let Some(edges) = sorted.as_ref().filter(|_| opts.powershell_order) {
+                let mut dirs: Vec<_> = edges
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, &edge)| {
+                        let (node, name) = self.edge(id, edge)?;
+                        node.directory().then_some((i, name))
+                    })
+                    .collect();
+                if dirs.len() > 1 {
+                    // NTFS enumerates subdirectories by ordinal filename, independently of GCI's display sort.
+                    dirs.sort_unstable_by(|(_, a), (_, b)| {
+                        ordinal_cmp(a, b).then_with(|| a.cmp(b))
+                    });
+                    subtree_ranks.resize(edges.len(), 0);
+                    for (rank, (i, _)) in dirs.into_iter().enumerate() {
+                        subtree_ranks[i] = rank;
+                    }
+                }
+            }
             Frame {
                 id,
                 next: 0,
                 sorted,
+                subtree_ranks,
                 order,
             }
         };
@@ -661,6 +693,7 @@ impl VolumeIndex {
                 let depth = stack.len();
                 let top = stack.last_mut().unwrap();
                 let ordinal = top.next;
+                let subtree_rank = top.subtree_ranks.get(ordinal).copied().unwrap_or(ordinal);
                 let Some(&edge) = top
                     .sorted
                     .as_ref()
@@ -693,19 +726,27 @@ impl VolumeIndex {
                         && opts.max_depth.is_none_or(|n| depth < n)
                         && !stack.iter().any(|f| f.id == edge.child)
                     {
-                        self.check_access(&path.join(&rel), edge.child)?;
-                        if per_dir {
-                            let i = order.len() - 2;
-                            order[i] = 1;
+                        match self.check_access(&path.join(&rel), edge.child) {
+                            Ok(()) => {
+                                if per_dir {
+                                    let i = order.len() - 2;
+                                    order[i] = 1;
+                                    order[i + 1] = subtree_rank;
+                                }
+                                stack.push(frame(edge.child, order));
+                                continue;
+                            }
+                            Err(e)
+                                if opts.ignore_errors
+                                    && e.downcast_ref::<io::Error>().is_some() => {}
+                            Err(e) => return Err(e),
                         }
-                        stack.push(frame(edge.child, order));
-                        continue;
                     }
                 }
                 rel.pop();
             }
         }
-        Ok(Some(query.finish("mft")))
+        Ok(Some(query.finish("mft")?))
     }
 
     fn check_access(&self, path: &Path, id: u32) -> Result<()> {
@@ -754,8 +795,7 @@ impl VolumeIndex {
                 };
                 if excludes.matches(&rel)
                     || depth == 0 && opts.skip_root_dotfiles && name.first() == Some(&46)
-                    || skip_hidden
-                        && child.attributes & (FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM) != 0
+                    || skip_hidden && child.attributes & FILE_ATTRIBUTE_HIDDEN != 0
                     || (!opts.count_links || child.directory()) && !seen.insert(e.child)
                 {
                     rel.pop();
@@ -766,8 +806,28 @@ impl VolumeIndex {
                 }
                 let item = totals(child);
                 if child.directory() {
-                    self.check_access(&path.join(&rel), e.child)?;
-                    stack.push((e.child, 0, item));
+                    match self.check_access(&path.join(&rel), e.child) {
+                        Ok(()) => stack.push((e.child, 0, item)),
+                        Err(err) if err.downcast_ref::<io::Error>().is_some() => {
+                            let mut unreadable = item;
+                            unreadable.error_count += 1;
+                            stack.last_mut().unwrap().2.add(unreadable);
+                            if depth < opts.max_depth {
+                                if opts.shell_order {
+                                    order.push(usize::MAX);
+                                }
+                                rows.collect(opts, &rel, depth + 1, true, unreadable, &order);
+                                if opts.shell_order {
+                                    order.pop();
+                                }
+                            }
+                            if opts.shell_order {
+                                order.pop();
+                            }
+                            rel.pop();
+                        }
+                        Err(err) => return Err(err),
+                    }
                 } else {
                     stack.last_mut().unwrap().2.add(item);
                     if depth < opts.max_depth {
@@ -1874,6 +1934,66 @@ pub(super) mod tests {
         assert!(g.du(root, &opts, &RUN).unwrap().unwrap().entries.is_empty());
         assert!(g.walk_tree(root, &AtomicBool::new(true)).is_err());
     }
+    #[test]
+    fn powershell_mft_descends_in_ntfs_order_after_listing_each_directory() {
+        let mut g = graph();
+        g.nodes[17].as_mut().unwrap().links[0].name = "part_1".encode_utf16().collect();
+        let dir = g.nodes[20].as_mut().unwrap();
+        dir.links[0].name = "part.1".encode_utf16().collect();
+        dir.tag = None;
+        dir.attributes = FILE_ATTRIBUTE_DIRECTORY;
+        let opts = TreeQueryOptions {
+            entry_kind: "files".into(),
+            powershell_order: true,
+            ..Default::default()
+        };
+        let r = g
+            .query_tree(Path::new(r"Q:\Lab"), &opts, &RUN)
+            .unwrap()
+            .unwrap();
+        let mut subtrees: Vec<_> = r
+            .entries
+            .iter()
+            .filter_map(|e| e.rel_path.split_once('/').map(|(dir, _)| dir))
+            .collect();
+        subtrees.dedup();
+        assert_eq!(subtrees, ["part.1", "part_1"]);
+    }
+
+    #[test]
+    fn mft_keeps_system_and_hidden_filters_independent_for_tree_and_du() {
+        let mut g = graph();
+        let path = Path::new(r"Q:\Lab");
+        g.nodes[23].as_mut().unwrap().attributes = FILE_ATTRIBUTE_SYSTEM | FILE_ATTRIBUTE_ARCHIVE;
+        let mut o = TreeQueryOptions {
+            skip_win_hidden: true,
+            ..Default::default()
+        };
+        let has_dense = |o: &TreeQueryOptions| {
+            g.query_tree(path, o, &RUN)
+                .unwrap()
+                .unwrap()
+                .entries
+                .into_iter()
+                .any(|e| e.rel_path == "dense" && !e.is_hidden)
+        };
+        assert!(has_dense(&o));
+        o.skip_win_system = true;
+        assert!(!has_dense(&o));
+        let du = g
+            .du(
+                path,
+                &DuOptions {
+                    skip_hidden: true,
+                    ..Default::default()
+                },
+                &RUN,
+            )
+            .unwrap()
+            .unwrap();
+        assert!(du.entries.iter().any(|e| e.path == "dense"));
+    }
+
     #[test]
     fn mft_tree_aggregates_and_excludes_subtrees_before_hardlink_dedup() {
         let g = graph();

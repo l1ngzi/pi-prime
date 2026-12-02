@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import childProcess, { spawnSync } from "node:child_process";
 import { once } from "node:events";
 import { existsSync, realpathSync } from "node:fs";
-import { readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { syncBuiltinESMExports } from "node:module";
 import { availableParallelism, homedir } from "node:os";
 import { dirname, join } from "node:path";
@@ -12,7 +12,7 @@ import { fileURLToPath } from "node:url";
 import { stripVTControlCharacters } from "node:util";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import betterTerminal from "../src/terminal/index.ts";
-import { OutputBuffer } from "../src/terminal/output.ts";
+import { OutputBuffer, utf8FloorBoundary } from "../src/terminal/output.ts";
 import { resolveBinaryPath, shellPath, TerminalRuntime, type TerminalOutput } from "../src/terminal/runtime.ts";
 import { createTerminalWorkspace, delay, node, quote, shell, windows } from "./terminal-helpers.ts";
 
@@ -149,8 +149,12 @@ test("session scripts are removed on unpolled exit, close, and bridge cleanup wh
   await runtime.close(second.session_id);
   assert.equal(existsSync(path(second.session_id)), false);
   for (const ext of ["ps1", "sh"]) await writeFile(join(directory, `42.${ext}`), "orphaned");
+  await writeFile(join(directory, "spill-01234567-89ab-cdef-0123-456789abcdef.log"), "orphaned-spill");
+  await writeFile(join(directory, "spill-keep.ps1"), "unrelated");
   await runtime.dispose();
   for (const ext of ["ps1", "sh"]) assert.equal(existsSync(join(directory, `42.${ext}`)), false);
+  assert.equal(existsSync(join(directory, "spill-01234567-89ab-cdef-0123-456789abcdef.log")), false);
+  assert.equal(existsSync(join(directory, "spill-keep.ps1")), true);
   assert.match(await readFile(first.full_output_path, "utf8"), /READY/);
   await rm(directory, { recursive: true });
 });
@@ -218,6 +222,12 @@ test("head/tail budgets keep UTF-8 and line boundaries and support zero output",
   assert.match(lines.text, /^line-000 中文\n/);
   assert.match(lines.text, /line-019 中文\n$/);
   for (const line of lines.text.trimEnd().split("\n")) assert.match(line, /^(line-\d{3} 中文|\.\.\. output truncated \.\.\.)$/);
+  const multi = Buffer.from("🚀中a\n");
+  assert.equal(utf8FloorBoundary(multi, 1), 0);
+  assert.equal(utf8FloorBoundary(multi, 3), 0);
+  assert.equal(utf8FloorBoundary(multi, 4), 4);
+  assert.equal(utf8FloorBoundary(multi, 6), 4);
+  assert.equal(utf8FloorBoundary(multi, 7), 7);
 });
 
 test("truncation keeps the visible ends of long lines next to blank lines", () => {
@@ -532,4 +542,31 @@ test("WSL ps gets a valid height while long command lines remain intact", { skip
     assert.doesNotMatch(output.output, /screen size is bogus/);
     assert.ok(output.output.includes("x".repeat(200) + "WSL_WIDTH_END"), output.output);
   } finally { await runtime.dispose(); }
+});
+
+test("Windows exec_command supports workdir paths longer than MAX_PATH (260 chars)", { skip: !windows }, async t => {
+  let deep = join(cwd, "long-workdir");
+  for (let i = 0; i < 8; i++) deep = join(deep, `seg_${i}_quote's_padding_0123456789`);
+  assert.ok(deep.length > 270, `expected >270 chars, got ${deep.length}`);
+  await mkdir(deep, { recursive: true });
+  t.after(() => rm(join(cwd, "long-workdir"), { recursive: true, force: true }));
+  const runtime = new TerminalRuntime();
+  try {
+    const cmd = [
+      "using namespace System.IO",
+      "$PWD.Path",
+      "[Environment]::CurrentDirectory",
+      "[File]::WriteAllText('probe.txt', 'ok')",
+      "Test-Path -LiteralPath (Join-Path $PWD.Path 'probe.txt')",
+    ].join("\n");
+    const output = await runtime.exec({ cwd: deep, cmd, yield_time_ms: 10_000 });
+    assert.equal(output.exit_code, 0, output.output);
+    const lines = output.output.trim().split(/\r?\n/);
+    assert.equal(lines[0]?.toLowerCase(), deep.toLowerCase());
+    assert.equal(lines[1]?.toLowerCase(), deep.toLowerCase());
+    assert.equal(lines[2], "True");
+    assert.equal(await readFile(join(deep, "probe.txt"), "utf8"), "ok");
+  } finally {
+    await runtime.dispose();
+  }
 });

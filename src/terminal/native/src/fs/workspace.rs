@@ -2,7 +2,9 @@ use super::platform::{self, DirEntryInfo};
 use super::trigram::{
     BINARY_PREFIX, CandidateSet, Document, MAX_INDEXED_FILE_BYTES, QueryPlan, TrigramIndex, binary,
 };
-use super::{check_cancel, pool};
+use super::{
+    check_cancel, env_threads, index_pool_threads, logical_cpus, pool_sized, search_pool_threads,
+};
 use anyhow::Result;
 use ignore::gitignore::{Gitignore, GitignoreBuilder};
 use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
@@ -161,11 +163,14 @@ impl DirectorySource {
         }
         #[cfg(not(windows))]
         let _ = (path, allow_volume, cancel);
-        Ok(Self {
+        Ok(Self::disk())
+    }
+    fn disk() -> Self {
+        Self {
             backend: platform::DIRECTORY_BACKEND,
             #[cfg(windows)]
             groups: None,
-        })
+        }
     }
     #[cfg(windows)]
     fn from_rows(
@@ -292,6 +297,37 @@ fn document(path: &Path, size: u64) -> Document {
         .is_err()
     {
         return Document::Unindexed;
+    }
+    let utf16_be = if bytes.starts_with(b"\xff\xfe")
+        && !(bytes.len() >= 4 && bytes[2] == 0 && bytes[3] == 0)
+    {
+        Some(false)
+    } else if bytes.starts_with(b"\xfe\xff") {
+        Some(true)
+    } else {
+        None
+    };
+    if let Some(be) = utf16_be {
+        let eof = size <= MAX_INDEXED_FILE_BYTES;
+        if bytes.len() == 2 || (bytes.len() >= 4 && (!eof || bytes.len() % 2 == 0)) {
+            let mut pending = None;
+            let mut decoded = Vec::new();
+            if super::shell_grep::decode_utf16_lossy(
+                &bytes[2..],
+                be,
+                &mut pending,
+                &mut decoded,
+                eof,
+            )
+            .is_some()
+            {
+                return if size > MAX_INDEXED_FILE_BYTES {
+                    Document::Unindexed
+                } else {
+                    Document::from_bytes(&decoded)
+                };
+            }
+        }
     }
     if size > MAX_INDEXED_FILE_BYTES && !binary(&bytes) {
         Document::Unindexed
@@ -755,15 +791,17 @@ pub struct WorkspaceManager {
 }
 impl WorkspaceManager {
     pub fn new() -> Result<Self> {
+        let cpus = logical_cpus();
+        let over = env_threads();
         Ok(Self {
             cache: Default::default(),
             trigram_bytes: Default::default(),
             background: Arc::new(Background {
-                pool: pool("fs-index")?,
+                pool: pool_sized("fs-index", index_pool_threads(cpus, over))?,
                 active: Mutex::new(0),
                 idle: Condvar::new(),
             }),
-            search_pool: pool("fs-search")?,
+            search_pool: pool_sized("fs-search", search_pool_threads(cpus, over))?,
         })
     }
 
@@ -866,23 +904,41 @@ impl WorkspaceManager {
         let Some(inherited) = Rules::before(&ws.root, search) else {
             return Ok((found, false, platform::DIRECTORY_BACKEND));
         };
-        let source = DirectorySource::load(search, allow_volume, cancel)?;
+        let disk = DirectorySource::disk();
+        let mut bulk_source = None;
         let mut todo = VecDeque::from([Directory {
             path: search.to_owned(),
             inherited,
         }]);
+        let mut inline_left = if strict_shell {
+            super::tree::INLINE_DIRS
+        } else {
+            0
+        };
         while !todo.is_empty() {
             check_cancel(cancel)?;
-            let batch: Vec<_> = todo.drain(..todo.len().min(WALK_BATCH)).collect();
-            let dirs: Vec<_> = self.search_pool.install(|| {
-                batch
-                    .into_par_iter()
-                    .map(|dir| {
-                        let top = dir.path == search;
-                        (top, dir.entries(&source, false, |_| {}))
-                    })
-                    .collect()
-            });
+            let source = if inline_left > 0 {
+                &disk
+            } else {
+                match &mut bulk_source {
+                    Some(source) => source,
+                    slot @ None => {
+                        slot.insert(DirectorySource::load(search, allow_volume, cancel)?)
+                    }
+                }
+            };
+            let read = |dir: Directory| {
+                let top = dir.path == search;
+                (top, dir.entries(source, false, |_| {}))
+            };
+            let dirs: Vec<_> = if inline_left > 0 {
+                inline_left -= 1;
+                vec![read(todo.pop_front().unwrap())]
+            } else {
+                let batch: Vec<_> = todo.drain(..todo.len().min(WALK_BATCH)).collect();
+                self.search_pool
+                    .install(|| batch.into_par_iter().map(read).collect())
+            };
             for (top, result) in dirs {
                 let (rules, mut entries, custom) = match result {
                     Ok(entries) => entries,
@@ -912,7 +968,54 @@ impl WorkspaceManager {
                 }
             }
         }
-        Ok((found, false, source.backend))
+        Ok((
+            found,
+            false,
+            bulk_source.map_or(disk.backend, |source| source.backend),
+        ))
+    }
+
+    /// Opportunistically query an already-warm workspace without starting new background indexing.
+    pub fn warm_candidates(
+        &self,
+        search: &Path,
+        plan: Option<&QueryPlan>,
+        limit: usize,
+        filter: impl Fn(&SearchEntry) -> bool,
+        strict_shell: bool,
+        cancel: &AtomicBool,
+    ) -> Result<Option<(Vec<SearchEntry>, &'static str)>> {
+        let ws = {
+            let cache = self.cache.lock().unwrap();
+            cache
+                .iter()
+                .rev()
+                .find(|(_, ws)| ws.root == search)
+                .map(|(_, ws)| ws.clone())
+        };
+        let Some(ws) = ws else {
+            return Ok(None);
+        };
+        let mut state = ws.state.lock().unwrap();
+        if !ws.ready(&mut state, cancel)? {
+            return Ok(None);
+        }
+        if strict_shell
+            && ws
+                .shell_fallback_dirs
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|p| p.starts_with(search) || search.starts_with(p))
+        {
+            return Ok(None);
+        }
+        let entries = ws
+            .tree
+            .lock()
+            .unwrap()
+            .select(search, plan, limit, &filter, cancel)?;
+        Ok(Some((entries, state.backend)))
     }
 
     fn active(&self) -> Vec<Arc<WorkspaceIndex>> {

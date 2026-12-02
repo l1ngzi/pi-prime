@@ -175,8 +175,9 @@ test("read distinguishes empty files, validates paging and counts a final newlin
 	await assert.rejects(execute({ path: "text.txt", offset: 4 }, ctx), /3 lines total/);
 	await writeFile(join(directory, "many.txt"), "line\n".repeat(3000));
 	assert.match((await execute({ path: "many.txt" }, ctx)).structuredContent as string, /\[Showing lines 1-2000 of 3000\./);
-	for (const args of [{ offset: -5 }, { offset: 0 }, { offset: 1.5 }, { limit: 0 }, { limit: -1 }]) {
+	for (const args of [{ offset: -5 }, { offset: 0 }, { offset: 1.5 }, { limit: 0 }, { limit: -1 }, { limit: 2.5 }]) {
 		assert.equal(Check(tool.parameters, { path: "text.txt", ...args }), false);
+		await assert.rejects(execute({ path: "text.txt", ...args }, ctx), /integer >= 1/);
 	}
 	await writeFile(join(directory, "empty.txt"), "");
 	const empty = await execute({ path: "empty.txt" }, ctx);

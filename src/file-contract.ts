@@ -1,5 +1,6 @@
+import { statSync, type BigIntStats } from "node:fs";
 import { writeFile } from "node:fs/promises";
-import { join, resolve } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
 import { homedir } from "node:os";
 import { fileURLToPath } from "node:url";
 import { withFileMutationQueue } from "@earendil-works/pi-coding-agent";
@@ -15,21 +16,74 @@ export function resolveFilePath(input: string, cwd: string): string {
 	return resolve(cwd, path.startsWith("file://") ? fileURLToPath(path) : path);
 }
 
-const windowsMutations = new Map<string, Promise<void>>();
+const mutations = new Map<string, Promise<void>>();
+const foldCase = process.platform === "win32" || process.platform === "darwin";
+
+function normalizeKeySegment(text: string): string {
+	const slashes = process.platform === "win32" ? text.replaceAll("\\", "/") : text;
+	return foldCase ? slashes.toUpperCase() : slashes;
+}
+
+function statSyncOrMissing(path: string): BigIntStats | undefined {
+	try {
+		return statSync(path, { bigint: true });
+	} catch (error) {
+		const code = (error as NodeJS.ErrnoException)?.code;
+		if (code === "ENOENT" || code === "ENOTDIR") return undefined;
+		throw error;
+	}
+}
+
+function resolveLockKeysSync(path: string): string[] {
+	const keys = new Set<string>([`path:${normalizeKeySegment(path)}`]);
+	// Anchor on the nearest existing ancestor's (dev, ino) plus normalized relative segments so
+	// directory symlinks (link/new.txt vs real/new.txt), Windows/macOS case aliases, and
+	// first-creation -> immediate-edit transitions share one lock key.
+	let probe = dirname(path);
+	const tail = [basename(path)];
+	while (true) {
+		const anc = statSyncOrMissing(probe);
+		if (anc && anc.ino !== 0n) {
+			keys.add(`create:${anc.dev}:${anc.ino}:${normalizeKeySegment(tail.reverse().join("/"))}`);
+			break;
+		}
+		const parent = dirname(probe);
+		if (parent === probe) break;
+		tail.push(basename(probe));
+		probe = parent;
+	}
+	const info = statSyncOrMissing(path);
+	if (info && info.ino !== 0n) {
+		keys.add(`ino:${info.dev}:${info.ino}`);
+	}
+	return [...keys];
+}
 
 export function mutateFile<T>(path: string, operation: () => Promise<T>): Promise<T> {
-	if (process.platform !== "win32") return withFileMutationQueue(path, operation);
-	// Pi resolves existing files. A case-folded absolute path also covers first creation.
-	const key = path.toUpperCase();
-	const previous = windowsMutations.get(key);
+	// Resolve all lock keys synchronously at invocation time and register on both `mutations`
+	// and Pi's `withFileMutationQueue`. Every wait edge goes strictly backward in call order,
+	// guaranteeing deadlock freedom and strict FIFO ordering across paths, symlinks, and hardlinks.
+	let keys: string[];
+	try {
+		keys = resolveLockKeysSync(path);
+	} catch (error) {
+		return Promise.reject(error);
+	}
+	const predecessors: Promise<void>[] = [];
+	for (const key of keys) {
+		const prev = mutations.get(key);
+		if (prev) predecessors.push(prev);
+	}
 	const result = withFileMutationQueue(path, async () => {
-		await previous;
+		if (predecessors.length) await Promise.all(predecessors);
 		return operation();
 	});
 	const settled = result.then(() => {}, () => {});
-	windowsMutations.set(key, settled);
+	for (const key of keys) mutations.set(key, settled);
 	void settled.then(() => {
-		if (windowsMutations.get(key) === settled) windowsMutations.delete(key);
+		for (const key of keys) {
+			if (mutations.get(key) === settled) mutations.delete(key);
+		}
 	});
 	return result;
 }

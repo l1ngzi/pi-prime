@@ -1,11 +1,18 @@
 import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { accessSync, constants, existsSync, statSync } from "node:fs";
-import { lstat, readdir, realpath, stat, writeFile } from "node:fs/promises";
+import { lstat, readdir, realpath, stat, unlink, writeFile } from "node:fs/promises";
 import { basename, delimiter, dirname, extname, join, matchesGlob, relative, resolve, sep } from "node:path";
 import type { FsRuntime } from "./fs-runtime.ts";
-import type { MeasureStats, ShellGrepOptions, TreeQueryEntry, TreeQueryOptions } from "./fs-types.ts";
-import { MAX_OUTPUT_BYTES, OutputBuffer } from "./output.ts";
+import type {
+  MeasureStats,
+  ShellGrepOptions,
+  SpillOptions,
+  SpillResult,
+  TreeQueryEntry,
+  TreeQueryOptions,
+} from "./fs-types.ts";
+import { MAX_OUTPUT_BYTES, OutputBuffer, utf8FloorBoundary } from "./output.ts";
 import type { TerminalOutput } from "./runtime.ts";
 import { supported } from "./shell-lexer.ts";
 import { and, glob } from "./shell-predicates.ts";
@@ -24,6 +31,7 @@ interface Context {
 }
 const windows = process.platform === "win32";
 const eol = windows ? "\r\n" : "\n";
+const MAX_LOG_BYTES = 16 * 1024 * 1024;
 const binaries = new Map<string, boolean>();
 function onPath(name: string, cwd: string): boolean {
   const env = process.env.PATH ?? "";
@@ -216,6 +224,8 @@ function pushTree(
       else stages.shift();
     }
   }
+  if (o.limit !== undefined && o.max_collect !== null)
+    o.max_collect = Math.max(o.max_collect ?? 0, Math.min(2_000_000, (o.skip ?? 0) + o.limit));
   const s = stages[0];
   if ((s?.op === "measure" && !s.field && !s.stats.length) || s?.op === "wc") {
     o.mode = "count";
@@ -262,15 +272,81 @@ function selectsGroupScalars(stages: Stage[]): boolean {
   }
   return false;
 }
-async function tree(plan: ShellPlan, source: Extract<Source, { op: "tree" }>, stages: Stage[], ctx: Context) {
+function buildTreeSpill(
+  source: Extract<Source, { op: "tree" }>,
+  t: Target,
+  expandFullName: boolean,
+  logPath: string,
+  maxOutputBytes: number,
+): SpillOptions {
+  const dir_suffix = source.style === "fd" ? sep : "";
+  const base = {
+    log_path: logPath,
+    max_output_bytes: maxOutputBytes,
+    max_log_bytes: MAX_LOG_BYTES,
+    dir_suffix,
+    eol,
+  };
+  if (expandFullName || source.absolute) return { ...base, use_root_prefix: true, sep };
+  if (source.style === "gci" && source.names) return { ...base, use_root_basename: true, sep };
+  const slash = windows && !["find", "grep", "du"].includes(source.style) ? sep : "/";
+  const prefix =
+    t.display === "." && t.implicit && ["rg", "rg-files", "fd", "grep"].includes(source.style)
+      ? ""
+      : source.style === "fd" && t.display === "."
+        ? "./"
+        : t.display + (/[\\/]$/.test(t.display) ? "" : slash);
+  return {
+    ...base,
+    prefix,
+    empty_rel: t.display,
+    sep: slash,
+  };
+}
+async function tree(
+  plan: ShellPlan,
+  source: Extract<Source, { op: "tree" }>,
+  stages: Stage[],
+  ctx: Context,
+  maxOutputBytes: number,
+): Promise<{
+  rows: Row[];
+  consumedMember: boolean;
+  code: number;
+  spilled?: { result: SpillResult; logPath: string };
+}> {
   const { o, counted, aggregate, grouped } = pushTree(source, stages, plan.member, plan.targets.length === 1);
   const rows: Row[] = [];
   let matched = 0;
   const stats: MeasureStats = { count: 0, sum: 0, min: null, max: null, avg: null };
   const groups = new Map<string, { name: string; count: number }>();
   const next = stages[0];
+  const expandFullName =
+    source.style === "gci" &&
+    !source.names &&
+    !counted &&
+    !grouped &&
+    !aggregate &&
+    stages.length === 1 &&
+    next.op === "select" &&
+    next.expand === "FullName" &&
+    !next.columns &&
+    next.first === undefined &&
+    next.last === undefined &&
+    next.skip === undefined;
+  if (expandFullName) stages.shift();
   const fuse = next?.op === "sls" && !source.names && !grouped && !counted && !aggregate;
   if (fuse) stages.shift();
+  const canSpill =
+    plan.targets.length === 1 &&
+    !stages.length &&
+    !plan.member &&
+    !counted &&
+    !aggregate &&
+    !grouped &&
+    !fuse &&
+    !source.listing &&
+    (expandFullName || source.names || source.style !== "gci");
   // A folder-size pipeline over immediate children is one subtree census, including
   // when -Force differs between the outer and inner Get-ChildItem commands.
   if (
@@ -362,11 +438,29 @@ async function tree(plan: ShellPlan, source: Extract<Source, { op: "tree" }>, st
       rows.push(...result.rows);
       continue;
     }
-    const result = await ctx.fs().treeQuery(t.path, options, ctx.signal);
+    const spillLogPath = canSpill ? join(ctx.outputDirectory, `spill-${randomUUID()}.log`) : undefined;
+    if (spillLogPath) options.spill = buildTreeSpill(source, t, expandFullName, spillLogPath, maxOutputBytes);
+    let result;
+    try {
+      result = await ctx.fs().treeQuery(t.path, options, ctx.signal);
+    } catch (err) {
+      if (spillLogPath) await unlink(spillLogPath).catch(() => {});
+      throw err;
+    }
+    if (result.truncated && result.spill?.log_written && spillLogPath)
+      await unlink(spillLogPath).catch(() => {});
     supported(!result.truncated);
     let n = Math.max(0, result.total_matched - (options.skip ?? 0));
     n = Math.min(n, options.limit ?? Infinity, options.tail ?? Infinity);
     matched += n;
+    if (result.spill && spillLogPath) {
+      return {
+        rows: [],
+        consumedMember: false,
+        code: ["where", "dir", "rg-files"].includes(source.style) && !matched ? 1 : 0,
+        spilled: { result: result.spill, logPath: spillLogPath },
+      };
+    }
     if (result.measure) {
       const m = result.measure;
       stats.count += m.count;
@@ -398,6 +492,11 @@ async function tree(plan: ShellPlan, source: Extract<Source, { op: "tree" }>, st
             .map(scalar),
         );
       }
+    } else if (expandFullName) {
+      const root = resolve(result.root || t.path);
+      const rootPrefix = root.endsWith(sep) ? root : root + sep;
+      for (const e of result.entries)
+        rows.push(scalar(e.rel_path ? rootPrefix + e.rel_path.replaceAll("/", sep) : root));
     } else {
       const root = result.root || t.path;
       for (const e of result.entries) {
@@ -951,15 +1050,45 @@ export async function tryExecuteFastPath(
       for (const t of plan.targets) t.path = await expandShort(t.path);
     }
     ctx.signal?.throwIfAborted();
+    const maxOutputBytes = Math.min(MAX_OUTPUT_BYTES, (ctx.maxTokens ?? 8000) * 4);
     const stages = [...plan.stages];
     let rows: Row[],
       code = 0,
       member = plan.member;
     if (plan.source.op === "tree") {
-      const result = await tree(plan, plan.source, stages, ctx);
+      const result = await tree(plan, plan.source, stages, ctx, maxOutputBytes);
       rows = result.rows;
       code = result.code;
       if (result.consumedMember) member = undefined;
+      if (result.spilled && result.spilled.result.total_bytes > 0) {
+        const { result: spill, logPath } = result.spilled;
+        if (ctx.signal?.aborted) {
+          if (spill.log_written) await unlink(logPath).catch(() => {});
+          ctx.signal.throwIfAborted();
+        }
+        if (
+          plan.stages.length &&
+          !(windows && plan.lastExit && !plan.stages.some((s) => s.op === "wc" || s.op === "linegrep"))
+        )
+          code = 0;
+        const output = new OutputBuffer(maxOutputBytes);
+        output.originalBytes = spill.total_bytes;
+        const head = Buffer.from(spill.head_b64, "base64");
+        const tail = Buffer.from(spill.tail_b64, "base64");
+        if (head.length) output.append(head);
+        if (spill.omitted_bytes > 0) output.omit(spill.omitted_bytes);
+        if (tail.length) output.append(tail);
+        if (spill.log_written) ctx.retainLog(logPath);
+        return {
+          output: output.text,
+          exit_code: code,
+          wall_time_seconds: Math.round((performance.now() - start) / 100) / 10,
+          original_token_count: Math.ceil(spill.total_bytes / 4),
+          ...(spill.log_written
+            ? { truncated: true, full_output_path: logPath, ...(spill.log_truncated ? { log_truncated: true } : {}) }
+            : {}),
+        };
+      }
     } else if (plan.source.op === "du") rows = await disk(plan, plan.source, ctx);
     else {
       const result = await grepRows(plan, plan.source, plan.targets, ctx, stages, true);
@@ -977,14 +1106,15 @@ export async function tryExecuteFastPath(
       code = result.code;
     ctx.signal?.throwIfAborted();
     const bytes = Buffer.from(diagnostic + result.text);
-    const output = new OutputBuffer(Math.min(MAX_OUTPUT_BYTES, (ctx.maxTokens ?? 8000) * 4));
+    const output = new OutputBuffer(maxOutputBytes);
     output.originalBytes = bytes.length;
     output.append(bytes);
     let full_output_path: string | undefined;
-    const partial = bytes.length > 16 * 1024 * 1024;
+    const partial = bytes.length > MAX_LOG_BYTES;
     if (output.truncated) {
       full_output_path = join(ctx.outputDirectory, ctx.allocLogId() + ".log");
-      await writeFile(full_output_path, bytes.subarray(0, 16 * 1024 * 1024), { flag: "wx", mode: 0o600 });
+      const end = partial ? utf8FloorBoundary(bytes, MAX_LOG_BYTES) : bytes.length;
+      await writeFile(full_output_path, bytes.subarray(0, end), { flag: "wx", mode: 0o600 });
       ctx.retainLog(full_output_path);
     }
     return {

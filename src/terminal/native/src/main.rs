@@ -72,17 +72,130 @@ impl Drop for ScriptFile {
     }
 }
 
-fn powershell_script_command(path: &Path) -> Result<OsString> {
-    let mut escaped = String::new();
-    for ch in path.to_str().context("script path is not Unicode")?.chars() {
+fn utf8_floor_boundary(bytes: &[u8], limit: usize) -> usize {
+    let limit = limit.min(bytes.len());
+    if limit == 0 {
+        return 0;
+    }
+    let mut lead = limit - 1;
+    let floor = limit.saturating_sub(4);
+    while lead > floor && (bytes[lead] & 0xC0) == 0x80 {
+        lead -= 1;
+    }
+    let b = bytes[lead];
+    let width = if b < 0x80 {
+        1
+    } else if (0xC2..=0xDF).contains(&b) {
+        2
+    } else if (0xE0..=0xEF).contains(&b) {
+        3
+    } else if (0xF0..=0xF4).contains(&b) {
+        4
+    } else {
+        return limit;
+    };
+    if lead + width > limit { lead } else { limit }
+}
+
+fn ps_escape_single_quoted(text: &str) -> String {
+    let mut escaped = String::with_capacity(text.len());
+    for ch in text.chars() {
         // PowerShell also recognizes typographic single quotes as delimiters.
         if matches!(ch, '\'' | '\u{2018}'..='\u{201b}') {
             escaped.push('\'');
         }
         escaped.push(ch);
     }
+    escaped
+}
+
+fn powershell_script_command(path: &Path) -> Result<OsString> {
+    let escaped = ps_escape_single_quoted(path.to_str().context("script path is not Unicode")?);
     // End trailing comments and evaluate $? inside the scriptblock on fallthrough.
     Ok(format!(r#". ([scriptblock]::Create([System.IO.File]::ReadAllText('{escaped}') + "`n;exit ([int](-not `$?))"))"#).into())
+}
+
+#[cfg(windows)]
+fn extended_windows_path(path: &Path) -> PathBuf {
+    let text = path.to_string_lossy();
+    if text.starts_with(r"\\?\") || text.starts_with(r"\\.\") {
+        path.to_path_buf()
+    } else if let Some(rest) = text.strip_prefix(r"\\") {
+        PathBuf::from(format!(r"\\?\UNC\{rest}"))
+    } else {
+        PathBuf::from(format!(r"\\?\{text}"))
+    }
+}
+
+#[cfg(windows)]
+fn strip_verbatim_prefix(path: &Path) -> Option<PathBuf> {
+    let text = path.to_str()?;
+    if let Some(rest) = text.strip_prefix(r"\\?\UNC\") {
+        Some(PathBuf::from(format!(r"\\{rest}")))
+    } else if let Some(rest) = text.strip_prefix(r"\\?\") {
+        let bytes = rest.as_bytes();
+        // Only strip \\?\ for provably equivalent drive paths (e.g. \\?\C:\...);
+        // keep verbatim volume GUID paths like \\?\Volume{GUID}\... intact.
+        if bytes.len() >= 3
+            && bytes[0].is_ascii_alphabetic()
+            && bytes[1] == b':'
+            && bytes[2] == b'\\'
+        {
+            Some(PathBuf::from(rest))
+        } else {
+            None
+        }
+    } else {
+        Some(path.to_path_buf())
+    }
+}
+
+#[cfg(windows)]
+fn win_short_path(path: &Path) -> Option<PathBuf> {
+    use std::os::windows::ffi::{OsStrExt, OsStringExt};
+    let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+    let needed =
+        unsafe { winapi::um::fileapi::GetShortPathNameW(wide.as_ptr(), std::ptr::null_mut(), 0) };
+    if needed == 0 {
+        return None;
+    }
+    let mut buf = vec![0u16; needed as usize];
+    let written =
+        unsafe { winapi::um::fileapi::GetShortPathNameW(wide.as_ptr(), buf.as_mut_ptr(), needed) };
+    if written == 0 || written >= needed {
+        return None;
+    }
+    Some(PathBuf::from(OsString::from_wide(&buf[..written as usize])))
+}
+
+#[cfg(windows)]
+fn resolve_windows_cwd(cwd: &Path) -> Result<PathBuf> {
+    use std::os::windows::ffi::OsStrExt;
+    let abs = std::path::absolute(cwd).unwrap_or_else(|_| cwd.to_path_buf());
+    let utf16_len = abs.as_os_str().encode_wide().count();
+    let raw = abs.to_string_lossy();
+    let ext = extended_windows_path(&abs);
+    let exists = if utf16_len >= 248 || raw.starts_with(r"\\?\") {
+        ext.is_dir()
+    } else {
+        abs.is_dir()
+    };
+    anyhow::ensure!(exists, "workdir is not a directory: {}", cwd.display());
+    if let Some(clean) = strip_verbatim_prefix(&abs)
+        && clean.as_os_str().encode_wide().count() < 248
+    {
+        return Ok(clean);
+    }
+    if let Some(short) = win_short_path(&ext)
+        && let Some(clean) = strip_verbatim_prefix(&short)
+        && clean.as_os_str().encode_wide().count() < 248
+    {
+        return Ok(clean);
+    }
+    bail!(
+        "workdir exceeds Windows' 260-character process working-directory limit and no 8.3 short path is available: {}",
+        cwd.display()
+    );
 }
 
 fn shell_args(
@@ -129,29 +242,100 @@ struct State {
     script: ScriptFile,
     log: Option<File>,
     log_bytes: usize,
+    log_tail: Vec<u8>,
     log_truncated: bool,
+    log_closed: bool,
     exit_code: Option<i32>,
     failure: Option<String>,
     readers: usize,
 }
 
 impl State {
+    fn write_log_chunk(&mut self, bytes: &[u8]) {
+        if bytes.is_empty() || self.log_closed || self.log.is_none() {
+            return;
+        }
+        if self.log_truncated || self.log_bytes >= MAX_LOG_BYTES {
+            self.log_truncated = true;
+            return;
+        }
+        let remaining = MAX_LOG_BYTES - self.log_bytes;
+        // Fast path: well below the 16 MiB cap with no buffered UTF-8 tail.
+        if self.log_tail.is_empty() && bytes.len() + 4 <= remaining {
+            if let Some(log) = &mut self.log {
+                if let Err(error) = log.write_all(bytes) {
+                    self.failure = Some(format!("Output log: {error}"));
+                    self.log_truncated = true;
+                    self.log_bytes = MAX_LOG_BYTES;
+                } else {
+                    self.log_bytes += bytes.len();
+                }
+            }
+            return;
+        }
+        // Near or crossing the 16 MiB boundary: preserve UTF-8 codepoint boundaries across chunks.
+        let mut combined = std::mem::take(&mut self.log_tail);
+        combined.extend_from_slice(bytes);
+        if combined.len() <= remaining {
+            let complete = utf8_floor_boundary(&combined, combined.len());
+            if complete > 0
+                && let Some(log) = &mut self.log
+            {
+                if let Err(error) = log.write_all(&combined[..complete]) {
+                    self.failure = Some(format!("Output log: {error}"));
+                    self.log_truncated = true;
+                    self.log_bytes = MAX_LOG_BYTES;
+                    return;
+                }
+                self.log_bytes += complete;
+            }
+            self.log_tail.extend_from_slice(&combined[complete..]);
+        } else {
+            let cut = utf8_floor_boundary(&combined, remaining);
+            if cut > 0
+                && let Some(log) = &mut self.log
+                && let Err(error) = log.write_all(&combined[..cut])
+            {
+                self.failure = Some(format!("Output log: {error}"));
+            }
+            self.log_bytes = MAX_LOG_BYTES;
+            self.log_truncated = true;
+        }
+    }
+
+    fn finish_log(&mut self) {
+        if self.log_closed {
+            return;
+        }
+        self.log_closed = true;
+        if self.log_tail.is_empty() || self.log_truncated {
+            self.log_tail.clear();
+            return;
+        }
+        let tail = std::mem::take(&mut self.log_tail);
+        let available = MAX_LOG_BYTES.saturating_sub(self.log_bytes);
+        let take = tail.len().min(available);
+        if take > 0
+            && let Some(log) = &mut self.log
+        {
+            if let Err(error) = log.write_all(&tail[..take]) {
+                self.failure = Some(format!("Output log: {error}"));
+                self.log_truncated = true;
+                self.log_bytes = MAX_LOG_BYTES;
+                return;
+            }
+            self.log_bytes += take;
+        }
+        if take < tail.len() {
+            self.log_truncated = true;
+        }
+    }
+
     fn push(state: &Arc<Mutex<Self>>, id: u64, bytes: &[u8]) {
         let notify = {
             let mut state = state.lock().unwrap();
             let notify = state.pending.original_bytes == 0;
-            let available = MAX_LOG_BYTES - state.log_bytes;
-            let to_write = bytes.len().min(available);
-            if let Some(log) = &mut state.log {
-                if let Err(error) = log.write_all(&bytes[..to_write]) {
-                    state.failure = Some(format!("Output log: {error}"));
-                    state.log_truncated = true;
-                    state.log_bytes = MAX_LOG_BYTES;
-                } else {
-                    state.log_bytes += to_write;
-                    state.log_truncated |= to_write < bytes.len();
-                }
-            }
+            state.write_log_chunk(bytes);
             state.pending.push(bytes);
             notify && !bytes.is_empty()
         };
@@ -161,7 +345,13 @@ impl State {
     }
 
     fn reader_closed(state: &Arc<Mutex<Self>>, id: u64) {
-        state.lock().unwrap().readers -= 1;
+        {
+            let mut state = state.lock().unwrap();
+            state.readers -= 1;
+            if state.readers == 0 {
+                state.finish_log();
+            }
+        }
         wake(id);
     }
 
@@ -302,7 +492,9 @@ impl Session {
         for reader in self.readers.drain(..) {
             reader.abort();
         }
-        self.state.lock().unwrap().script.remove();
+        let mut state = self.state.lock().unwrap();
+        state.finish_log();
+        state.script.remove();
         Ok(json!({"termination_requested": termination_requested, "exit_code": exit_code}))
     }
 }
@@ -341,11 +533,17 @@ fn spawn(
     cwd: &Path,
     tty: bool,
 ) -> Result<Session> {
-    anyhow::ensure!(
-        cwd.is_dir(),
-        "workdir is not a directory: {}",
-        cwd.display()
-    );
+    #[cfg(windows)]
+    let spawn_cwd = resolve_windows_cwd(cwd)?;
+    #[cfg(not(windows))]
+    let spawn_cwd = {
+        anyhow::ensure!(
+            cwd.is_dir(),
+            "workdir is not a directory: {}",
+            cwd.display()
+        );
+        cwd.to_path_buf()
+    };
     let (args, script) = shell_args(log_dir, id, cmd, tty)?;
     let state = Arc::new(Mutex::new(State {
         script,
@@ -381,7 +579,7 @@ fn spawn(
         #[cfg(unix)]
         command.env_remove("BASH_ENV");
         command.args(&args);
-        command.cwd(cwd);
+        command.cwd(&spawn_cwd);
         command.env("TERM", "dumb");
         command.env("NO_COLOR", "1");
         command.env("PAGER", "cat");
@@ -506,7 +704,7 @@ fn spawn(
         };
         command
             .args(&args)
-            .current_dir(cwd)
+            .current_dir(&spawn_cwd)
             .env("TERM", "dumb")
             .env("NO_COLOR", "1")
             .env("PAGER", "cat")
@@ -912,5 +1110,96 @@ mod tests {
         });
         assert_eq!(session.close()?["termination_requested"], false);
         Ok(())
+    }
+
+    #[test]
+    fn log_truncation_preserves_utf8_boundaries() -> Result<()> {
+        let unit = "🚀中a\n";
+        assert_eq!(unit.len(), 9);
+        for rem in 0..=8usize {
+            assert!(
+                std::str::from_utf8(&unit.as_bytes()[..utf8_floor_boundary(unit.as_bytes(), rem)])
+                    .is_ok()
+            );
+        }
+        assert_eq!(utf8_floor_boundary(unit.as_bytes(), 1), 0);
+        assert_eq!(utf8_floor_boundary(unit.as_bytes(), 3), 0);
+        assert_eq!(utf8_floor_boundary(unit.as_bytes(), 4), 4);
+        assert_eq!(utf8_floor_boundary(unit.as_bytes(), 6), 4);
+        assert_eq!(utf8_floor_boundary(unit.as_bytes(), 7), 7);
+
+        // Simulate writing right up to MAX_LOG_BYTES with a cross-chunk split emoji at the boundary.
+        let path =
+            std::env::temp_dir().join(format!("pi-prime-utf8-cap-{}.log", std::process::id()));
+        let mut state = State {
+            log: Some(File::create(&path)?),
+            log_bytes: MAX_LOG_BYTES - 10, // 10 bytes left -> 1 complete unit (9) + 1 byte into next 🚀
+            ..State::default()
+        };
+        state.write_log_chunk(unit.as_bytes());
+        assert!(!state.log_truncated);
+        state.write_log_chunk(&unit.as_bytes()[..2]);
+        state.write_log_chunk(&unit.as_bytes()[2..]);
+        state.finish_log();
+        drop(state.log.take());
+        assert!(state.log_truncated);
+        let raw = std::fs::read(&path)?;
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(std::str::from_utf8(&raw)?, unit);
+
+        // Explicit close (finish_log) must flush a received trailing byte when not truncated,
+        // and block any subsequent late reader writes.
+        let close_path =
+            std::env::temp_dir().join(format!("pi-prime-utf8-close-{}.log", std::process::id()));
+        let mut closing = State {
+            log: Some(File::create(&close_path)?),
+            log_bytes: MAX_LOG_BYTES - 1,
+            ..State::default()
+        };
+        closing.write_log_chunk(&[0xF0]);
+        closing.finish_log();
+        closing.write_log_chunk(b"late");
+        drop(closing.log.take());
+        assert!(!closing.log_truncated);
+        let closed_raw = std::fs::read(&close_path)?;
+        let _ = std::fs::remove_file(&close_path);
+        assert_eq!(closed_raw, vec![0xF0]);
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_long_cwd_resolves_short_path_and_preserves_volume_guid() -> Result<()> {
+        assert_eq!(
+            strip_verbatim_prefix(Path::new(r"\\?\C:\foo")),
+            Some(PathBuf::from(r"C:\foo"))
+        );
+        assert_eq!(
+            strip_verbatim_prefix(Path::new(r"\\?\UNC\srv\share\dir")),
+            Some(PathBuf::from(r"\\srv\share\dir"))
+        );
+        assert_eq!(
+            strip_verbatim_prefix(Path::new(
+                r"\\?\Volume{01234567-89ab-cdef-0123-456789abcdef}\dir"
+            )),
+            None
+        );
+
+        let base = std::env::temp_dir().join(format!("pi-prime-longcwd-{}", std::process::id()));
+        let mut deep = base.clone();
+        for i in 0..8 {
+            deep = deep.join(format!("segment_{i}_with_quote's_padding_0123456789"));
+        }
+        let ext = extended_windows_path(&deep);
+        std::fs::create_dir_all(&ext)?;
+        let res = (|| -> Result<()> {
+            let spawn_cwd = resolve_windows_cwd(&deep)?;
+            assert!(spawn_cwd.to_string_lossy().len() < 248);
+            assert!(spawn_cwd.is_dir());
+            assert!(!spawn_cwd.to_string_lossy().starts_with(r"\\?\"));
+            Ok(())
+        })();
+        let _ = std::fs::remove_dir_all(&extended_windows_path(&base));
+        res
     }
 }

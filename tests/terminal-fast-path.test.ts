@@ -4,7 +4,7 @@ import { channel } from "node:diagnostics_channel";
 import { existsSync } from "node:fs";
 import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { EOL, tmpdir } from "node:os";
-import { dirname, join, resolve, sep, delimiter } from "node:path";
+import { basename, dirname, join, resolve, sep, delimiter } from "node:path";
 import test from "node:test";
 import { planFastPath, tryExecuteFastPath } from "../src/terminal/fast-path.ts";
 import { FsBridgeError, FsRuntime, probeServiceStatus } from "../src/terminal/fs-runtime.ts";
@@ -92,6 +92,24 @@ test("all command families, transparent wrappers, quoting and ordered pipeline s
     [".git", "tmp"],
   );
   assert.equal(plan("cd 'a b' &&\nrg --files 2>/dev/null", "linux")?.cwd, "/fixture/a b");
+  const spacedRollup = plan(
+    "gci -Directory | % { $s = (gci $_.FullName -Recurse -File -ea 0 | measure Length -Sum).Sum; [PSCustomObject]@{ Name = $_.Name; GB = [math]::Round($s/1GB, 2); 'Size MB' = [math]::Round($s/1MB, 2) } } | Sort-Object GB -Descending | Select-Object -First 15",
+  );
+  assert.ok(spacedRollup);
+  assert.equal(spacedRollup.stages[0]?.op, "rollup");
+  if (spacedRollup.stages[0]?.op === "rollup") {
+    assert.deepEqual(
+      spacedRollup.stages[0].spec.columns.map((c) => c.name),
+      ["Name", "GB", "Size MB"],
+    );
+  }
+  assert.deepEqual(spacedRollup.stages[1], { op: "sort", key: "GB", desc: true });
+  assert.equal(
+    plan(
+      "gci -Directory | % { $s = (gci $_.FullName -r -File | measure Length -Sum).Sum; [PSCustomObject]@{ 'GB\" = $s } }",
+    ),
+    null,
+  );
 });
 test("unknown syntax, side effects and file redirects always go to the real shell", () => {
   for (const cmd of [
@@ -173,6 +191,55 @@ function toggle(t: test.TestContext, key: string, value: string | undefined) {
     else process.env[key] = original;
   });
 }
+function hasBinary(name: string) {
+  try {
+    execFileSync(name, ["--version"], { stdio: "ignore" });
+    return true;
+  } catch {
+    return false;
+  }
+}
+test("Windows listings match the real tools for SYSTEM-only files", { skip: !win }, async (t) => {
+  const cwd = await mkdtemp(join(tmpdir(), "pi-system-"));
+  t.after(() => rm(cwd, { recursive: true, force: true }));
+  for (const [name, flags] of [
+    ["system.txt", ["+S", "-A"]],
+    ["system-archive.txt", ["+S", "+A"]],
+    ["hidden.txt", ["+S", "+H"]],
+    ["visible.txt", []],
+  ] as const) {
+    await writeFile(join(cwd, name), name);
+    if (flags.length) execFileSync("attrib.exe", [...flags, join(cwd, name)]);
+  }
+  await mkdir(join(cwd, "system-dir"));
+  execFileSync("attrib.exe", ["+S", join(cwd, "system-dir")]);
+  const fs = new FsRuntime();
+  t.after(() => fs.dispose());
+  const ctx = { fs: () => fs, outputDirectory: cwd, allocLogId: () => 1, retainLog: () => {} };
+  const lines = (s: string) => s.trimEnd().split(/\r?\n/).sort();
+  for (const [cmd, system, hidden, directory, binary] of [
+    ["gci -r -File | select -ExpandProperty FullName", true, false, false],
+    ["rg --files", true, false, false, "rg"],
+    ["fd -t f", true, false, false, "fd"],
+    ["cmd /c dir /s /b", false, false, false],
+    ["cmd /c dir /s /b /a-d", true, true, false],
+    ["cmd /c dir /s /b /ad", false, false, true],
+  ] as const) {
+    await t.test(cmd, { skip: binary && !hasBinary(binary) }, async () => {
+      const expected = execFileSync(shellPath(), ["-NoProfile", "-NonInteractive", "-Command", cmd], {
+        cwd, encoding: "utf8",
+      });
+      const actual = await tryExecuteFastPath(cmd, cwd, ctx);
+      assert.equal(actual?.exit_code, 0);
+      assert.deepEqual(lines(actual.output), lines(expected));
+      const names = lines(actual.output).map((path) => basename(path));
+      assert.equal(names.includes("system.txt"), system);
+      assert.equal(names.includes("system-archive.txt"), system);
+      assert.equal(names.includes("hidden.txt"), hidden);
+      assert.equal(names.includes("system-dir"), directory);
+    });
+  }
+});
 test("runtime compares native output and exit codes to a clean real shell on the same files", async (t) => {
   const cwd = await fixture(t);
   toggle(t, "PI_PRIME_FAST_PATH", undefined);
@@ -208,6 +275,7 @@ test("runtime compares native output and exit codes to a clean real shell on the
         "gci -File | measure Length -Sum -Maximum",
         "gci -Force -File | group Extension -NoElement | sort Count -desc | select -First 2 Count,Name",
         "gci -Directory | % { $n=(gci $_.FullName -r -File -Force | measure Length -Sum).Sum; [pscustomobject]@{Name=$_.Name;Size=$n} } | sort Size -desc | select -ExpandProperty Name",
+        "gci -Directory | % { $s = (gci $_.FullName -r -File -Force -ea 0 | measure Length -Sum).Sum; [PSCustomObject]@{ Name = $_.Name; GB = [math]::Round($s/1GB, 2); Bytes = $s } } | Sort-Object Bytes -Descending",
         "gci -File -r -Filter '*.ts' | sls -Pattern needle | select -ExpandProperty Line",
         "gci -r -File | sort Length -desc | select -First 4 | ? Extension -eq '.ts' | sls needle | select -ExpandProperty Line",
         "@(gci -r -File | measure Length -Sum).Count",
@@ -243,17 +311,9 @@ test("runtime compares native output and exit codes to a clean real shell on the
       "grep -r -l absent .",
       "find src -maxdepth 1 -ls",
     );
-  const hasBinary = (name: string) => {
-    try {
-      execFileSync(name, ["--version"], { stdio: "ignore" });
-      return true;
-    } catch {
-      return false;
-    }
-  };
   if (hasBinary("rg"))
     cmds.push("rg --files -g '*.ts' | sort", "rg -n -F needle alpha.ts", "rg absent alpha.ts");
-  if (hasBinary("fd")) cmds.push("fd -t f -e ts | sort");
+  if (hasBinary("fd")) cmds.push("fd -t f -e ts | sort", "fd -a -t d");
   for (const cmd of cmds)
     await t.test(cmd, async () => {
       process.env.PI_PRIME_FAST_PATH = "0";
@@ -362,6 +422,11 @@ test(
   async (t) => {
     const cwd = await fixture(t);
     await writeFile(join(cwd, "中文.ts"), "before\nneedle one\nneedle two\nafter\n");
+    // GCI displays these siblings in culture order but descends in filesystem order.
+    for (const name of ["sub_a", "sub.a"]) {
+      await mkdir(join(cwd, "src", name));
+      await writeFile(join(cwd, "src", name, "child.txt"), name);
+    }
     await writeFile(join(cwd, "src", "长".repeat(61) + ".ts"), "needle " + "中文 ".repeat(48) + "\n");
     await writeFile(join(cwd, "nine.bin"), "x".repeat(9));
     await writeFile(join(cwd, "eleven.bin"), "x".repeat(11));
@@ -383,6 +448,10 @@ test(
       retainLog: () => {},
     };
     const commands = [
+      "gci -r -File | select -ExpandProperty FullName",
+      "gci -r -File | select -Skip 2 -First 150000 -ExpandProperty FullName",
+      "gci -LiteralPath alpha.ts | select -ExpandProperty FullName",
+      "gci -LiteralPath alpha.ts,src | select -ExpandProperty FullName",
       "gci -Recurse -File | select FullName,Length",
       "gci -File | select FullName,Length",
       "gci -Force -File | select -Skip 1 -First 2 -Last 1 Name,Length",
@@ -498,6 +567,11 @@ test(
     );
     assert.equal((trees.at(-1) as { limit: number }).limit, 2);
     assert.equal((trees.at(-1) as { skip: number }).skip, 1);
+    for (const [first, cap] of [[150_000, 150_003], [2_000_000, 2_000_000]]) {
+      const cmd = `gci -r -File | select -Skip 3 -First ${first} -ExpandProperty FullName`;
+      assert.ok(await tryExecuteFastPath(cmd, cwd, ctx));
+      assert.equal((trees.at(-1) as { max_collect: number }).max_collect, cap);
+    }
   },
 );
 test("missing third-party binaries and custom ignore files leave the bridge lazy", async (t) => {

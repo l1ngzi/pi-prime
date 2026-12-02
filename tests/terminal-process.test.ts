@@ -54,6 +54,43 @@ test("Windows normal exit preserves descendants; explicit close owns the full tr
   }
 });
 
+test("Windows non-TTY job denies CREATE_BREAKAWAY_FROM_JOB while live", { skip: !windows }, async () => {
+  const runtime = new TerminalRuntime();
+  try {
+    const cmd = `
+Add-Type -TypeDefinition @"
+using System;
+using System.Runtime.InteropServices;
+public static class BreakawayProbe {
+  [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+  public struct STARTUPINFO { public int cb; public string r1, r2, r3; public int x, y, xs, ys, xc, yc, fa, fl; public short sw, r4; public IntPtr r5, si, so, se; }
+  [StructLayout(LayoutKind.Sequential)]
+  public struct PROCESS_INFORMATION { public IntPtr hP, hT; public int pid, tid; }
+  [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+  public static extern bool CreateProcessW(string app, string cmd, IntPtr pa, IntPtr ta, bool inh, uint flags, IntPtr env, string dir, ref STARTUPINFO si, out PROCESS_INFORMATION pi);
+  [DllImport("kernel32.dll")] public static extern bool TerminateProcess(IntPtr h, uint code);
+  [DllImport("kernel32.dll")] public static extern bool CloseHandle(IntPtr h);
+  public static int TryBreakaway() {
+    var si = new STARTUPINFO { cb = Marshal.SizeOf<STARTUPINFO>() };
+    PROCESS_INFORMATION pi;
+    bool ok = CreateProcessW(null, "cmd.exe /c exit 0", IntPtr.Zero, IntPtr.Zero, false, 0x01000000u, IntPtr.Zero, null, ref si, out pi);
+    if (!ok) return Marshal.GetLastWin32Error();
+    TerminateProcess(pi.hP, 1); CloseHandle(pi.hP); CloseHandle(pi.hT);
+    return 0;
+  }
+}
+"@
+[BreakawayProbe]::TryBreakaway()
+`;
+    const output = await runtime.exec({ cwd, cmd, tty: false, yield_time_ms: 15_000 });
+    assert.equal(output.exit_code, 0, output.output);
+    // ERROR_ACCESS_DENIED (5): kernel refuses CREATE_BREAKAWAY_FROM_JOB because JOB_OBJECT_LIMIT_BREAKAWAY_OK is not set while live.
+    assert.equal(output.output.trim(), "5", `expected ERROR_ACCESS_DENIED (5), got: ${output.output}`);
+  } finally {
+    await runtime.dispose();
+  }
+});
+
 test("Linux Ctrl+C, close and shutdown stop the live process group (pipe and TTY)", { skip: process.platform !== "linux" }, async () => {
   for (const tty of [false, true]) for (const action of ["interrupt", "close", "dispose"] as const) {
     const runtime = new TerminalRuntime();

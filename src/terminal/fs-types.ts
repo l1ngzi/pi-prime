@@ -11,12 +11,33 @@ export type Predicate =
   | { op: "kind"; value: string }
   | { op: "empty" };
 
+export interface SpillOptions {
+  log_path: string;
+  max_output_bytes: number;
+  max_log_bytes: number;
+  prefix?: string;
+  empty_rel?: string;
+  use_root_prefix?: boolean;
+  use_root_basename?: boolean;
+  sep: string;
+  dir_suffix?: string;
+  eol: string;
+}
+export interface SpillResult {
+  head_b64: string;
+  tail_b64: string;
+  omitted_bytes: number;
+  total_bytes: number;
+  log_written: boolean;
+  log_truncated: boolean;
+}
 export interface TreeQueryOptions {
   min_depth?: number;
   max_depth?: number;
   entry_kind?: string;
   skip_dotfiles?: boolean;
   skip_win_hidden?: boolean;
+  skip_win_system?: boolean;
   respect_gitignore?: boolean;
   require_git?: boolean;
   name_globs?: GlobFilter[];
@@ -34,7 +55,7 @@ export interface TreeQueryOptions {
   max_mtime_ms?: number;
   empty_only?: boolean;
   mode?: "entries" | "count" | "measure" | "group_ext";
-  sort_by?: "none" | "path" | "name" | "size" | "allocated" | "mtime";
+  sort_by?: "none" | "traversal" | "path" | "name" | "size" | "allocated" | "mtime";
   descending?: boolean;
   skip?: number;
   limit?: number;
@@ -47,6 +68,7 @@ export interface TreeQueryOptions {
   ignore_errors?: boolean;
   path_prefix?: string;
   reject_links?: boolean;
+  spill?: SpillOptions;
 }
 export interface TreeQueryEntry {
   rel_path: string;
@@ -87,6 +109,7 @@ export interface TreeQueryResult {
   measure: MeasureStats | null;
   groups: GroupRow[];
   truncated: boolean;
+  spill?: SpillResult;
 }
 export interface ShellGrepOptions {
   include_globs?: string[];
@@ -110,6 +133,7 @@ export interface ShellGrepOptions {
   ignore_errors?: boolean;
   binary_fallback?: boolean;
   require_utf8?: boolean;
+  decode_bom?: boolean;
   candidates?: TreeQueryOptions;
   reject_links?: boolean;
 }

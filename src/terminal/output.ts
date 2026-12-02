@@ -21,6 +21,17 @@ export const terminalOutputSchema = Type.Object({
 export const MAX_OUTPUT_BYTES = 1024 * 1024;
 const CR = Buffer.from("\r");
 
+export function utf8FloorBoundary(bytes: Uint8Array, limit: number): number {
+  const capped = Math.min(limit, bytes.length);
+  if (capped <= 0) return 0;
+  let lead = capped - 1;
+  const floor = Math.max(0, capped - 4);
+  while (lead > floor && (bytes[lead] & 0xc0) === 0x80) lead--;
+  const b = bytes[lead];
+  const width = b < 0x80 ? 1 : b >= 0xc2 && b <= 0xdf ? 2 : b >= 0xe0 && b <= 0xef ? 3 : b >= 0xf0 && b <= 0xf4 ? 4 : 0;
+  return width > 0 && lead + width > capped ? lead : capped;
+}
+
 function utf8(bytes: Buffer, trimStart: boolean, trimEnd: boolean): string {
   let start = 0;
   let end = bytes.length;

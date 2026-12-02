@@ -529,7 +529,7 @@ export class TerminalRuntime {
   private async finishLogs(): Promise<void> {
     for (const name of await readdir(this.outputDirectory)) {
       const path = join(this.outputDirectory, name);
-      if (/^\d+\.(?:log|ps1|sh)$/.test(name) && !this.retainedLogs.has(path)) await rm(path, { force: true });
+      if (/^(?:\d+\.(?:log|ps1|sh)|spill-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.log)$/i.test(name) && !this.retainedLogs.has(path)) await rm(path, { force: true });
     }
     if (this.retainedLogs.size) {
       const now = new Date();

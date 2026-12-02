@@ -152,7 +152,7 @@ function readGci(raw: string[], p: Platform, cwd: string, silent: boolean) {
 }
 
 function cmdListing(a: string[], where: boolean, p: Platform, cwd: string) {
-  const opts: TreeQueryOptions = { skip_win_hidden: !where, directory_order: true };
+  const opts: TreeQueryOptions = { skip_win_hidden: !where, skip_win_system: !where, directory_order: true };
   let pathsIn: string[] = [];
   if (where) {
     supported(a.length === 3 && /^\/r$/i.test(a[0]));
@@ -183,10 +183,12 @@ function cmdListing(a: string[], where: boolean, p: Platform, cwd: string) {
         case "/a-d":
           opts.entry_kind = "files";
           opts.skip_win_hidden = false;
+          opts.skip_win_system = false;
           break;
         case "/ad":
           opts.entry_kind = "dirs";
           opts.skip_win_hidden = false;
+          opts.skip_win_system = false;
           break;
         case "/on":
           opts.sort_directory_names = true;
@@ -211,6 +213,7 @@ function find(a: string[], p: Platform, cwd: string) {
   }
   const e = findExpression(a.slice(i), p);
   const opts: TreeQueryOptions = {
+    sort_by: "traversal",
     min_depth: e.min ?? 0,
     max_depth: e.max,
     predicate: e.predicate,
@@ -327,6 +330,7 @@ function grep(cmd: string, a: string[], p: Platform, cwd: string) {
     literal: cmd === "fgrep",
     require_utf8: true,
     binary_fallback: !rg,
+    decode_bom: rg,
   };
   let recurse = rg,
     pattern: string | undefined,

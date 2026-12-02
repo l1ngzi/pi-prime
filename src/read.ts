@@ -8,6 +8,12 @@ import { hasUtf16Bom } from "./file-contract.ts";
 const resizeOmission = "[Image omitted: could not be resized below the inline image size limit.]";
 const decodeOmission = "[Image omitted: file could not be decoded or processed as a valid image.]";
 
+function assertPositiveInt(value: number | undefined, name: string): void {
+	if (value !== undefined && (!Number.isSafeInteger(value) || value < 1)) {
+		throw new Error(`${name} must be an integer >= 1 (got ${value}).`);
+	}
+}
+
 export default function read(pi: ExtensionAPI): void {
 	const builtin = createReadToolDefinition(process.cwd());
 	pi.registerTool({
@@ -19,6 +25,8 @@ export default function read(pi: ExtensionAPI): void {
 			limit: Type.Optional(Type.Integer({ minimum: 1, description: "Maximum number of lines to read." })),
 		}),
 		async execute(id, args, signal, onUpdate, ctx) {
+			assertPositiveInt(args.offset, "offset");
+			assertPositiveInt(args.limit, "limit");
 			let bytes = 0, newlines = 0, last = -1, isTextFile = false;
 			let imageBytes = 0;
 			let hasUnscannedLines = false;

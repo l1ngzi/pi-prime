@@ -23,7 +23,7 @@ pub struct DirEntryInfo {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub attributes: Option<u32>,
     #[cfg(unix)]
-    link_target_dir: Option<bool>,
+    pub(super) link_target_dir: Option<bool>,
     pub logical_size: u64,
     pub allocated_size: u64,
     pub mtime_ns: i128,
@@ -59,6 +59,16 @@ mod wire_name {
 }
 
 impl DirEntryInfo {
+    pub fn is_system(&self) -> bool {
+        #[cfg(windows)]
+        {
+            self.attributes.unwrap_or(0) & winapi::um::winnt::FILE_ATTRIBUTE_SYSTEM != 0
+        }
+        #[cfg(not(windows))]
+        {
+            false
+        }
+    }
     pub fn traversable(&self) -> bool {
         self.is_dir && !self.is_symlink && !self.is_reparse_point
     }
@@ -90,9 +100,276 @@ pub fn open_file(path: &Path) -> io::Result<fs::File> {
     #[cfg(windows)]
     {
         use std::os::windows::fs::OpenOptionsExt;
-        options.custom_flags(winapi::um::winbase::FILE_FLAG_OPEN_REPARSE_POINT);
+        options.custom_flags(
+            winapi::um::winbase::FILE_FLAG_OPEN_REPARSE_POINT
+                | winapi::um::winbase::FILE_FLAG_SEQUENTIAL_SCAN,
+        );
     }
     options.open(path)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StorageKind {
+    Ssd,
+    Hdd,
+    Network,
+}
+
+static STORAGE_CACHE: std::sync::OnceLock<
+    std::sync::Mutex<std::collections::HashMap<String, StorageKind>>,
+> = std::sync::OnceLock::new();
+
+pub fn storage_kind(path: &Path) -> StorageKind {
+    #[cfg(windows)]
+    {
+        detect_windows_storage(path)
+    }
+    #[cfg(target_os = "linux")]
+    {
+        detect_linux_storage(path)
+    }
+    #[cfg(target_os = "macos")]
+    {
+        detect_macos_storage(path)
+    }
+    #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
+    {
+        let _ = path;
+        StorageKind::Ssd
+    }
+}
+
+#[cfg(windows)]
+fn detect_windows_storage(path: &Path) -> StorageKind {
+    use std::ffi::OsStr;
+    use std::os::windows::ffi::{OsStrExt, OsStringExt};
+    use std::ptr::null_mut;
+    use winapi::um::{
+        fileapi::{
+            CreateFileW, GetDriveTypeW, GetVolumeNameForVolumeMountPointW, GetVolumePathNameW,
+            OPEN_EXISTING,
+        },
+        handleapi::{CloseHandle, INVALID_HANDLE_VALUE},
+        ioapiset::DeviceIoControl,
+        winbase::{DRIVE_CDROM, DRIVE_REMOTE, DRIVE_REMOVABLE},
+        winioctl::{
+            IOCTL_STORAGE_QUERY_PROPERTY, PropertyStandardQuery, STORAGE_PROPERTY_QUERY,
+            StorageDeviceSeekPenaltyProperty,
+        },
+        winnt::{FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE},
+    };
+    #[repr(C)]
+    struct DeviceSeekPenaltyDescriptor {
+        version: u32,
+        size: u32,
+        incurs_seek_penalty: u8,
+    }
+
+    let raw = path.to_string_lossy();
+    let raw_bytes = raw.as_bytes();
+    if (raw_bytes.starts_with(br"\\")
+        && !raw_bytes.starts_with(br"\\?\")
+        && !raw_bytes.starts_with(br"\\.\"))
+        || raw_bytes
+            .get(..8)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(br"\\?\UNC\"))
+    {
+        return StorageKind::Network;
+    }
+
+    let abs = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+    let wide: Vec<u16> = OsStr::new(&abs).encode_wide().chain(Some(0)).collect();
+    let mut vol = vec![0u16; wide.len().max(260) + 1];
+    let vol_root =
+        if unsafe { GetVolumePathNameW(wide.as_ptr(), vol.as_mut_ptr(), vol.len() as u32) != 0 } {
+            let len = vol.iter().position(|&c| c == 0).unwrap_or(vol.len());
+            OsString::from_wide(&vol[..len])
+                .to_string_lossy()
+                .into_owned()
+        } else {
+            let s = abs.to_string_lossy();
+            let trimmed = s.strip_prefix(r"\\?\").unwrap_or(&s);
+            let bytes = trimmed.as_bytes();
+            if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+                format!("{}:\\", bytes[0] as char)
+            } else {
+                return StorageKind::Ssd;
+            }
+        };
+
+    let key = vol_root.to_lowercase();
+    let cache = STORAGE_CACHE.get_or_init(Default::default);
+    if let Some(&kind) = cache.lock().unwrap().get(&key) {
+        return kind;
+    }
+
+    let kind = (|| {
+        let vol_wide: Vec<u16> = OsStr::new(&vol_root).encode_wide().chain(Some(0)).collect();
+        let drive_type = unsafe { GetDriveTypeW(vol_wide.as_ptr()) };
+        if drive_type == DRIVE_REMOTE {
+            return StorageKind::Network;
+        }
+        if drive_type == DRIVE_CDROM {
+            return StorageKind::Hdd;
+        }
+        let device: Option<Vec<u16>> = {
+            let b = vol_root.as_bytes();
+            if b.len() == 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && b[2] == b'\\' {
+                Some(
+                    OsStr::new(&format!(r"\\.\{}:", b[0] as char))
+                        .encode_wide()
+                        .chain(Some(0))
+                        .collect(),
+                )
+            } else {
+                let mut guid = [0u16; 64];
+                if unsafe {
+                    GetVolumeNameForVolumeMountPointW(
+                        vol_wide.as_ptr(),
+                        guid.as_mut_ptr(),
+                        guid.len() as u32,
+                    ) != 0
+                } {
+                    let mut len = guid.iter().position(|&c| c == 0).unwrap_or(guid.len());
+                    if len > 0 && guid[len - 1] == b'\\' as u16 {
+                        len -= 1;
+                    }
+                    let mut out = guid[..len].to_vec();
+                    out.push(0);
+                    Some(out)
+                } else {
+                    None
+                }
+            }
+        };
+        if let Some(dev) = device {
+            let handle = unsafe {
+                CreateFileW(
+                    dev.as_ptr(),
+                    0,
+                    FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                    null_mut(),
+                    OPEN_EXISTING,
+                    0,
+                    null_mut(),
+                )
+            };
+            if handle != INVALID_HANDLE_VALUE {
+                let query = STORAGE_PROPERTY_QUERY {
+                    PropertyId: StorageDeviceSeekPenaltyProperty,
+                    QueryType: PropertyStandardQuery,
+                    AdditionalParameters: [0],
+                };
+                let mut desc = DeviceSeekPenaltyDescriptor {
+                    version: 0,
+                    size: 0,
+                    incurs_seek_penalty: 0,
+                };
+                let mut returned = 0u32;
+                let ok = unsafe {
+                    DeviceIoControl(
+                        handle,
+                        IOCTL_STORAGE_QUERY_PROPERTY,
+                        (&query as *const STORAGE_PROPERTY_QUERY).cast_mut().cast(),
+                        std::mem::size_of::<STORAGE_PROPERTY_QUERY>() as u32,
+                        (&mut desc as *mut DeviceSeekPenaltyDescriptor).cast(),
+                        std::mem::size_of::<DeviceSeekPenaltyDescriptor>() as u32,
+                        &mut returned,
+                        null_mut(),
+                    ) != 0
+                };
+                unsafe {
+                    CloseHandle(handle);
+                }
+                if ok && returned as usize >= std::mem::size_of::<DeviceSeekPenaltyDescriptor>() {
+                    return if desc.incurs_seek_penalty != 0 {
+                        StorageKind::Hdd
+                    } else {
+                        StorageKind::Ssd
+                    };
+                }
+            }
+        }
+        if drive_type == DRIVE_REMOVABLE {
+            StorageKind::Hdd
+        } else {
+            StorageKind::Ssd
+        }
+    })();
+
+    cache.lock().unwrap().insert(key, kind);
+    kind
+}
+
+#[cfg(target_os = "linux")]
+fn detect_linux_storage(path: &Path) -> StorageKind {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::MetadataExt;
+
+    let probe = if path.exists() {
+        path
+    } else {
+        path.parent().unwrap_or(path)
+    };
+    if let Ok(c_path) = CString::new(probe.as_os_str().as_bytes()) {
+        let mut st: libc::statfs = unsafe { std::mem::zeroed() };
+        if unsafe { libc::statfs(c_path.as_ptr(), &mut st) } == 0 {
+            let magic = st.f_type as u64;
+            if matches!(
+                magic,
+                0x6969 | 0x517B | 0xFF534D42 | 0xFE534D42 | 0x01021997
+            ) {
+                return StorageKind::Network;
+            }
+        }
+    }
+    let Ok(meta) = fs::metadata(probe) else {
+        return StorageKind::Ssd;
+    };
+    let dev = meta.dev();
+    let major = ((dev >> 8) & 0x0fff) | ((dev >> 32) & !0x0fff);
+    let minor = (dev & 0x00ff) | ((dev >> 12) & !0x00ff);
+    let key = format!("{major}:{minor}");
+    let cache = STORAGE_CACHE.get_or_init(Default::default);
+    if let Some(&kind) = cache.lock().unwrap().get(&key) {
+        return kind;
+    }
+    let rotational = [
+        format!("/sys/dev/block/{major}:{minor}/queue/rotational"),
+        format!("/sys/dev/block/{major}:{minor}/../queue/rotational"),
+    ]
+    .into_iter()
+    .find_map(|p| fs::read_to_string(p).ok());
+    let kind = if rotational.as_deref().map(str::trim) == Some("1") {
+        StorageKind::Hdd
+    } else {
+        StorageKind::Ssd
+    };
+    cache.lock().unwrap().insert(key, kind);
+    kind
+}
+
+#[cfg(target_os = "macos")]
+fn detect_macos_storage(path: &Path) -> StorageKind {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+
+    let probe = if path.exists() {
+        path
+    } else {
+        path.parent().unwrap_or(path)
+    };
+    let Ok(c_path) = CString::new(probe.as_os_str().as_bytes()) else {
+        return StorageKind::Ssd;
+    };
+    let mut st: libc::statfs = unsafe { std::mem::zeroed() };
+    if unsafe { libc::statfs(c_path.as_ptr(), &mut st) } == 0
+        && (st.f_flags & libc::MNT_LOCAL as u32) == 0
+    {
+        return StorageKind::Network;
+    }
+    StorageKind::Ssd
 }
 
 #[cfg(unix)]
@@ -159,7 +436,9 @@ pub fn scan_dir_entries(dir: &Path, need_metadata: bool) -> io::Result<Vec<DirEn
 }
 
 #[cfg(windows)]
-pub use windows::{entry_info, long_path, mtime_ns, ps_sort_key, scan_dir_entries, shell_culture};
+pub use windows::{
+    entry_info, long_path, mtime_ns, ps_sort_key, scan_dir_entries, shell_culture, wide_path,
+};
 
 #[cfg(unix)]
 pub fn long_path(path: &Path) -> std::path::PathBuf {
@@ -282,6 +561,10 @@ mod windows {
         unix_ns(meta.last_write_time().into())
     }
 
+    pub fn wide_path(path: &Path) -> io::Result<Vec<u16>> {
+        wide(path)
+    }
+
     fn wide(path: &Path) -> io::Result<Vec<u16>> {
         let absolute = std::path::absolute(path)?;
         let mut units: Vec<_> = absolute.as_os_str().encode_wide().collect();
@@ -385,8 +668,7 @@ mod windows {
         let mut entry = DirEntryInfo {
             name: path.file_name().unwrap_or_default().into(),
             attributes: Some(meta.file_attributes()),
-            is_hidden: meta.file_attributes() & (FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM)
-                != 0,
+            is_hidden: meta.file_attributes() & FILE_ATTRIBUTE_HIDDEN != 0,
             is_dir: meta.file_attributes() & FILE_ATTRIBUTE_DIRECTORY != 0,
             is_file: meta.is_file(),
             is_symlink: meta.is_symlink(),
@@ -517,7 +799,7 @@ mod windows {
                     is_file: !is_dir,
                     is_symlink: reparse && matches!(word(64), 0xA000000C | 0xA0000003),
                     is_reparse_point: reparse,
-                    is_hidden: attr & (FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM) != 0,
+                    is_hidden: attr & FILE_ATTRIBUTE_HIDDEN != 0,
                     logical_size: quad(40).max(0) as u64,
                     allocated_size: quad(48).max(0) as u64,
                     mtime_ns: unix_ns(quad(24).into()),
@@ -615,9 +897,7 @@ mod windows {
                 let meta = entry.metadata()?;
                 Ok(DirEntryInfo {
                     attributes: Some(meta.file_attributes()),
-                    is_hidden: meta.file_attributes()
-                        & (FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM)
-                        != 0,
+                    is_hidden: meta.file_attributes() & FILE_ATTRIBUTE_HIDDEN != 0,
                     name: entry.file_name(),
                     is_dir: meta.is_dir(),
                     is_file: meta.is_file(),
@@ -740,6 +1020,26 @@ mod tests {
             info.allocated_size,
             fs::metadata(&path).unwrap().blocks() * 512
         );
+    }
+
+    #[test]
+    fn storage_kind_detects_local_and_network_paths() {
+        let root = Temp::new();
+        let first = storage_kind(&root.0);
+        assert_eq!(storage_kind(&root.0), first);
+        #[cfg(windows)]
+        {
+            assert_eq!(
+                storage_kind(Path::new(r"\\localhost\share")),
+                StorageKind::Network
+            );
+            assert_eq!(
+                storage_kind(Path::new(r"\\?\UNC\localhost\share")),
+                StorageKind::Network
+            );
+            // Must never panic when byte offset 8 falls inside a multi-byte UTF-8 character.
+            let _ = storage_kind(Path::new(r"C:\中文目录"));
+        }
     }
 
     #[cfg(windows)]

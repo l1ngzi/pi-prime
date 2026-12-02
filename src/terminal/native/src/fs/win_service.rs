@@ -358,12 +358,19 @@ struct Request {
 enum Operation {
     Ping,
     Stats,
-    #[serde(alias = "shell_du")]
+    #[serde(alias = "shell_du", alias = "shell_du_attrs")]
     Du {
         path: PathBuf,
         #[serde(flatten)]
         options: DuOptions,
     },
+    #[serde(rename = "query_tree")]
+    QueryTreeLegacy {
+        path: PathBuf,
+        #[serde(flatten)]
+        options: TreeQueryOptions,
+    },
+    #[serde(rename = "query_tree_attrs")]
     QueryTree {
         path: PathBuf,
         #[serde(flatten)]
@@ -423,7 +430,7 @@ pub(super) fn check_client_access(
     if !AS_CLIENT.get() {
         return Ok(());
     }
-    let name = wide(path);
+    let name = super::platform::wide_path(path)?;
     let handle = owned(unsafe {
         CreateFileW(
             name.as_ptr(),
@@ -539,7 +546,48 @@ fn handle(client: &Connection, manager: &NtfsVolumeManager, stop: &AtomicBool) -
                     });
                 answer(&mut writer, id, result)?;
             }
+            Operation::QueryTreeLegacy { path, mut options } => {
+                // Pre-0.1.8 clients expect `skip_win_hidden` to hide both HIDDEN and SYSTEM.
+                if options.skip_win_hidden {
+                    options.skip_win_system = true;
+                }
+                if options.spill.is_some() {
+                    answer(
+                        &mut writer,
+                        id,
+                        Err::<Option<TreeQueryResult>, _>(anyhow::anyhow!(
+                            "Spill output is not permitted on the read-only service"
+                        )),
+                    )?;
+                    client.busy.store(false, Ordering::Relaxed);
+                    continue;
+                }
+                let result = manager.query(&path, cancel, |g| {
+                    client.as_caller(|| g.query_tree(&path, &options, cancel))
+                });
+                answer(
+                    &mut writer,
+                    id,
+                    result.map(|r| {
+                        r.map(|mut r| {
+                            r.backend = "mft_service".into();
+                            r
+                        })
+                    }),
+                )?;
+            }
             Operation::QueryTree { path, options } => {
+                if options.spill.is_some() {
+                    answer(
+                        &mut writer,
+                        id,
+                        Err::<Option<TreeQueryResult>, _>(anyhow::anyhow!(
+                            "Spill output is not permitted on the read-only service"
+                        )),
+                    )?;
+                    client.busy.store(false, Ordering::Relaxed);
+                    continue;
+                }
                 let result = manager.query(&path, cancel, |g| {
                     client.as_caller(|| g.query_tree(&path, &options, cancel))
                 });
@@ -836,7 +884,8 @@ pub(super) fn query_tree(
     cancel: &AtomicBool,
 ) -> Result<Option<TreeQueryResult>> {
     let mut request = serde_json::to_value(opts)?;
-    request["op"] = json!("query_tree");
+    // An older service would silently fold SYSTEM into HIDDEN, even on returned entries.
+    request["op"] = json!("query_tree_attrs");
     request["path"] = json!(path);
     if let Some(result) = remote(request, cancel)? {
         return Ok(Some(result));
@@ -854,7 +903,11 @@ pub(super) fn query_tree(
 pub(super) fn du(path: &Path, opts: &DuOptions, cancel: &AtomicBool) -> Result<Option<Du>> {
     let mut request = serde_json::to_value(opts)?;
     // Older v1 services ignore unknown option fields. A distinct verb makes those services decline.
-    request["op"] = json!("shell_du");
+    request["op"] = json!(if opts.skip_hidden || opts.skip_root_hidden == Some(true) {
+        "shell_du_attrs"
+    } else {
+        "shell_du"
+    });
     request["path"] = json!(path);
     if let Some(result) = remote(request, cancel)? {
         return Ok(Some(result));

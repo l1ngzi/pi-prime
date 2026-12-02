@@ -1,10 +1,11 @@
 import assert from "node:assert/strict";
-import fs, { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import fs, { link, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { createWriteToolDefinition, type ExtensionAPI, type ExtensionToolContext, type ToolDefinition } from "@earendil-works/pi-coding-agent";
+import { mutateFile } from "../src/file-contract.ts";
 import edit, { type Edit } from "../src/edit.ts";
 import read from "../src/read.ts";
 
@@ -146,6 +147,60 @@ test("same-file calls share the built-in write queue and observe cancellation be
 	assert.equal(await f.read(), "updated c");
 	await assert.rejects(f.run([{ oldText: "updated", newText: "lost" }], AbortSignal.abort()), /aborted/);
 	assert.equal(await f.read(), "updated c");
+});
+
+test("concurrent edits across hardlinks serialize via file identity", async t => {
+	const initial = Array.from({ length: 16 }, (_, i) => `slot-${i}=old`).join("\n") + "\n";
+	const f = await fixture(t, initial);
+	const hardlink = join(f.ctx.cwd, "alias.txt");
+	await link(f.path, hardlink);
+	await Promise.all(
+		Array.from({ length: 16 }, (_, i) =>
+			tool.execute(
+				`hardlink-${i}`,
+				{ path: i % 2 === 0 ? f.path : hardlink, edits: [{ oldText: `slot-${i}=old`, newText: `slot-${i}=new` }] },
+				undefined,
+				undefined,
+				f.ctx,
+			),
+		),
+	);
+	const expected = Array.from({ length: 16 }, (_, i) => `slot-${i}=new`).join("\n") + "\n";
+	assert.equal(await f.read(), expected);
+	assert.equal(await readFile(hardlink, "utf8"), expected);
+
+	// Strict FIFO ordering across mixed hardlink aliases (A1 -> A2 -> B3, never A1 -> B3 -> A2).
+	const order: string[] = [];
+	let releaseA1!: () => void;
+	const holdA1 = new Promise<void>(resolve => { releaseA1 = resolve; });
+	const p1 = mutateFile(f.path, async () => { order.push("A1"); await holdA1; });
+	const p2 = mutateFile(f.path, async () => { order.push("A2"); });
+	const p3 = mutateFile(hardlink, async () => { order.push("B3"); });
+	await new Promise(resolve => setTimeout(resolve, 25));
+	releaseA1();
+	await Promise.all([p1, p2, p3]);
+	assert.deepEqual(order, ["A1", "A2", "B3"]);
+
+	// First creation through a directory link/junction serializes with the real directory path.
+	const realDir = join(f.ctx.cwd, "real-dir");
+	const linkDir = join(f.ctx.cwd, "link-dir");
+	await mkdir(realDir);
+	await symlink(realDir, linkDir, process.platform === "win32" ? "junction" : "dir");
+	const createOrder: string[] = [];
+	let releaseFirst!: () => void;
+	const holdFirst = new Promise<void>(resolve => { releaseFirst = resolve; });
+	const c1 = mutateFile(join(linkDir, "fresh.txt"), async () => {
+		createOrder.push("start-link");
+		await holdFirst;
+		createOrder.push("end-link");
+	});
+	const c2 = mutateFile(join(realDir, "fresh.txt"), async () => {
+		createOrder.push("real");
+	});
+	await new Promise(resolve => setTimeout(resolve, 25));
+	releaseFirst();
+	await Promise.all([c1, c2]);
+	assert.deepEqual(createOrder, ["start-link", "end-link", "real"]);
 });
 
 test("a partial write failure reports uncertain file state instead of promising no changes", async t => {

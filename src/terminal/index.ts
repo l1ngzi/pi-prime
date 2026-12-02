@@ -26,6 +26,18 @@ const closeNotes = {
   unconfirmed: "The handle closed. Process termination could not be confirmed by the native bridge.",
 } as const;
 
+function assertInt(value: number | undefined, name: string, min: number): void {
+  if (value !== undefined && (!Number.isSafeInteger(value) || value < min)) {
+    throw new Error(`${name} must be an integer >= ${min} (got ${value}).`);
+  }
+}
+
+function assertRequiredInt(value: number | undefined, name: string, min: number): void {
+  if (value === undefined || !Number.isSafeInteger(value) || value < min) {
+    throw new Error(`${name} must be an integer >= ${min} (got ${value}).`);
+  }
+}
+
 
 function result(output: TerminalOutput) {
   let status = output.session_id !== undefined
@@ -129,6 +141,8 @@ export default function betterTerminal(pi: ExtensionAPI): void {
     outputSchema: terminalOutputSchema,
     executionMode: "parallel",
     async execute(_id, params, signal, onUpdate, ctx) {
+      assertInt(params.yield_time_ms, "yield_time_ms", 0);
+      assertInt(params.max_output_tokens, "max_output_tokens", 0);
       const active = await get();
       const output = await explainEarlyCancel(active.exec({
         ...params,
@@ -166,6 +180,9 @@ export default function betterTerminal(pi: ExtensionAPI): void {
     outputSchema: terminalOutputSchema,
     executionMode: "parallel",
     async execute(_id, params, signal, onUpdate) {
+      assertRequiredInt(params.session_id, "session_id", 1);
+      assertInt(params.yield_time_ms, "yield_time_ms", 0);
+      assertInt(params.max_output_tokens, "max_output_tokens", 0);
       const active = await get();
       const output = await explainEarlyCancel(active.write({ ...params, signal, update: onUpdate ? output => onUpdate(result(output)) : undefined }),
         signal, `Cancelled before reaching session ${params.session_id}; no input was sent.`);
@@ -193,6 +210,7 @@ export default function betterTerminal(pi: ExtensionAPI): void {
     }),
     executionMode: "parallel",
     async execute(_id, { action = "list", session_id }) {
+      assertInt(session_id, "session_id", 1);
       if (action === "close" && session_id === undefined) throw new Error("action=close requires session_id. Use action=list to find it.");
       if (action === "list" && session_id !== undefined) throw new Error("Use action=close with session_id to close a session, or action=list without an ID to list sessions.");
       const active = await get();

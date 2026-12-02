@@ -161,11 +161,13 @@ export function folderRollup(block: string, p: Platform): Rollup {
     .filter(Boolean);
   let computed = false;
   const cols = entries.map((entry) => {
-    const pair = /^['"]?([A-Za-z][\w ]*)['"]?\s*=\s*([\s\S]+)$/.exec(entry);
+    const pair = /^(?:(['"])([A-Za-z][\w .-]*)\1|([A-Za-z]\w*))\s*=\s*([\s\S]+)$/.exec(entry);
     supported(pair);
-    const proj = /^\$(?:_|PSItem)\.(FullName|Name)$/i.exec(pair[2]);
-    if (proj) return { name: pair[1], field: property(proj[1]) };
-    let expr = pair[2];
+    const label = pair[2] ?? pair[3];
+    const rhs = pair[4].trim();
+    const proj = /^\$(?:_|PSItem)\.(FullName|Name)$/i.exec(rhs);
+    if (proj) return { name: label, field: property(proj[1]) };
+    let expr = rhs;
     let operand = variable;
     if (!operand) {
       const inner = /\(\s*(?:gci|get-childitem|dir|ls)\b.*?\)\.Sum/is.exec(expr);
@@ -177,7 +179,7 @@ export function folderRollup(block: string, p: Platform): Rollup {
       expr = expr.replace(inner[0], operand);
     }
     computed = true;
-    return calculated(pair[1], expr, operand);
+    return calculated(label, expr, operand);
   });
   supported(computed && source);
   return { columns: cols, ...source };

@@ -45,10 +45,10 @@ impl JobObject {
         }
         let handle = unsafe { OwnedHandle::from_raw_handle(handle.cast()) };
 
-        Self::set_limit_flags(
-            &handle,
-            JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_BREAKAWAY_OK,
-        )?;
+        // Do not allow CREATE_BREAKAWAY_FROM_JOB while the session is active so descendants
+        // cannot escape termination on close() or interrupt=true. Breakaway/survival is enabled
+        // only by preserve_descendants() after a natural root exit.
+        Self::set_limit_flags(&handle, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE)?;
 
         Ok(Self {
             handle,

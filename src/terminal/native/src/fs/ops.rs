@@ -12,7 +12,7 @@ use regex::bytes::{Regex, RegexBuilder};
 use serde::{Deserialize, Serialize};
 use std::cmp::{Ordering, Reverse};
 use std::collections::{BinaryHeap, HashSet};
-use std::fs::{self, File};
+use std::fs;
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::Path;
 use std::sync::{Mutex, atomic::AtomicBool};
@@ -311,7 +311,7 @@ struct FileSearch<'a> {
 // Check cancellation between buffer fills even in newline-free files. When
 // revisiting context only the printable prefix of each line needs storage.
 pub(super) fn read_line(
-    reader: &mut BufReader<File>,
+    reader: &mut impl BufRead,
     line: &mut Vec<u8>,
     keep: usize,
     cancel: &AtomicBool,
@@ -808,6 +808,7 @@ pub fn du(
         top: Default::default(),
     };
     let totals = if info.traversable() {
+        let _walk_guard = super::tree::DiskWalkGuard::enter();
         pool.install(|| walk.visit(&absolute, &info, 0, &[]))?
     } else {
         Totals::entry(&info)
