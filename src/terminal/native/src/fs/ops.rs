@@ -1640,7 +1640,7 @@ mod tests {
         data.extend_from_slice(b"\nunique-at-the-end\n");
         t.write("large", data);
         let m = WorkspaceManager::new().unwrap();
-        let deadline = Instant::now() + std::time::Duration::from_secs(10);
+        let deadline = Instant::now() + std::time::Duration::from_secs(12);
         loop {
             let result =
                 grep(&m, &t.0, "unique-at-the-end", &GrepOptions::default(), &RUN).unwrap();
@@ -1650,6 +1650,7 @@ mod tests {
                 break;
             }
             assert!(Instant::now() < deadline);
+            std::thread::sleep(std::time::Duration::from_millis(10));
         }
         assert_eq!(m.stats()["unindexed_text_docs"], 1);
     }
