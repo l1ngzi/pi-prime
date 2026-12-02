@@ -54,6 +54,9 @@ export interface ServiceStatus {
   pipe_error?: PipeErrorKind | null;
   supports_ensure?: boolean;
   managed?: boolean;
+  strict_acl?: boolean | null;
+  configured_strict_acl?: boolean | null;
+  live_strict_acl?: boolean | null;
   version: string | null;
   binary_version: string;
   elevated: boolean;
@@ -340,8 +343,19 @@ export function compareSemver(a: string, b: string): number | null {
   return 0;
 }
 
+export function isStrictAclRestartPending(status: ServiceStatus): boolean {
+  return Boolean(
+    status.reachable &&
+      status.version !== null &&
+      status.version === status.binary_version &&
+      status.configured_strict_acl === true &&
+      status.live_strict_acl !== true,
+  );
+}
+
 export function isServiceActive(status: ServiceStatus): boolean {
   if (!status.reachable || status.version === null) return false;
+  if (isStrictAclRestartPending(status)) return false;
   if (status.version === status.binary_version) return true;
   const cmp = compareSemver(status.version, status.binary_version);
   return cmp !== null && cmp >= 0;
@@ -419,6 +433,9 @@ export function formatServiceStatusSummary(
   }
   if (isServiceActive(status)) {
     return `pi-prime-fs-svc is active ($MFT + USN, v${status.version}).`;
+  }
+  if (isStrictAclRestartPending(status)) {
+    return `pi-prime-fs-svc requires a restart to apply configured --strict-acl policy (v${status.version}). Run /terminal fs install to restart.`;
   }
   if (isServiceOutdated(status)) {
     return `pi-prime-fs-svc is outdated (running v${status.version}, helper v${status.binary_version}). Run /terminal fs install to update.`;
@@ -557,7 +574,12 @@ export async function ensureMftService(
 
   // If the reachable service reports a non-semver version that differs from this helper,
   // do not overwrite it automatically; leave replacement to explicit /terminal fs install.
-  if (status.reachable && status.version && !isServiceOutdated(status)) {
+  if (
+    status.reachable &&
+    status.version &&
+    !isServiceOutdated(status) &&
+    !isStrictAclRestartPending(status)
+  ) {
     notify(
       `Windows NTFS $MFT service (pi-prime-fs-svc) is running custom version ${status.version} (helper v${status.binary_version}). Run /terminal fs install to replace it.`,
       "warning",

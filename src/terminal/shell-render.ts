@@ -6,10 +6,14 @@ import type { MeasureStats, ShellCulture, ShellGrepRow } from "./fs-types.ts";
 import type { Column, Stage } from "./shell-stages.ts";
 import { supported } from "./shell-lexer.ts";
 
-type Value = string | number | null;
+export type DirInfoValue = { kind: "dirinfo"; path: string };
+export type Value = string | number | boolean | Date | DirInfoValue | null;
+export function isDirInfo(v: Value | undefined): v is DirInfoValue {
+  return typeof v === "object" && v !== null && !(v instanceof Date) && v.kind === "dirinfo";
+}
 type ObjectRow = { kind: "object"; props: Record<string, Value>; doubles?: string[] };
 export type Row =
-  | { kind: "text"; value: string | number; double?: boolean }
+  | { kind: "text"; value: string | number | boolean; double?: boolean }
   | {
       kind: "entry";
       path: string;
@@ -37,7 +41,21 @@ export type Row =
       displayBefore?: string[];
       displayAfter?: string[];
     };
-export const scalar = (value: string | number): Row => ({ kind: "text", value });
+export const scalar = (value: string | number | boolean): Row => ({ kind: "text", value });
+
+export function entryMode(
+  r: Pick<Extract<Row, { kind: "entry" }>, "dir" | "link" | "attributes">,
+): string | undefined {
+  if (r.attributes === undefined) return undefined;
+  const attr = r.attributes;
+  return (
+    (r.link || attr & 1024 ? "l" : r.dir ? "d" : "-") +
+    (attr & 32 ? "a" : "-") +
+    (attr & 1 ? "r" : "-") +
+    (attr & 2 ? "h" : "-") +
+    (attr & 4 ? "s" : "-")
+  );
+}
 
 function measureProps(row: Extract<Row, { kind: "measure" }>): Record<string, Value> {
   const property = row.property ?? null;
@@ -64,9 +82,23 @@ export function field(row: Row, key: string): Value | undefined {
         case "Length":
           return row.dir ? null : row.length;
         case "DirectoryName":
-          return row.dir ? null : row.parent;
+          return row.dir ? null : row.parent || null;
+        case "Directory":
+          return row.dir ? null : row.parent ? { kind: "dirinfo", path: row.parent } : null;
+        case "Parent":
+          return row.dir
+            ? row.parent && row.parent !== row.path
+              ? { kind: "dirinfo", path: row.parent }
+              : null
+            : null;
         case "Extension":
           return row.extension;
+        case "BaseName":
+          return row.dir ? row.name : row.extension ? row.name.slice(0, -row.extension.length) : row.name;
+        case "PSIsContainer":
+          return row.dir;
+        case "LastWriteTime":
+          return new Date(row.mtime);
       }
       break;
     case "text":
@@ -122,7 +154,7 @@ export function project(row: Row, columns: Column[], measuredLength?: number | n
     if (c.divisor !== undefined) {
       // A directory has no Length property, but PowerShell's scalar .Length accessor returns 1.
       if (!fromSum && row.kind === "entry" && row.dir) value = 1;
-      if (typeof value === "string") return undefined;
+      if (value !== null && typeof value !== "number") return undefined;
       if (c.divisor !== null) {
         value = (value ?? 0) / c.divisor;
         double ||= !Number.isInteger(value);
@@ -253,8 +285,136 @@ function numberText(n: number, fixed: boolean, culture?: ShellCulture): string {
   return sign + whole + (fraction ? point + fraction : "");
 }
 
-function valueText(value: Value, double: boolean, table: boolean, culture?: ShellCulture): string {
-  if (typeof value !== "number") return value ?? "";
+export function formatDateTimePattern(
+  d: Date,
+  format: string,
+  culture: ShellCulture,
+): string | undefined {
+  let out = "";
+  for (let i = 0; i < format.length; ) {
+    const c = format[i];
+    if (c === "'" || c === '"') {
+      const q = c;
+      i++;
+      let closed = false;
+      while (i < format.length) {
+        if (format[i] === q) {
+          i++;
+          closed = true;
+          break;
+        }
+        out += format[i++];
+      }
+      if (!closed) return undefined;
+      continue;
+    }
+    if (c === "\\") {
+      if (i + 1 >= format.length) return undefined;
+      out += format[i + 1];
+      i += 2;
+      continue;
+    }
+    if (c === "%") return undefined;
+    if ((c >= "A" && c <= "Z") || (c >= "a" && c <= "z")) {
+      let end = i + 1;
+      while (end < format.length && format[end] === c) end++;
+      const n = end - i;
+      i = end;
+      switch (c) {
+        case "y":
+          if (n === 4) out += String(d.getFullYear()).padStart(4, "0");
+          else if (n === 2) out += String(d.getFullYear() % 100).padStart(2, "0");
+          else return undefined;
+          break;
+        case "M":
+          if (n === 1 || n === 2) out += String(d.getMonth() + 1).padStart(n, "0");
+          else return undefined;
+          break;
+        case "d":
+          if (n === 1 || n === 2) out += String(d.getDate()).padStart(n, "0");
+          else return undefined;
+          break;
+        case "H":
+          if (n === 1 || n === 2) out += String(d.getHours()).padStart(n, "0");
+          else return undefined;
+          break;
+        case "h":
+          if (n === 1 || n === 2) out += String(d.getHours() % 12 || 12).padStart(n, "0");
+          else return undefined;
+          break;
+        case "m":
+          if (n === 1 || n === 2) out += String(d.getMinutes()).padStart(n, "0");
+          else return undefined;
+          break;
+        case "s":
+          if (n === 1 || n === 2) out += String(d.getSeconds()).padStart(n, "0");
+          else return undefined;
+          break;
+        case "t":
+          if (n === 1 || n === 2) {
+            const period = d.getHours() < 12 ? culture.am : culture.pm;
+            out += n === 1 ? period.slice(0, 1) : period;
+          } else return undefined;
+          break;
+        default:
+          return undefined;
+      }
+      continue;
+    }
+    out += c;
+    i++;
+  }
+  return out;
+}
+
+const gregorianLocaleCache = new Map<string, boolean>();
+function isGregorianLocale(uiLocale: string): boolean {
+  let ok = gregorianLocaleCache.get(uiLocale);
+  if (ok !== undefined) return ok;
+  try {
+    const dtf = new Intl.DateTimeFormat(uiLocale, { year: "numeric" });
+    const opts = dtf.resolvedOptions();
+    ok =
+      opts.calendar === "gregory" &&
+      opts.numberingSystem === "latn" &&
+      dtf.format(new Date(2026, 5, 15)).includes("2026");
+  } catch {
+    ok = false;
+  }
+  gregorianLocaleCache.set(uiLocale, ok);
+  return ok;
+}
+
+export function formatDateValue(d: Date, culture?: ShellCulture): string | undefined {
+  if (!culture?.shortDate || !culture.longTime) return undefined;
+  if (culture.gregorian === false) return undefined;
+  const locale = culture.formatLocale ?? culture.uiLocale;
+  if (!locale) return undefined;
+  if (culture.gregorian === undefined) {
+    if (!isGregorianLocale(locale)) return undefined;
+  } else {
+    try {
+      if (new Intl.DateTimeFormat(locale).resolvedOptions().numberingSystem !== "latn") return undefined;
+    } catch {
+      return undefined;
+    }
+  }
+  const date = formatDateTimePattern(d, culture.shortDate, culture);
+  const time = formatDateTimePattern(d, culture.longTime, culture);
+  return date !== undefined && time !== undefined ? date + " " + time : undefined;
+}
+
+export function valueText(
+  value: Value,
+  double: boolean,
+  table: boolean,
+  culture?: ShellCulture,
+): string | undefined {
+  if (value === null) return "";
+  if (typeof value === "boolean") return value ? "True" : "False";
+  if (value instanceof Date) return formatDateValue(value, culture);
+  if (isDirInfo(value)) return value.path;
+  if (typeof value !== "number") return value;
   return double || !Number.isInteger(value) ? numberText(value, table, culture) : String(value);
 }
 
@@ -336,19 +496,21 @@ function propertyLines(
   format: Format | undefined,
   out: boolean,
   culture?: ShellCulture,
-): string[] {
+): string[] | undefined {
   const width = out ? 120 : 119; // Redirected ConsoleHost reserves its final screen cell.
   if (list) {
     const lines: string[] = [];
     for (const [index, row] of rows.entries()) {
       if (index) lines.push("");
       const keys = Object.keys(row.props);
+      if (!keys.length) return undefined;
       const labelWidth = Math.min(out ? Infinity : width - 4, Math.max(...keys.map(cells)));
       for (const key of keys) {
         const padding = Math.max(0, labelWidth - cells(key));
         const label = fit(key, labelWidth) + " ".repeat(padding) + " : ";
         let prefix = label;
         const value = valueText(row.props[key], row.doubles?.includes(key) ?? false, false, culture);
+        if (value === undefined) return undefined;
         for (const part of value.split(/\r?\n/))
           for (const s of wrap(part, out ? Infinity : Math.max(1, width - labelWidth - 3))) {
             lines.push(prefix + s);
@@ -359,11 +521,22 @@ function propertyLines(
     return lines;
   }
   const keys = Object.keys(rows[0].props);
-  const data = rows.map((row) =>
-    keys.map((k) => valueText(row.props[k] ?? null, row.doubles?.includes(k) ?? false, true, culture)),
-  );
-  const cols = keys.map((label) => ({ label, right: typeof rows[0].props[label] === "number" }));
-  return tableLines(cols, data, width, format?.hide);
+  if (!keys.length) return undefined;
+  const data: string[][] = [];
+  for (const row of rows) {
+    const cellsRow: string[] = [];
+    for (const k of keys) {
+      const text = valueText(row.props[k] ?? null, row.doubles?.includes(k) ?? false, true, culture);
+      if (text === undefined) return undefined;
+      cellsRow.push(text);
+    }
+    data.push(cellsRow);
+  }
+  const cols = keys.map((label) => ({
+    label,
+    right: typeof rows[0].props[label] === "number" || typeof rows[0].props[label] === "boolean",
+  }));
+  return tableLines(cols, data, width, format?.hide, Boolean(format?.wrap));
 }
 
 function matchLines(row: Extract<Row, { kind: "match" }>, cwd: string): string[] {
@@ -462,12 +635,7 @@ function entryLines(
     do {
       const r = rows[start++];
       const attr = r.attributes ?? (r.dir || r.link ? 0 : 32);
-      const mode =
-        (r.link || attr & 1024 ? "l" : r.dir ? "d" : "-") +
-        (attr & 32 ? "a" : "-") +
-        (attr & 1 ? "r" : "-") +
-        (attr & 2 ? "h" : "-") +
-        (attr & 4 ? "s" : "-");
+      const mode = entryMode({ dir: r.dir, link: r.link, attributes: attr })!;
       const size = r.dir ? "" : attr & 4096 ? "(" + r.length + ")" : String(r.length);
       data.push([
         mode,
@@ -493,20 +661,25 @@ export function renderFastObjects(
   let outStrings = 0;
   for (const s of stages) {
     if (s.op === "out") outStrings += Number(s.string);
-    else if (s.op === "format" && !format && !outStrings && !(s.list && (s.auto || s.hide))) format = s;
+    else if (s.op === "format" && !format && !outStrings && !(s.list && (s.auto || s.hide || s.wrap)))
+      format = s;
     else return undefined;
   }
   const suffix = EOL.repeat(outStrings);
   if (!rows.length) return suffix;
   const out = outStrings > 0;
-  let lines: string[];
+  let lines: string[] | undefined;
   if (format?.columns.length) {
     const objects: ObjectRow[] = [];
     for (const row of rows) {
       const columns =
-        format.list && row.kind === "entry" && row.dir
+        format.list && row.kind === "entry"
           ? format.columns.filter(
-              (c) => c.divisor !== undefined || (c.field !== "Length" && c.field !== "DirectoryName"),
+              (c) =>
+                c.divisor !== undefined ||
+                (row.dir
+                  ? c.field !== "Length" && c.field !== "DirectoryName" && c.field !== "Directory"
+                  : c.field !== "Parent"),
             )
           : format.columns;
       const obj = project(row, columns);
@@ -540,6 +713,7 @@ export function renderFastObjects(
         rows.map((r) => [String(r.count), r.name]),
         out ? 120 : 119,
         format?.hide,
+        Boolean(format?.wrap),
       );
     }
   } else if (rows.every((r) => r.kind === "match") && !format) {
@@ -549,8 +723,11 @@ export function renderFastObjects(
     if (process.platform !== "win32" && rows[0].attributes === undefined) return undefined;
     lines = entryLines(rows, format, out, culture);
   } else if (rows.every((r) => r.kind === "text") && !format) {
-    return rows.map((r) => valueText(r.value, r.double ?? false, false, culture) + EOL).join("") + suffix;
+    const rendered = rows.map((r) => valueText(r.value, r.double ?? false, false, culture));
+    if (rendered.some((s) => s === undefined)) return undefined;
+    return rendered.map((s) => s! + EOL).join("") + suffix;
   } else return undefined;
+  if (!lines) return undefined;
   return EOL + (lines.length ? lines.join(EOL) + EOL : "") + EOL + suffix;
 }
 
@@ -607,7 +784,7 @@ function Rows {
     switch($r.kind){
       text { if($r.double){[double]$r.value}else{$r.value} }
       entry { Get-Item -LiteralPath $r.path -Force }
-      object { foreach($p in $r.doubles){$r.props[$p]=[double]$r.props[$p]}; [pscustomobject]$r.props }
+      object { foreach($p in $r.doubles){$r.props[$p]=[double]$r.props[$p]}; foreach($p in $r.dates){if($null -ne $r.props[$p]){$r.props[$p]=[DateTimeOffset]::FromUnixTimeMilliseconds([int64]$r.props[$p]).LocalDateTime}}; foreach($p in $r.dirInfos){if($null -ne $r.props[$p]){$r.props[$p]=[System.IO.DirectoryInfo]::new([string]$r.props[$p])}}; [pscustomobject]$r.props }
       measure {
         if($r.line){ $m=[Microsoft.PowerShell.Commands.TextMeasureInfo]::new();$m.Lines=$r.stats.count }
         else {
@@ -652,12 +829,13 @@ function TestWhere($obj,$p){
     not {return !(TestWhere $obj $p.term)}
     kind {return [bool]$obj.PSIsContainer}
     range {
-      $v=if($p.field -eq 'mtime'){([DateTimeOffset]$obj.LastWriteTime).ToUnixTimeMilliseconds()}else{$obj.Length}
+      $v=if($p.field -eq 'mtime'){([DateTimeOffset]$obj.LastWriteTime).ToUnixTimeMilliseconds()}elseif($p.script){$obj.Length}else{$obj.PSObject.Properties['Length'].Value}
       return ($null -eq $p.min -or $v -ge $p.min) -and ($null -eq $p.max -or $v -le $p.max)
     }
     text {
       $v=$obj.($p.field);$pattern=$p.filter.pattern
-      $hit=if($p.regex){if($p.filter.case_sensitive){$v -cmatch $pattern}else{$v -imatch $pattern}}
+      $hit=if($null -ne $p.exact){if($p.filter.case_sensitive){$v -ceq $p.exact}else{$v -ieq $p.exact}}
+        elseif($p.regex){if($p.filter.case_sensitive){$v -cmatch $pattern}else{$v -imatch $pattern}}
         else{if($p.filter.case_sensitive){$v -clike $pattern}else{$v -ilike $pattern}}
       return $hit -ne [bool]$p.filter.negate
     }
@@ -707,14 +885,21 @@ export async function renderObjects(
         if (s.first !== undefined) cmd += " -First " + s.first;
         if (s.last !== undefined) cmd += " -Last " + s.last;
         if (s.skip !== undefined) cmd += " -Skip " + s.skip;
+        if (s.skipLast !== undefined) cmd += " -SkipLast " + s.skipLast;
+        if (s.unique) cmd += " -Unique";
         break;
       }
       case "sort":
         cmd +=
           " | Sort-Object" +
-          (s.external || !s.key ? "" : " -Property " + v + ".key") +
+          (s.external || !(s.keys?.length || s.key)
+            ? ""
+            : " -Property " + (s.keys?.length ? v + ".keys" : v + ".key")) +
           (s.desc ? " -Descending" : "") +
-          (s.unique ? " -Unique" : "");
+          (s.unique ? " -Unique" : "") +
+          (s.caseSensitive ? " -CaseSensitive" : "") +
+          (s.top !== undefined ? " -Top " + s.top : "") +
+          (s.bottom !== undefined ? " -Bottom " + s.bottom : "");
         break;
       case "measure":
         cmd +=
@@ -731,7 +916,9 @@ export async function renderObjects(
           " | " +
           (s.list ? "Format-List" : "Format-Table") +
           (s.hide ? " -HideTableHeaders" : "") +
-          (s.auto ? " -AutoSize" : "");
+          (s.auto ? " -AutoSize" : "") +
+          (s.wrap ? " -Wrap" : "") +
+          (s.force ? " -Force" : "");
         if (s.columns.length) {
           setup += cols + "=@(Columns " + v + ".columns)\n";
           cmd += " -Property " + cols;
@@ -753,6 +940,31 @@ export async function renderObjects(
       " | ForEach-Object { if ($_ -isnot [System.IO.FileSystemInfo]) { throw 'Expected filesystem item' }; $_.FullName })";
   }
   const program = preamble + "\n" + setup + cmd;
+  const serializedRows = paths
+    ? undefined
+    : rows.map((row) => {
+        if (row.kind !== "object") return row;
+        const props: Record<string, unknown> = {};
+        const dates: string[] = [];
+        const dirInfos: string[] = [];
+        for (const [k, val] of Object.entries(row.props)) {
+          if (val instanceof Date) {
+            props[k] = val.getTime();
+            dates.push(k);
+          } else if (isDirInfo(val)) {
+            props[k] = val.path;
+            dirInfos.push(k);
+          } else props[k] = val;
+        }
+        return dates.length || dirInfos.length
+          ? {
+              ...row,
+              props,
+              ...(dates.length ? { dates } : {}),
+              ...(dirInfos.length ? { dirInfos } : {}),
+            }
+          : row;
+      });
   const bytes = await filterProcess(
     process.platform === "win32" ? "pwsh.exe" : "pwsh",
     [
@@ -763,7 +975,7 @@ export async function renderObjects(
       Buffer.from(program, "utf16le").toString("base64"),
     ],
     cwd,
-    JSON.stringify(paths ? { paths, stages } : { rows, stages }),
+    JSON.stringify(paths ? { paths, stages } : { rows: serializedRows, stages }),
     signal,
   );
   return bytes.toString("utf8");

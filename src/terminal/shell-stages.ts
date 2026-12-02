@@ -1,5 +1,16 @@
 import type { Predicate, ShellGrepOptions } from "./fs-types.ts";
-import { commaWords, numberArg, type Platform, supported, tokenize, word } from "./shell-lexer.ts";
+import {
+  collectCommaTokens,
+  commaWords,
+  expandPsHome,
+  numberArg,
+  type Platform,
+  psSwitchValue,
+  splitPsParam,
+  supported,
+  tokenize,
+  word,
+} from "./shell-lexer.ts";
 import { basicRegex, sizeValue, wherePredicate } from "./shell-predicates.ts";
 
 export interface Column {
@@ -18,29 +29,44 @@ export interface Search {
   pattern: string;
   options: ShellGrepOptions;
   paths: string[];
+  literal?: boolean;
 }
 export type Stage =
   | { op: "where"; predicate: Predicate }
   | {
       op: "sort";
       key: string;
+      keys?: string[];
       desc: boolean;
+      top?: number;
+      bottom?: number;
+      caseSensitive?: boolean;
       external?: boolean;
       unique?: boolean;
       numeric?: boolean;
       human?: boolean;
     }
-  | { op: "select"; first?: number; last?: number; skip?: number; columns?: Column[]; expand?: string }
+  | {
+      op: "select";
+      first?: number;
+      last?: number;
+      skip?: number;
+      skipLast?: number;
+      unique?: boolean;
+      columns?: Column[];
+      expand?: string;
+      binary?: "head" | "tail";
+    }
   | { op: "measure"; field?: string; stats: string[]; line: boolean }
   | { op: "group"; field: string; noElement: boolean }
   | { op: "rollup"; spec: Rollup }
   | { op: "sls"; search: Search }
-  | { op: "format"; list: boolean; hide: boolean; auto: boolean; columns: Column[] }
+  | { op: "format"; list: boolean; hide: boolean; auto: boolean; wrap?: boolean; force?: boolean; columns: Column[] }
   | { op: "out"; string: boolean }
   | { op: "wc" }
   | { op: "linegrep"; pattern: string; insensitive: boolean; invert: boolean; literal: boolean };
 const fields =
-  "FullName Name Length Extension DirectoryName LastWriteTime Mode Count Sum Size SizeMB SizeGB MB GB SizeBytes Bytes Average Maximum Minimum StandardDeviation Property Lines Words Characters Path Filename Line LineNumber Pattern Matches Group".split(
+  "FullName Name Length Extension DirectoryName Directory Parent BaseName PSIsContainer LastWriteTime Mode Count Sum Size SizeMB SizeGB MB GB SizeBytes Bytes Average Maximum Minimum StandardDeviation Property Lines Words Characters Path Filename Line LineNumber Pattern Matches Group".split(
     " ",
   );
 export function property(raw: string, projected: string[] = []): string {
@@ -73,29 +99,73 @@ function column(t: string, p: Platform, projected: string[]): Column {
   return calculated(m[2], m[3].replace(/\$PSItem\./gi, "$_."), "$_.Length");
 }
 // Split property commas outside a calculated property or quoted string.
+function splitTopLevelCommas(t: string): string[] {
+  const parts: string[] = [];
+  let depth = 0,
+    q = "",
+    start = 0;
+  for (let i = 0; i < t.length; i++) {
+    const c = t[i];
+    if (q) {
+      if (c === q) q = "";
+      continue;
+    }
+    if (c === "'" || c === '"') q = c;
+    else if (c === "{") depth++;
+    else if (c === "}") depth--;
+    else if (!depth && c === ",") {
+      parts.push(t.slice(start, i));
+      start = i + 1;
+    }
+  }
+  parts.push(t.slice(start));
+  return parts;
+}
+function endsWithTopLevelComma(t: string): boolean {
+  const segs = splitTopLevelCommas(t);
+  return segs.length > 1 && segs.at(-1) === "";
+}
+function collectPropertyTokens(
+  raw: string[],
+  start: number,
+  first?: string,
+): { tokens: string[]; end: number } {
+  const tokens = [first !== undefined ? first : raw[start]];
+  supported(tokens[0] !== undefined);
+  let i = start;
+  while (endsWithTopLevelComma(tokens.at(-1)!) || (i + 1 < raw.length && raw[i + 1].startsWith(","))) {
+    supported(i + 1 < raw.length && !raw[i + 1].startsWith("-"));
+    tokens.push(raw[++i]);
+  }
+  return { tokens, end: i };
+}
 function columns(raw: string[], p: Platform, projected: string[]): Column[] {
-  return raw.flatMap((t) => {
-    const parts: string[] = [];
-    let depth = 0,
-      q = "",
-      start = 0;
-    for (let i = 0; i < t.length; i++) {
-      const c = t[i];
-      if (q) {
-        if (c === q) q = "";
-        continue;
-      }
-      if (c === "'" || c === '"') q = c;
-      else if (c === "{") depth++;
-      else if (c === "}") depth--;
-      else if (!depth && c === ",") {
-        if (i > start) parts.push(t.slice(start, i));
-        start = i + 1;
+  const parts: string[] = [];
+  let needItem = false;
+  for (const t of raw) {
+    const segs = splitTopLevelCommas(t);
+    for (let j = 0; j < segs.length; j++) {
+      const seg = segs[j];
+      if (j === 0) {
+        if (seg === "") {
+          supported(segs.length > 1 && !needItem && parts.length > 0);
+          needItem = true;
+          continue;
+        }
+        supported(parts.length === 0 || needItem);
+        parts.push(seg);
+        needItem = false;
+      } else if (seg === "") {
+        supported(j === segs.length - 1 && (!needItem || segs.length === 2));
+        needItem = true;
+      } else {
+        parts.push(seg);
+        needItem = false;
       }
     }
-    if (start < t.length) parts.push(t.slice(start));
-    return parts.map((x) => column(x, p, projected));
-  });
+  }
+  supported(!needItem && parts.length > 0);
+  return parts.map((x) => column(x, p, projected));
 }
 function sumQuery(expr: string, p: Platform): { force: boolean; silent: boolean } {
   const m = /^\(\s*(.*?)\s*\)\.Sum$/is.exec(expr);
@@ -117,21 +187,29 @@ function sumQuery(expr: string, p: Platform): { force: boolean; silent: boolean 
     force = false,
     silent = false;
   for (let i = 0; i < source.length; i++) {
-    const t = source[i].toLowerCase();
-    if (/^2>[ \t]*(?:\/dev\/null|\$null)$/i.test(t)) {
+    const rawTok = source[i];
+    if (/^2>[ \t]*(?:\/dev\/null|\$null)$/i.test(rawTok)) {
       silent = true;
       continue;
     }
+    const param = splitPsParam(rawTok);
+    const t = param.name;
     if (/^\$(?:_|psitem)\.fullname$/.test(t)) {
       supported(!path);
       path = true;
-    } else if (["-path", "-literalpath"].includes(t))
-      supported(/^\$(?:_|psitem)\.fullname$/i.test(source[i + 1]));
-    else if (["-r", "-recurse"].includes(t)) recurse = true;
-    else if (["-file", "-af"].includes(t)) continue;
-    else if (t === "-force") force = true;
+    } else if (["-path", "-literalpath"].includes(t)) {
+      const next = param.value !== undefined ? param.value : source[i + 1];
+      supported(/^\$(?:_|psitem)\.fullname$/i.test(next ?? ""));
+      if (param.value !== undefined) {
+        supported(!path);
+        path = true;
+      }
+    } else if (["-r", "-s", "-recurse"].includes(t)) recurse = psSwitchValue(param.value);
+    else if (["-file", "-af"].includes(t)) supported(psSwitchValue(param.value));
+    else if (t === "-force") force = psSwitchValue(param.value);
     else if (["-ea", "-erroraction"].includes(t)) {
-      supported(/^(0|silentlycontinue|ignore)$/i.test(word(source[++i], p)));
+      const val = param.value !== undefined ? word(param.value, p) : word(source[++i], p);
+      supported(/^(0|silentlycontinue|ignore)$/i.test(val));
       silent = true;
     } else supported(false);
   }
@@ -193,77 +271,113 @@ export function selectString(raw: string[], p: Platform, inPipe: boolean): Searc
     max_depth: 1,
   };
   let pattern: string | undefined;
+  let pathMode: "path" | "literal" | undefined;
   const paths: string[] = [];
   for (let i = 0; i < raw.length; i++) {
-    const t = word(raw[i], p, true);
-    switch (t.toLowerCase()) {
+    const param = splitPsParam(raw[i]);
+    const nextRaw = () => (param.value !== undefined ? param.value : raw[++i]);
+    switch (param.name) {
       case "-pattern":
         supported(pattern === undefined);
-        pattern = word(raw[++i], p);
+        pattern = word(nextRaw(), p);
         break;
       case "-path":
-      case "-literalpath":
+      case "-literalpath": {
         supported(!inPipe);
-        paths.push(...commaWords([raw[++i]], p));
+        const mode = param.name === "-literalpath" ? "literal" : "path";
+        supported(pathMode === undefined || pathMode === mode);
+        pathMode = mode;
+        const col = collectCommaTokens(raw, param.value !== undefined ? i : ++i, p, param.value);
+        i = col.end;
+        paths.push(...commaWords(col.tokens, p, true));
         break;
+      }
       case "-simplematch":
-        options.literal = true;
+        options.literal = psSwitchValue(param.value);
         break;
       case "-casesensitive":
-        options.ignore_case = false;
+        options.ignore_case = !psSwitchValue(param.value);
         break;
       case "-list":
-        options.max_per_file = 1;
+        options.max_per_file = psSwitchValue(param.value) ? 1 : undefined;
         break;
       case "-notmatch":
-        options.invert_match = true;
+        options.invert_match = psSwitchValue(param.value);
         break;
       case "-context": {
-        const n = commaWords([raw[++i]], p).map(numberArg);
+        const col = collectCommaTokens(raw, param.value !== undefined ? i : ++i, p, param.value);
+        i = col.end;
+        const n = commaWords(col.tokens, p).map(numberArg);
         supported(n.length === 1 || n.length === 2);
         options.before_context = n[0];
         options.after_context = n.at(-1);
         break;
       }
-      case "-exclude":
-        options.exclude_globs = commaWords([raw[++i]], p);
+      case "-exclude": {
+        const col = collectCommaTokens(raw, param.value !== undefined ? i : ++i, p, param.value);
+        i = col.end;
+        options.exclude_globs = commaWords(col.tokens, p);
         break;
+      }
       case "-ea":
       case "-erroraction":
-        supported(/^(silentlycontinue|ignore|0)$/i.test(word(raw[++i], p)));
+        supported(/^(silentlycontinue|ignore|0)$/i.test(word(nextRaw(), p)));
         options.ignore_errors = true;
         break;
-      default:
-        supported(!t.startsWith("-"));
+      default: {
+        const t = word(raw[i], p, pattern !== undefined);
+        supported(!raw[i].startsWith("-"));
         if (pattern === undefined) pattern = t;
         else {
-          supported(!inPipe);
+          supported(!inPipe && pathMode !== "literal");
+          pathMode = "path";
           paths.push(t);
         }
+      }
     }
   }
   supported(pattern !== undefined && (inPipe || paths.length));
-  return { pattern, paths, options };
+  return {
+    pattern,
+    paths: p === "win32" ? paths.map(expandPsHome) : paths,
+    options,
+    ...(pathMode === "literal" ? { literal: true } : {}),
+  };
 }
 export function parseStage(words: string[], p: Platform, ps: boolean, projected: string[] = []): Stage {
   const cmd = words[0].toLowerCase(),
     a = words.slice(1),
     literal = (i: number) => word(a[i], p);
   if (!["grep", "head", "tail", "wc", "select-string", "sls"].includes(cmd) && (ps || cmd.includes("-"))) {
-    for (let i = a.length - 1; i >= 0; i--)
-      if (/^(?:-ea|-erroraction)$/i.test(a[i])) {
-        supported(/^(?:silentlycontinue|ignore|0)$/i.test(word(a[i + 1], p)));
-        a.splice(i, 2);
+    for (let i = a.length - 1; i >= 0; i--) {
+      const param = splitPsParam(a[i]);
+      if (param.name === "-ea" || param.name === "-erroraction") {
+        if (param.value !== undefined) {
+          supported(/^(?:silentlycontinue|ignore|0)$/i.test(word(param.value, p)));
+          a.splice(i, 1);
+        } else {
+          supported(/^(?:silentlycontinue|ignore|0)$/i.test(word(a[i + 1], p)));
+          a.splice(i, 2);
+        }
       }
+    }
   }
   if (cmd === "head" || cmd === "tail") {
-    const n =
-      a.length === 0
-        ? 10
-        : a.length === 2 && a[0] === "-n"
-          ? numberArg(a[1])
-          : (supported(a.length === 1), numberArg(a[0].replace(/^-/, "")));
-    return cmd === "head" ? { op: "select", first: n } : { op: "select", last: n };
+    let n: number;
+    if (a.length === 0) n = 10;
+    else if (a.length === 2) {
+      const flag = word(a[0], p);
+      supported(flag === "-n" || (flag === "--lines" && p !== "darwin"));
+      n = numberArg(word(a[1], p));
+    } else {
+      supported(a.length === 1);
+      const v = word(a[0], p);
+      if (/^-\d+$/.test(v)) n = numberArg(v.slice(1));
+      else if (/^-n\d+$/.test(v)) n = numberArg(v.slice(2));
+      else if (/^--lines=\d+$/.test(v) && p !== "darwin") n = numberArg(v.slice(8));
+      else supported(false);
+    }
+    return cmd === "head" ? { op: "select", first: n, binary: "head" } : { op: "select", last: n, binary: "tail" };
   }
   if (cmd === "wc") {
     supported(a.length === 1 && a[0] === "-l");
@@ -296,7 +410,7 @@ export function parseStage(words: string[], p: Platform, ps: boolean, projected:
       literal: fixed,
     };
   }
-  if (cmd === "sort" && (!ps || a.some((t) => /^-[rnu h]+$/.test(t)))) {
+  if (cmd === "sort" && ((p !== "win32" && !ps) || a.some((t) => /^-[rnu h]+$/.test(t)))) {
     const f = a.join("");
     supported(a.every((t) => /^-[rnuh]+$/.test(t)));
     return {
@@ -311,47 +425,141 @@ export function parseStage(words: string[], p: Platform, ps: boolean, projected:
   }
   if (["where-object", "where", "?"].includes(cmd)) return { op: "where", predicate: wherePredicate(a, p) };
   if (["sort-object", "sort"].includes(cmd)) {
-    let key = "",
-      desc = false;
+    let keys: string[] = [],
+      desc = false,
+      unique = false,
+      caseSensitive = false,
+      top: number | undefined,
+      bottom: number | undefined;
+    const seen = new Set<string>();
+    const mark = (k: string) => {
+      supported(!seen.has(k));
+      seen.add(k);
+    };
     for (let i = 0; i < a.length; i++) {
-      const v = literal(i).toLowerCase();
-      if (v === "-descending" || v === "-desc") desc = true;
-      else if (v === "-property") {
-        supported(!key);
-        key = property(literal(++i), projected);
+      const param = splitPsParam(a[i]);
+      const val = () => (param.value !== undefined ? word(param.value, p) : literal(++i));
+      if (param.name === "-descending" || param.name === "-desc") {
+        mark("desc");
+        desc = psSwitchValue(param.value);
+      } else if (param.name === "-unique") {
+        mark("unique");
+        unique = psSwitchValue(param.value);
+      } else if (param.name === "-casesensitive") {
+        mark("cs");
+        caseSensitive = psSwitchValue(param.value);
+      } else if (param.name === "-top") {
+        mark("top");
+        top = numberArg(val());
+        supported(top >= 1 && top <= 2_147_483_647);
+      } else if (param.name === "-bottom") {
+        mark("bottom");
+        bottom = numberArg(val());
+        supported(bottom >= 1 && bottom <= 2_147_483_647);
+      } else if (param.name === "-property") {
+        mark("property");
+        const col = collectCommaTokens(a, param.value !== undefined ? i : ++i, p, param.value);
+        i = col.end;
+        keys = commaWords(col.tokens, p).map((k) => property(k, projected));
       } else {
-        supported(!key);
-        key = property(v, projected);
+        supported(!a[i].startsWith("-"));
+        mark("property");
+        const col = collectCommaTokens(a, i, p);
+        i = col.end;
+        keys = commaWords(col.tokens, p).map((k) => property(k, projected));
       }
     }
-    return { op: "sort", key, desc };
+    supported(top === undefined || bottom === undefined);
+    const stage: Extract<Stage, { op: "sort" }> = { op: "sort", key: keys[0] ?? "", desc };
+    if (keys.length > 1) stage.keys = keys;
+    if (unique) stage.unique = true;
+    if (caseSensitive) stage.caseSensitive = true;
+    if (top !== undefined) stage.top = top;
+    if (bottom !== undefined) stage.bottom = bottom;
+    return stage;
   }
   if (["select-object", "select"].includes(cmd)) {
     const stage: Extract<Stage, { op: "select" }> = { op: "select" };
-    const cols = [];
+    const seen = new Set<string>();
+    const mark = (k: string) => {
+      supported(!seen.has(k));
+      seen.add(k);
+    };
+    let colTokens: string[] | undefined;
     for (let i = 0; i < a.length; i++) {
-      const v = a[i].toLowerCase();
-      if (v === "-first" || v === "-last" || v === "-skip")
-        stage[v.slice(1) as "first" | "last" | "skip"] = numberArg(literal(++i));
-      else if (v === "-expandproperty") stage.expand = property(literal(++i), projected);
-      else if (v === "-property") supported(i + 1 < a.length);
-      else cols.push(a[i]);
+      const param = splitPsParam(a[i]);
+      const val = () => (param.value !== undefined ? word(param.value, p) : literal(++i));
+      if (param.name === "-first" || param.name === "-last" || param.name === "-skip") {
+        const k = param.name.slice(1) as "first" | "last" | "skip";
+        mark(k);
+        const n = numberArg(val());
+        supported(n <= 2_147_483_647);
+        stage[k] = n;
+      } else if (param.name === "-skiplast") {
+        mark("skipLast");
+        const n = numberArg(val());
+        supported(n <= 2_147_483_647);
+        stage.skipLast = n;
+      } else if (param.name === "-unique") {
+        mark("unique");
+        if (psSwitchValue(param.value)) stage.unique = true;
+      } else if (param.name === "-expandproperty") {
+        mark("expand");
+        stage.expand = property(val(), projected);
+      } else if (param.name === "-property") {
+        mark("property");
+        const col = collectPropertyTokens(a, param.value !== undefined ? i : ++i, param.value);
+        i = col.end;
+        colTokens = col.tokens;
+      } else {
+        supported(!a[i].startsWith("-"));
+        mark("property");
+        const col = collectPropertyTokens(a, i);
+        i = col.end;
+        colTokens = col.tokens;
+      }
     }
-    if (cols.length) stage.columns = columns(cols, p, projected);
+    if (colTokens) stage.columns = columns(colTokens, p, projected);
     supported(!(stage.expand && stage.columns));
+    supported(stage.skipLast === undefined || (stage.first === undefined && stage.last === undefined));
     return stage;
   }
   if (["measure-object", "measure"].includes(cmd)) {
     let field: string | undefined,
       line = false;
     const stats: string[] = [];
+    const seen = new Set<string>();
+    const mark = (k: string) => {
+      supported(!seen.has(k));
+      seen.add(k);
+    };
     for (let i = 0; i < a.length; i++) {
-      const v = literal(i).toLowerCase();
-      if (v === "-line") line = true;
-      else if (["-sum", "-average", "-minimum", "-maximum"].includes(v)) stats.push(property(v.slice(1)));
-      else {
-        supported(!field);
-        field = property(v === "-property" ? literal(++i) : v, projected);
+      const param = splitPsParam(a[i]);
+      const v = param.name;
+      if (v === "-line") {
+        mark("line");
+        // Explicitly passing -Line:$false still selects TextMeasureInfo in PowerShell; defer to pwsh.
+        supported(psSwitchValue(param.value));
+        line = true;
+      } else if (v === "-sum") {
+        mark("sum");
+        if (psSwitchValue(param.value)) stats.push("Sum");
+      } else if (/^-max(?:i(?:m(?:u(?:m)?)?)?)?$/.test(v)) {
+        mark("max");
+        if (psSwitchValue(param.value)) stats.push("Maximum");
+      } else if (/^-min(?:i(?:m(?:u(?:m)?)?)?)?$/.test(v)) {
+        mark("min");
+        if (psSwitchValue(param.value)) stats.push("Minimum");
+      } else if (/^-av(?:e(?:r(?:a(?:g(?:e)?)?)?)?)?$/.test(v)) {
+        mark("avg");
+        if (psSwitchValue(param.value)) stats.push("Average");
+      } else if (v === "-property") {
+        mark("property");
+        field = property(param.value !== undefined ? word(param.value, p) : literal(++i), projected);
+      } else {
+        supported(!a[i].startsWith("-"));
+        mark("property");
+        field = property(literal(i), projected);
       }
     }
     supported(!line || (!field && !stats.length));
@@ -360,12 +568,23 @@ export function parseStage(words: string[], p: Platform, ps: boolean, projected:
   if (["group-object", "group"].includes(cmd)) {
     let field = "",
       noElement = false;
+    const seen = new Set<string>();
+    const mark = (k: string) => {
+      supported(!seen.has(k));
+      seen.add(k);
+    };
     for (let i = 0; i < a.length; i++) {
-      const v = literal(i).toLowerCase();
-      if (v === "-noelement") noElement = true;
-      else {
-        supported(!field);
-        field = property(v === "-property" ? literal(++i) : v, projected);
+      const param = splitPsParam(a[i]);
+      if (param.name === "-noelement") {
+        mark("noelement");
+        noElement = psSwitchValue(param.value);
+      } else if (param.name === "-property") {
+        mark("property");
+        field = property(param.value !== undefined ? word(param.value, p) : literal(++i), projected);
+      } else {
+        supported(!a[i].startsWith("-"));
+        mark("property");
+        field = property(literal(i), projected);
       }
     }
     supported(field);
@@ -378,18 +597,57 @@ export function parseStage(words: string[], p: Platform, ps: boolean, projected:
   }
   if (["select-string", "sls"].includes(cmd)) return { op: "sls", search: selectString(a, p, true) };
   if (["ft", "fl", "format-table", "format-list"].includes(cmd)) {
-    const flags = a.map((t) => t.toLowerCase());
-    return {
-      op: "format",
-      list: ["fl", "format-list"].includes(cmd),
-      auto: flags.includes("-autosize"),
-      hide: flags.includes("-hidetableheaders"),
-      columns: columns(
-        a.filter((_, i) => !["-property", "-autosize", "-hidetableheaders"].includes(flags[i])),
-        p,
-        projected,
-      ),
+    const list = ["fl", "format-list"].includes(cmd);
+    let auto = false,
+      hide = false,
+      wrap = false,
+      force = false;
+    let colTokens: string[] | undefined;
+    const seen = new Set<string>();
+    const mark = (k: string) => {
+      supported(!seen.has(k));
+      seen.add(k);
     };
+    for (let i = 0; i < a.length; i++) {
+      const param = splitPsParam(a[i]);
+      if (param.name === "-autosize") {
+        supported(!list);
+        mark("auto");
+        auto = psSwitchValue(param.value);
+      } else if (param.name === "-hidetableheaders") {
+        supported(!list);
+        mark("hide");
+        hide = psSwitchValue(param.value);
+      } else if (param.name === "-wrap") {
+        supported(!list);
+        mark("wrap");
+        wrap = psSwitchValue(param.value);
+      } else if (param.name === "-force") {
+        mark("force");
+        force = psSwitchValue(param.value);
+      } else if (param.name === "-property") {
+        mark("property");
+        const col = collectPropertyTokens(a, param.value !== undefined ? i : ++i, param.value);
+        i = col.end;
+        colTokens = col.tokens;
+      } else {
+        supported(!a[i].startsWith("-"));
+        mark("property");
+        const col = collectPropertyTokens(a, i);
+        i = col.end;
+        colTokens = col.tokens;
+      }
+    }
+    const stage: Extract<Stage, { op: "format" }> = {
+      op: "format",
+      list,
+      auto,
+      hide,
+      columns: colTokens ? columns(colTokens, p, projected) : [],
+    };
+    if (wrap) stage.wrap = true;
+    if (force) stage.force = true;
+    return stage;
   }
   supported(["out-string", "write-output"].includes(cmd) && !a.length);
   return { op: "out", string: cmd === "out-string" };

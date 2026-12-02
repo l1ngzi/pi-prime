@@ -1,16 +1,20 @@
 import type { DuOptions, ShellGrepOptions, TreeQueryOptions } from "./fs-types.ts";
 import {
+  collectCommaTokens,
   commaWords,
+  expandPsHome,
   hasShellGlob,
   numberArg,
   paths,
   type Platform,
+  psSwitchValue,
+  splitPsParam,
   supported,
   unwrap,
   wildcard,
   word,
 } from "./shell-lexer.ts";
-import { and, basicRegex, findExpression, glob } from "./shell-predicates.ts";
+import { and, basicRegex, combine, escaped, findExpression, glob } from "./shell-predicates.ts";
 import { parseStage, selectString, type Stage } from "./shell-stages.ts";
 
 export interface Target {
@@ -19,6 +23,10 @@ export interface Target {
   wildcard?: string;
   literal?: boolean;
   implicit?: boolean;
+}
+export interface AttrClause {
+  require: number;
+  forbid: number;
 }
 export type Source =
   | {
@@ -29,6 +37,11 @@ export type Source =
       names?: boolean;
       listing?: boolean;
       absolute?: boolean;
+      attrFilter?: AttrClause[];
+      impossible?: boolean;
+      maxResults?: number;
+      sortPath?: boolean;
+      strictAfterMs?: number;
     }
   | {
       op: "grep";
@@ -49,6 +62,7 @@ export interface ShellPlan {
   member?: string;
   lastExit: boolean;
   binary?: string;
+  binaries?: string[];
   silent: boolean;
   shellGlobs: string[];
 }
@@ -62,6 +76,39 @@ function target(raw: string, cwd: string, p: Platform, expand = false, literal =
   }
   return { path: path.resolve(cwd, raw), display: raw, literal };
 }
+const PS_ATTR_BITS: Record<string, number> = {
+  readonly: 1,
+  hidden: 2,
+  system: 4,
+  directory: 16,
+  archive: 32,
+};
+function parsePsAttributes(rawClauses: string[]): { clauses: AttrClause[]; mentionsHidden: boolean } {
+  const parts = rawClauses.flatMap((s) => s.split(","));
+  supported(parts.length > 0);
+  let mentionsHidden = false;
+  const clauses: AttrClause[] = [];
+  for (const part of parts) {
+    const trimmed = part.trim();
+    supported(trimmed.length > 0);
+    const terms = trimmed.split("+");
+    let require = 0,
+      forbid = 0;
+    for (const term of terms) {
+      const t = term.trim();
+      supported(t.length > 0);
+      const neg = t.startsWith("!");
+      const name = (neg ? t.slice(1) : t).trim().toLowerCase();
+      const bit = PS_ATTR_BITS[name];
+      supported(bit !== undefined);
+      if (bit === 2) mentionsHidden = true;
+      if (neg) forbid |= bit;
+      else require |= bit;
+    }
+    clauses.push({ require, forbid });
+  }
+  return { clauses, mentionsHidden };
+}
 function readGci(raw: string[], p: Platform, cwd: string, silent: boolean) {
   const o: TreeQueryOptions = {
     entry_kind: "all",
@@ -71,82 +118,147 @@ function readGci(raw: string[], p: Platform, cwd: string, silent: boolean) {
     ignore_errors: silent,
   };
   const inputs: string[] = [];
+  const seen = new Set<string>();
+  const mark = (k: string) => {
+    supported(!seen.has(k));
+    seen.add(k);
+  };
   let names = false,
     literal = false,
     recurse = false,
-    depth: number | undefined;
+    force = false,
+    file = false,
+    dir = false,
+    hidden = false,
+    system = false,
+    depth: number | undefined,
+    attrParsed: { clauses: AttrClause[]; mentionsHidden: boolean } | undefined;
   for (let i = 0; i < raw.length; i++) {
-    const t = raw[i].toLowerCase();
-    const arg = () => word(raw[++i], p, true);
-    const values = () => {
-      const args = [raw[++i]];
-      supported(args[0] !== undefined);
-      while (args.at(-1)!.endsWith(",")) {
-        supported(i + 1 < raw.length);
-        args.push(raw[++i]);
-      }
-      return commaWords(args, p);
+    const param = splitPsParam(raw[i]);
+    const t = param.name;
+    const arg = (isPath = false) =>
+      param.value !== undefined ? word(param.value, p, isPath) : word(raw[++i], p, isPath);
+    const values = (isPath = false) => {
+      const col = collectCommaTokens(raw, param.value !== undefined ? i : ++i, p, param.value);
+      i = col.end;
+      return commaWords(col.tokens, p, isPath);
     };
     switch (t) {
       case "-r":
       case "-s":
       case "-recurse":
-        recurse = true;
+        mark("recurse");
+        recurse = psSwitchValue(param.value);
         break;
       case "-file":
       case "-af":
-        supported(o.entry_kind === "all");
-        o.entry_kind = "ps_files";
+        mark("file");
+        file = psSwitchValue(param.value);
         break;
       case "-directory":
       case "-ad":
-        supported(o.entry_kind === "all");
-        o.entry_kind = "ps_dirs";
+        mark("directory");
+        dir = psSwitchValue(param.value);
+        break;
+      case "-hidden":
+      case "-ah":
+      case "-h":
+        mark("hidden");
+        hidden = psSwitchValue(param.value);
+        break;
+      case "-system":
+      case "-as":
+        mark("system");
+        system = psSwitchValue(param.value);
         break;
       case "-depth":
-        depth = numberArg(arg()) + 1;
+        mark("depth");
+        depth = numberArg(arg(false)) + 1;
         break;
       case "-force":
-        o.skip_win_hidden = false;
+        mark("force");
+        force = psSwitchValue(param.value);
         break;
       case "-name":
-        names = true;
+        mark("name");
+        names = psSwitchValue(param.value);
         break;
       case "-ea":
       case "-erroraction":
-        supported(/^(silentlycontinue|ignore|0)$/i.test(arg()));
+        mark("ea");
+        supported(/^(silentlycontinue|ignore|0)$/i.test(arg(false)));
         o.ignore_errors = true;
         break;
       case "-filter":
-        (o.all_name_globs ??= []).push(glob(arg(), false));
+        mark("filter");
+        (o.all_name_globs ??= []).push(glob(arg(false), false));
         break;
       case "-include":
-        o.name_globs = values().map((g) => glob(g, false));
+        mark("include");
+        o.name_globs = values(false).map((g) => glob(g, false));
         break;
       case "-exclude":
-        (o.all_name_globs ??= []).push(...values().map((g) => glob(g, false, true)));
+        mark("exclude");
+        (o.all_name_globs ??= []).push(...values(false).map((g) => glob(g, false, true)));
+        break;
+      case "-attributes":
+        mark("attributes");
+        attrParsed = parsePsAttributes(values(false));
         break;
       case "-literalpath":
+      case "-lp":
+      case "-pspath":
+        mark("path");
         literal = true;
-      case "-path": {
-        if (raw[i + 1]?.includes(",")) inputs.push(...values());
-        else inputs.push(arg());
+        inputs.push(...values(true));
         break;
+      case "-path":
+        mark("path");
+        inputs.push(...values(true));
+        break;
+      default: {
+        supported(!raw[i].startsWith("-"));
+        mark("path");
+        const col = collectCommaTokens(raw, i, p);
+        i = col.end;
+        inputs.push(...commaWords(col.tokens, p, true));
       }
-      default:
-        supported(!t.startsWith("-"));
-        if (raw[i].includes(",")) inputs.push(...commaWords([raw[i]], p));
-        else inputs.push(word(raw[i], p, true));
     }
   }
+  o.skip_win_hidden = !(force || hidden || Boolean(attrParsed?.mentionsHidden));
+  let impossible = false;
+  if (file && dir) impossible = true;
+  else if (file) o.entry_kind = "ps_files";
+  else if (dir) o.entry_kind = "ps_dirs";
+  let attrFilter = attrParsed?.clauses;
+  if (hidden || system) {
+    const extraReq = (hidden ? 2 : 0) | (system ? 4 : 0);
+    attrFilter = attrFilter
+      ? attrFilter.map((c) => ({ require: c.require | extraReq, forbid: c.forbid }))
+      : [{ require: extraReq, forbid: 0 }];
+  }
+  if (attrFilter?.length === 1 && attrFilter[0].require === 16 && attrFilter[0].forbid === 0) {
+    if (o.entry_kind === "ps_files") impossible = true;
+    else o.entry_kind = "ps_dirs";
+    attrFilter = undefined;
+  } else if (attrFilter?.length === 1 && attrFilter[0].require === 0 && attrFilter[0].forbid === 16) {
+    if (o.entry_kind === "ps_dirs") impossible = true;
+    else o.entry_kind = "ps_files";
+    attrFilter = undefined;
+  }
+  if (attrFilter) supported(p === "win32");
   o.max_depth = depth ?? (recurse ? undefined : 1);
-  const targets = (inputs.length ? inputs : ["."]).map((v) => target(v, cwd, p, !literal, literal));
+  const targets = (inputs.length ? inputs : ["."]).map((v) =>
+    target(p === "win32" ? expandPsHome(v) : v, cwd, p, !literal, literal),
+  );
   const source: Source = {
     op: "tree",
     style: "gci",
     options: o,
     names,
     plainChildren: !recurse && depth === undefined,
+    ...(attrFilter ? { attrFilter } : {}),
+    ...(impossible ? { impossible: true } : {}),
   };
   return { source, targets };
 }
@@ -233,11 +345,34 @@ function du(a: string[], p: Platform, cwd: string) {
   for (let i = 0; i < a.length; i++) {
     const v = word(a[i], p, true);
     if (!positional && v === "--") positional = true;
-    else if (!positional && v.startsWith("--exclude=")) (opts.exclude_globs ??= []).push(v.slice(10));
-    else if (!positional && v === "--exclude") (opts.exclude_globs ??= []).push(word(a[++i], p));
-    else if (!positional && (v.startsWith("--max-depth=") || v === "-d" || /^-d\d+$/.test(v))) {
+    else if (!positional && v.startsWith("--exclude=")) {
+      supported(p !== "darwin");
+      (opts.exclude_globs ??= []).push(v.slice(10));
+    } else if (!positional && v === "--exclude") {
+      supported(p !== "darwin");
+      (opts.exclude_globs ??= []).push(word(a[++i], p));
+    } else if (
+      !positional &&
+      (v.startsWith("--max-depth=") || v === "--max-depth" || v === "-d" || /^-d\d+$/.test(v))
+    ) {
+      if (v.startsWith("--max-depth")) supported(p !== "darwin");
       depth = true;
-      opts.max_depth = numberArg(v === "-d" ? a[++i] : v.replace(/^(--max-depth=|-d)/, ""));
+      opts.max_depth = numberArg(
+        v === "-d" || v === "--max-depth" ? word(a[++i], p) : v.replace(/^(--max-depth=|-d)/, ""),
+      );
+    } else if (
+      !positional &&
+      (v === "-B1" || v === "-B" || v.startsWith("--block-size=") || v === "--block-size")
+    ) {
+      supported(p !== "darwin");
+      const bs =
+        v === "-B1"
+          ? "1"
+          : v === "-B" || v === "--block-size"
+            ? word(a[++i], p)
+            : v.slice(13);
+      supported(numberArg(bs) === 1);
+      unit = 1;
     } else if (!positional && v.startsWith("-")) {
       const long: Record<string, string> = {
         "--summarize": "s",
@@ -247,6 +382,7 @@ function du(a: string[], p: Platform, cwd: string) {
         "--total": "c",
         "--apparent-size": "B",
       };
+      if (long[v] !== undefined) supported(p !== "darwin");
       const flags = long[v] ?? v.slice(1);
       supported(long[v] !== undefined || /^[shkmbac]+$/.test(flags));
       for (const f of flags) {
@@ -264,10 +400,12 @@ function du(a: string[], p: Platform, cwd: string) {
             unit = 1024 ** 2;
             break;
           case "b":
+            supported(p !== "darwin");
             unit = 1;
             opts.apparent_size = true;
             break;
           case "B":
+            supported(p !== "darwin");
             opts.apparent_size = true;
             break;
           case "a":
@@ -338,7 +476,26 @@ function grep(cmd: string, a: string[], p: Platform, cwd: string) {
     filename: boolean | undefined,
     smart = false,
     positional = false,
-    basic = cmd === "grep";
+    basic = cmd === "grep",
+    unrestricted = 0,
+    sortPath = false,
+    posGlobCount = 0,
+    hasPosPathGlob = false,
+    hasNegGlob = false;
+  const addRgGlob = (pat: string, cs: boolean) => {
+    if (pat.startsWith("!")) {
+      hasNegGlob = true;
+    } else {
+      posGlobCount++;
+      if (pat.includes("/")) hasPosPathGlob = true;
+    }
+    // rg evaluates positive/negative globs in command-line order and ORs positive globs;
+    // tree.rs ANDs path_globs and ANDs name_globs with path_globs, so only allow order-free subsets.
+    supported(!(posGlobCount > 0 && hasNegGlob));
+    supported(!(hasPosPathGlob && posGlobCount > 1));
+    rgGlob(files ? q : o, pat, cs, files);
+    if (files && posGlobCount > 0) q.glob_overrides_hidden_files = true;
+  };
   const targets: Target[] = [];
   for (let i = 0; i < a.length; i++) {
     const v = word(a[i], p, files || pattern !== undefined);
@@ -354,16 +511,34 @@ function grep(cmd: string, a: string[], p: Platform, cwd: string) {
         continue;
       }
       if (/^--color=(never|auto)$/.test(v) || (rg && v === "--no-heading")) continue;
+      if (rg && v === "--color") {
+        supported(/^(never|auto)$/.test(next()));
+        continue;
+      }
       if (rg && ["--no-ignore", "--hidden"].includes(v)) {
         externalIgnore(files ? q : o, v);
+        continue;
+      }
+      if (rg && v === "--no-ignore-vcs") {
+        (files ? q : o).respect_gitignore = false;
         continue;
       }
       if (rg && /^--max-depth(=|$)/.test(v)) {
         (files ? q : o).max_depth = numberArg(v.includes("=") ? v.slice(12) : next());
         continue;
       }
+      if (rg && /^--glob(=|$)/.test(v)) {
+        addRgGlob(v.includes("=") ? v.slice(7) : next(), true);
+        continue;
+      }
       if (rg && /^--iglob(=|$)/.test(v)) {
-        rgGlob(files ? q : o, v.includes("=") ? v.slice(8) : next(), false, files);
+        addRgGlob(v.includes("=") ? v.slice(8) : next(), false);
+        continue;
+      }
+      if (rg && files && (v === "--sort" || v.startsWith("--sort="))) {
+        const sortKey = v.includes("=") ? v.slice(7) : next();
+        supported(sortKey === "path");
+        sortPath = true;
         continue;
       }
       const filter = /^--(include|exclude|exclude-dir)(?:=(.*))?$/.exec(v);
@@ -459,11 +634,13 @@ function grep(cmd: string, a: string[], p: Platform, cwd: string) {
             o.before_context = o.after_context = numberArg(value());
             break;
           case "g":
-            rgGlob(files ? q : o, value(), true, files);
+            addRgGlob(value(), true);
             break;
           case "u":
+            unrestricted++;
             externalIgnore(files ? q : o, "--no-ignore");
-            if (flags.indexOf("u") !== j) externalIgnore(files ? q : o, "--hidden");
+            if (unrestricted >= 2) externalIgnore(files ? q : o, "--hidden");
+            supported(files || unrestricted <= 2);
             break;
         }
       }
@@ -474,7 +651,7 @@ function grep(cmd: string, a: string[], p: Platform, cwd: string) {
   if (smart) o.ignore_case = pattern === pattern?.toLowerCase();
   if (basic && !o.literal && pattern !== undefined) pattern = basicRegex(pattern);
   const source: Source = files
-    ? { op: "tree", style: "rg-files", options: q }
+    ? { op: "tree", style: "rg-files", options: q, ...(sortPath ? { sortPath: true } : {}) }
     : { op: "grep", style: rg ? "rg" : "grep", options: o, pattern: pattern!, numbers, filename };
   return {
     source,
@@ -482,59 +659,354 @@ function grep(cmd: string, a: string[], p: Platform, cwd: string) {
     binary: rg ? "rg" : undefined,
   };
 }
-function fd(cmd: string, args: string[], p: Platform, cwd: string) {
-  const a = args.flatMap((arg) => {
-    if (/^-[HIsigapu]{2,}$/.test(arg)) return [...arg.slice(1)].map((f) => "-" + f);
-    const attached = /^(-[tedE])(.+)$/.exec(arg) ?? /^(--(?:type|extension|max-depth|exclude))=(.+)$/.exec(arg);
-    return attached ? [attached[1], attached[2]] : [arg];
-  });
+const FD_SIZE_MULT: Record<string, number> = {
+  b: 1,
+  k: 1_000,
+  m: 1_000_000,
+  g: 1_000_000_000,
+  t: 1_000_000_000_000,
+  ki: 1024,
+  mi: 1024 ** 2,
+  gi: 1024 ** 3,
+  ti: 1024 ** 4,
+};
+const FD_DURATION_MULT: Record<string, number> = {
+  s: 1_000,
+  sec: 1_000,
+  second: 1_000,
+  seconds: 1_000,
+  m: 60_000,
+  min: 60_000,
+  minute: 60_000,
+  minutes: 60_000,
+  h: 3_600_000,
+  hour: 3_600_000,
+  hours: 3_600_000,
+  d: 86_400_000,
+  day: 86_400_000,
+  days: 86_400_000,
+  w: 604_800_000,
+  week: 604_800_000,
+  weeks: 604_800_000,
+};
+function parseFdTime(raw: string, now: number): number {
+  const unix = /^@(-?\d+)$/.exec(raw);
+  if (unix) {
+    const ms = Number(unix[1]) * 1000;
+    supported(Number.isSafeInteger(ms));
+    return ms;
+  }
+  const dur = /^(\d+)(s|sec|second|seconds|m|min|minute|minutes|h|hour|hours|d|day|days|w|week|weeks)$/.exec(
+    raw,
+  );
+  if (dur) {
+    const delta = Number(dur[1]) * FD_DURATION_MULT[dur[2]];
+    supported(Number.isSafeInteger(delta));
+    return now - delta;
+  }
+  const iso = /^(\d{4})-(\d{2})-(\d{2})(?:[ T](\d{2}):(\d{2}):(\d{2}))?$/.exec(raw);
+  if (iso) {
+    const y = Number(iso[1]),
+      mo = Number(iso[2]),
+      day = Number(iso[3]),
+      hh = iso[4] ? Number(iso[4]) : 0,
+      mm = iso[5] ? Number(iso[5]) : 0,
+      ss = iso[6] ? Number(iso[6]) : 0;
+    supported(mo >= 1 && mo <= 12 && day >= 1 && day <= 31 && hh <= 23 && mm <= 59 && ss <= 59);
+    const d = new Date(0);
+    d.setFullYear(y, mo - 1, day);
+    d.setHours(hh, mm, ss, 0);
+    supported(d.getFullYear() === y && d.getMonth() === mo - 1 && d.getDate() === day);
+    return d.getTime();
+  }
+  supported(false);
+}
+function fd(cmd: string, args: string[], p: Platform, cwd: string, now = Date.now()) {
   const opts: TreeQueryOptions = {
     respect_gitignore: true,
     require_git: true,
     skip_dotfiles: true,
     skip_win_hidden: true,
   };
-  const terms: string[] = [],
-    excludes: string[] = [];
+  const rawTerms: string[] = [],
+    excludes: string[] = [],
+    searchPaths: string[] = [],
+    kinds = new Set<string>();
   let cs: boolean | undefined,
     globMode = false,
+    fixed = false,
     absolute = false,
-    full = false;
-  for (let i = 0; i < a.length; i++) {
-    const v = word(a[i], p, true);
-    const next = () => word(a[++i], p);
-    if (v === "-e" || v === "--extension") (opts.extensions ??= []).push(next());
-    else if (v === "-E" || v === "--exclude") excludes.push(next());
-    else if (v === "-d" || v === "--max-depth") opts.max_depth = numberArg(next());
-    else if (v === "-t" || v === "--type") {
-      const k = (
-        {
-          f: "files",
-          file: "files",
-          d: "dirs",
-          directory: "dirs",
-          l: "symlinks",
-          symlink: "symlinks",
-        } as Record<string, string>
-      )[next()];
-      supported(k && !opts.entry_kind);
-      opts.entry_kind = k;
-    } else if (v === "--hidden" || v === "-H") externalIgnore(opts, "--hidden");
-    else if (v === "--no-ignore" || v === "-I") externalIgnore(opts, "--no-ignore");
-    else if (v === "-u" || v === "--unrestricted") externalIgnore(opts, "-u");
-    else if (v === "-i" || v === "--ignore-case") cs = false;
-    else if (v === "-s" || v === "--case-sensitive") cs = true;
-    else if (v === "-g" || v === "--glob") globMode = true;
-    else if (v === "-a" || v === "--absolute-path") absolute = true;
-    else if (v === "-p" || v === "--full-path") full = true;
-    else {
-      supported(!v.startsWith("-"));
-      terms.push(v);
+    full = false,
+    emptyOnly = false,
+    hasSize = false,
+    impossible = false,
+    positional = false,
+    minDepth: number | undefined,
+    maxDepth: number | undefined,
+    exactDepth: number | undefined,
+    maxResults: number | undefined,
+    strictAfterMs: number | undefined,
+    stripCwd: "always" | "auto" | "never" | undefined;
+  const applyType = (rawVal: string) => {
+    if (rawVal === "e" || rawVal === "empty") {
+      emptyOnly = true;
+      return;
     }
+    const k = (
+      {
+        f: "files",
+        file: "files",
+        d: "dirs",
+        dir: "dirs",
+        directory: "dirs",
+        l: "symlinks",
+        symlink: "symlinks",
+      } as Record<string, string>
+    )[rawVal];
+    supported(k);
+    kinds.add(k);
+  };
+  const applySize = (rawVal: string) => {
+    const m = /^([+-]?)(\d+)(ki|mi|gi|ti|b|k|m|g|t)$/i.exec(rawVal);
+    supported(m);
+    const bytes = Number(m[2]) * FD_SIZE_MULT[m[3].toLowerCase()];
+    supported(Number.isSafeInteger(bytes));
+    hasSize = true;
+    if (m[1] === "+") opts.min_size = Math.max(opts.min_size ?? 0, bytes);
+    else if (m[1] === "-") opts.max_size = Math.min(opts.max_size ?? Number.MAX_SAFE_INTEGER, bytes);
+    else {
+      opts.min_size = Math.max(opts.min_size ?? 0, bytes);
+      opts.max_size = Math.min(opts.max_size ?? Number.MAX_SAFE_INTEGER, bytes);
+    }
+  };
+  const applyColor = (rawVal: string) => {
+    supported(rawVal === "never" || rawVal === "auto");
+  };
+  const applyMaxResults = (rawVal: string) => {
+    const n = numberArg(rawVal);
+    maxResults = n === 0 ? undefined : n;
+  };
+  for (let i = 0; i < args.length; i++) {
+    const raw = args[i];
+    const v = positional ? "" : word(raw, p, false);
+    if (!positional && v === "--") {
+      positional = true;
+      continue;
+    }
+    if (!positional && v.startsWith("--")) {
+      const eq = v.indexOf("=");
+      const flag = eq >= 0 ? v.slice(0, eq) : v;
+      const eqVal = eq >= 0 ? v.slice(eq + 1) : undefined;
+      if (flag === "--strip-cwd-prefix") {
+        const mode = eqVal ?? "always";
+        supported(mode === "always" || mode === "auto" || mode === "never");
+        stripCwd = mode;
+        continue;
+      }
+      const val = (isPath = false) =>
+        eqVal !== undefined
+          ? isPath && !/^['"]/.test(raw)
+            ? word(raw.slice(raw.indexOf("=") + 1), p, true)
+            : eqVal
+          : word(args[++i], p, isPath);
+      const noVal = () => supported(eqVal === undefined);
+      switch (flag) {
+        case "--extension":
+          (opts.extensions ??= []).push(val());
+          break;
+        case "--exclude":
+          excludes.push(val());
+          break;
+        case "--max-depth":
+          maxDepth = numberArg(val());
+          break;
+        case "--min-depth":
+          minDepth = numberArg(val());
+          break;
+        case "--exact-depth":
+          exactDepth = numberArg(val());
+          break;
+        case "--type":
+          applyType(val());
+          break;
+        case "--size":
+          applySize(val());
+          break;
+        case "--changed-within":
+        case "--newer":
+        case "--changed-after":
+        case "--change-newer-than": {
+          const t = parseFdTime(val(), now);
+          opts.min_mtime_ms = opts.min_mtime_ms !== undefined ? Math.max(opts.min_mtime_ms, t) : t;
+          strictAfterMs = strictAfterMs !== undefined ? Math.max(strictAfterMs, t) : t;
+          break;
+        }
+        case "--changed-before":
+        case "--older":
+        case "--change-older-than": {
+          const t = parseFdTime(val(), now) - 1;
+          opts.max_mtime_ms = opts.max_mtime_ms !== undefined ? Math.min(opts.max_mtime_ms, t) : t;
+          break;
+        }
+        case "--max-results":
+          applyMaxResults(val());
+          break;
+        case "--search-path":
+          searchPaths.push(val(true));
+          break;
+        case "--color":
+          applyColor(val());
+          break;
+        case "--hidden":
+          noVal();
+          externalIgnore(opts, "--hidden");
+          break;
+        case "--no-ignore":
+          noVal();
+          externalIgnore(opts, "--no-ignore");
+          break;
+        case "--unrestricted":
+          noVal();
+          externalIgnore(opts, "-u");
+          break;
+        case "--ignore-case":
+          noVal();
+          cs = false;
+          break;
+        case "--case-sensitive":
+          noVal();
+          cs = true;
+          break;
+        case "--glob":
+          noVal();
+          globMode = true;
+          break;
+        case "--fixed-strings":
+          noVal();
+          fixed = true;
+          break;
+        case "--absolute-path":
+          noVal();
+          absolute = true;
+          break;
+        case "--full-path":
+          noVal();
+          full = true;
+          break;
+        default:
+          supported(false);
+      }
+      continue;
+    }
+    if (!positional && v.startsWith("-") && v.length > 1) {
+      const flags = v.slice(1);
+      for (let j = 0; j < flags.length; j++) {
+        const f = flags[j];
+        const value = () => {
+          const rest = flags.slice(j + 1);
+          j = flags.length;
+          return rest || word(args[++i], p, false);
+        };
+        switch (f) {
+          case "H":
+            externalIgnore(opts, "--hidden");
+            break;
+          case "I":
+            externalIgnore(opts, "--no-ignore");
+            break;
+          case "u":
+            externalIgnore(opts, "-u");
+            break;
+          case "i":
+            cs = false;
+            break;
+          case "s":
+            cs = true;
+            break;
+          case "g":
+            globMode = true;
+            break;
+          case "F":
+            fixed = true;
+            break;
+          case "a":
+            absolute = true;
+            break;
+          case "p":
+            full = true;
+            break;
+          case "1":
+            maxResults = 1;
+            break;
+          case "t":
+            applyType(value());
+            break;
+          case "e":
+            (opts.extensions ??= []).push(value());
+            break;
+          case "d":
+            maxDepth = numberArg(value());
+            break;
+          case "E":
+            excludes.push(value());
+            break;
+          case "S":
+            applySize(value());
+            break;
+          case "c":
+            applyColor(value());
+            break;
+          default:
+            supported(false);
+        }
+      }
+      continue;
+    }
+    rawTerms.push(raw);
   }
-  const pattern = terms.shift();
+  const pattern = rawTerms.length ? word(rawTerms[0], p, false) : undefined;
+  const pathArgs = rawTerms.slice(1).map((r) => word(r, p, true));
+  supported(!(fixed && globMode));
+  supported(exactDepth === undefined || (minDepth === undefined && maxDepth === undefined));
+  supported(!(searchPaths.length > 0 && pathArgs.length > 0));
+  supported(!(stripCwd !== undefined && (searchPaths.length > 0 || pathArgs.length > 0)));
+  if (exactDepth !== undefined) {
+    opts.min_depth = Math.max(1, exactDepth);
+    opts.max_depth = exactDepth;
+  } else {
+    if (minDepth !== undefined) opts.min_depth = Math.max(1, minDepth);
+    if (maxDepth !== undefined) opts.max_depth = maxDepth;
+  }
+  if (hasSize) {
+    if (kinds.size === 0) kinds.add("files");
+    else if (kinds.has("files")) {
+      kinds.clear();
+      kinds.add("files");
+    } else impossible = true;
+  }
+  if (opts.min_size !== undefined && opts.max_size !== undefined && opts.min_size > opts.max_size)
+    impossible = true;
+  if (
+    opts.min_mtime_ms !== undefined &&
+    opts.max_mtime_ms !== undefined &&
+    opts.min_mtime_ms > opts.max_mtime_ms
+  )
+    impossible = true;
+  if (emptyOnly) opts.empty_only = true;
+  if (kinds.size === 1) opts.entry_kind = [...kinds][0];
+  else if (kinds.size > 1) {
+    opts.entry_kind = "all";
+    opts.predicate = and(
+      opts.predicate,
+      combine(
+        "any",
+        [...kinds].map((value) => ({ op: "kind", value })),
+      ),
+    );
+  }
   if (pattern) {
-    const f = glob(pattern, cs ?? pattern !== pattern.toLowerCase());
+    const pat = fixed ? escaped(pattern) : pattern;
+    const f = glob(pat, cs ?? pattern !== pattern.toLowerCase());
     if (full)
       opts.predicate = and(opts.predicate, { op: "text", field: "fullname", filter: f, regex: !globMode });
     else if (globMode) opts.name_globs = [f];
@@ -543,10 +1015,21 @@ function fd(cmd: string, args: string[], p: Platform, cwd: string) {
   opts.exclude_dir_globs = excludes.map((v) => glob(v.replace(/\/\*\*$/, "")));
   opts.all_name_globs = excludes.filter((v) => !v.includes("/")).map((v) => glob(v, true, true));
   opts.path_globs = excludes.filter((v) => v.includes("/")).map((v) => glob(v, true, true));
-  const source: Source = { op: "tree", style: "fd", options: opts, absolute };
+  const explicitPaths = searchPaths.length ? searchPaths : pathArgs;
+  const source: Source = {
+    op: "tree",
+    style: "fd",
+    options: opts,
+    absolute,
+    ...(impossible ? { impossible: true } : {}),
+    ...(maxResults !== undefined ? { maxResults } : {}),
+    ...(strictAfterMs !== undefined ? { strictAfterMs } : {}),
+  };
   return {
     source,
-    targets: terms.length ? terms.map((v) => target(v, cwd, p)) : [{ ...target(".", cwd, p), implicit: true }],
+    targets: explicitPaths.length
+      ? explicitPaths.map((v) => target(v, cwd, p))
+      : [{ ...target(".", cwd, p), implicit: stripCwd !== "never" }],
     binary: cmd,
   };
 }
@@ -579,7 +1062,7 @@ export function planFastPath(
       const s = selectString(args, platform, false);
       parsed = {
         source: { op: "grep", style: "sls", options: s.options, pattern: s.pattern, numbers: true },
-        targets: s.paths.map((v) => target(v, cwd, platform, true)),
+        targets: s.paths.map((v) => target(v, cwd, platform, !s.literal, Boolean(s.literal))),
       };
     } else return null;
     const ps = parsed.source.style === "gci" || parsed.source.style === "sls";
@@ -595,17 +1078,49 @@ export function planFastPath(
     });
     supported(!u.member || parsed.source.style === "gci" || parsed.source.style === "sls");
     supported(!stages.some((s) => s.op === "rollup" || s.op === "sls") || parsed.source.style === "gci");
+    // External line slicers (head/tail) operate on rendered text lines, never PowerShell objects or multi-line stages.
+    supported(!ps || !stages.some((s) => s.op === "select" && s.binary));
+    const isLineSort = (s: Stage) =>
+      s.op === "sort" && (Boolean(s.external) || (!s.key && !s.keys?.length));
+    for (let idx = 0; idx < stages.length; idx++) {
+      const st = stages[idx];
+      if (st.op === "select" && st.binary) {
+        supported(
+          stages.slice(0, idx).every(
+            (prev) =>
+              (prev.op === "select" && Boolean(prev.binary)) ||
+              isLineSort(prev) ||
+              prev.op === "linegrep",
+          ),
+        );
+        supported(
+          stages.slice(idx + 1).every(
+            (next) =>
+              (next.op === "select" && Boolean(next.binary)) ||
+              isLineSort(next) ||
+              next.op === "linegrep" ||
+              next.op === "wc",
+          ),
+        );
+      }
+    }
     const shellGlobs =
       platform !== "win32" && !ps
         ? args
             .filter((t) => hasShellGlob(t) && !(parsed.source.op === "du" && !t.startsWith("-")))
             .map((t) => word(t, platform))
         : [];
+    const binaries = new Set<string>();
+    if (parsed.binary) binaries.add(parsed.binary);
+    for (const st of stages) {
+      if (st.op === "select" && st.binary) binaries.add(st.binary);
+    }
     return {
       cwd,
       locations: u.locations,
       platform,
       ...parsed,
+      ...(binaries.size ? { binaries: [...binaries] } : {}),
       stages,
       lastExit: u.lastExit,
       member: u.member,

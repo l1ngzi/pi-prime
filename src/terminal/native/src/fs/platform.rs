@@ -549,7 +549,7 @@ mod windows {
         if n <= 0 {
             return None;
         }
-        Some(serde_json::json!({
+        let mut obj = serde_json::json!({
             "uiLocale": String::from_utf16_lossy(&locale[..n as usize - 1]),
             "shortDate": info(0x1f)?, // LOCALE_SSHORTDATE
             "shortTime": info(0x79)?, // LOCALE_SSHORTTIME
@@ -557,7 +557,20 @@ mod windows {
             "pm": info(0x29)?,        // LOCALE_S2359
             "decimalSeparator": info(0x0e)?, // LOCALE_SDECIMAL
             "decimalDigits": info(0x11)?.parse::<u8>().ok()?, // LOCALE_IDIGITS
-        }))
+        });
+        if let Some(long_time) = info(0x1003) {
+            // LOCALE_STIMEFORMAT
+            obj["longTime"] = serde_json::json!(long_time);
+        }
+        if let Some(format_locale) = info(0x005c) {
+            // LOCALE_SNAME (user regional format locale, independent of UI display language)
+            obj["formatLocale"] = serde_json::json!(format_locale);
+        }
+        if let Some(cal) = info(0x1009) {
+            // LOCALE_ICALENDARTYPE: "1" = CAL_GREGORIAN
+            obj["gregorian"] = serde_json::json!(cal.trim() == "1");
+        }
+        Some(obj)
     }
     fn unix_ns(ticks: i128) -> i128 {
         (ticks - FILETIME_EPOCH) * 100

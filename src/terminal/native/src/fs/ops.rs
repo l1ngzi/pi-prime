@@ -1276,16 +1276,21 @@ pub fn du(
     let absolute: std::path::PathBuf = platform::long_path(&std::path::absolute(path)?)
         .components()
         .collect();
-    // On SSDs, parallel zero-copy relative-handle NtQueryDirectoryFile outperforms single-threaded
-    // per-directory-authorized MFT IPC by 3x+ while preserving live kernel/filter/ACL semantics.
-    // Route HDD volumes to the sequential-$MFT service where disk seeks dominate.
+    // On SSDs/NVMe, try a ready-only resident `$MFT` query (triggering background warm-up if cold,
+    // never stalling the foreground walk); on spinning HDDs wait synchronously for `$MFT`.
     #[cfg(windows)]
-    if platform::storage_kind(&absolute) == platform::StorageKind::Hdd
-        && let Some(mut result) = super::win_service::du(&absolute, opts, cancel)?
     {
-        result.path = path.to_string_lossy().into_owned();
-        result.elapsed_ms = start.elapsed().as_millis() as u64;
-        return Ok(result);
+        let kind = platform::storage_kind(&absolute);
+        if kind != platform::StorageKind::Network {
+            let warm_only = kind != platform::StorageKind::Hdd;
+            if let Some(mut result) =
+                super::win_service::du(&absolute, opts, warm_only, true, cancel)?
+            {
+                result.path = path.to_string_lossy().into_owned();
+                result.elapsed_ms = start.elapsed().as_millis() as u64;
+                return Ok(result);
+            }
+        }
     }
     let info = platform::entry_info(&absolute).map_err(|e| {
         if e.kind() == std::io::ErrorKind::NotFound {

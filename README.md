@@ -53,7 +53,7 @@ pi install npm:pi-prime
 Or pin a GitHub release tag:
 
 ```bash
-pi install git:github.com/l1ngzi/pi-prime@v0.1.10
+pi install git:github.com/l1ngzi/pi-prime@v0.1.11
 ```
 
 Try once without modifying settings:
@@ -116,7 +116,7 @@ On Windows interactive TUI startups, `pi-prime` checks whether the read-only NTF
 }
 ```
 
-Use `/terminal fs uninstall` to remove an already installed service.
+Use `/terminal fs uninstall` to remove an already installed service. By default, `pi-prime-fs-svc` locks its named pipe to the installing Windows user at Medium integrity or higher (blocking AppContainer and restricted tokens), validates access on the query root directory, and serves warm in-memory `$MFT` + USN indexes across SSD/NVMe and HDD volumes with non-blocking background warming. To enforce per-directory ACL checks on every traversed subdirectory instead, install with `--strict-acl` (persisted across upgrades in SCM) or set `PI_PRIME_MFT_STRICT_ACL=1` in the client environment.
 
 <details>
 <summary>Environment variables (all optional)</summary>

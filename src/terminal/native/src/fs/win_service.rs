@@ -1,6 +1,6 @@
 //! Local SCM lifecycle and the read-only metadata pipe. The service dispatches
 //! only volume graph queries. Filesystem fallback and content indexing run in the client.
-use super::ntfs_mft::{self, MftTreeEntry, NtfsVolumeManager};
+use super::ntfs_mft::{self, MftTreeEntry, NtfsVolumeManager, QueryPolicy};
 use super::ops::{Du, DuOptions};
 use super::tree::{TreeQueryOptions, TreeQueryResult};
 use super::{PIPE_NAME, check_cancel};
@@ -32,6 +32,28 @@ const SERVICE: &str = "pi-prime-fs-svc";
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 const CONNECT_MS: u32 = 50;
 const REQUEST_LIMIT: u64 = 512 * 1024;
+// Explicit client access mask for the metadata named pipe WITHOUT FILE_CREATE_PIPE_INSTANCE (0x4):
+// FILE_READ_DATA (0x1) | FILE_WRITE_DATA (0x2) | FILE_READ_ATTRIBUTES (0x80)
+// | FILE_WRITE_ATTRIBUTES (0x100) | SYNCHRONIZE (0x100000).
+// Server ACE grants 0x0012019b (adding FILE_READ_EA, FILE_WRITE_EA, READ_CONTROL, still excluding 0x4).
+const PIPE_CLIENT_OPEN_ACCESS: u32 =
+    FILE_READ_DATA | FILE_WRITE_DATA | FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES | SYNCHRONIZE;
+const PIPE_OWNER_SDDL_MASK: &str = "0x0012019b";
+
+fn default_true() -> bool {
+    true
+}
+
+fn env_strict_acl() -> bool {
+    std::env::var("PI_PRIME_MFT_STRICT_ACL")
+        .ok()
+        .is_some_and(|v| {
+            matches!(
+                v.trim().to_ascii_lowercase().as_str(),
+                "1" | "true" | "yes" | "on"
+            )
+        })
+}
 
 fn wide(s: impl AsRef<OsStr>) -> Vec<u16> {
     s.as_ref().encode_wide().chain([0]).collect()
@@ -364,6 +386,18 @@ enum Operation {
         #[serde(flatten)]
         options: DuOptions,
     },
+    #[serde(rename = "shell_du_v2")]
+    DuV2 {
+        path: PathBuf,
+        #[serde(default = "default_true")]
+        strict_acl: bool,
+        #[serde(default)]
+        warm_only: bool,
+        #[serde(default)]
+        trigger_warm: bool,
+        #[serde(flatten)]
+        options: DuOptions,
+    },
     #[serde(rename = "query_tree")]
     QueryTreeLegacy {
         path: PathBuf,
@@ -376,12 +410,54 @@ enum Operation {
         #[serde(flatten)]
         options: TreeQueryOptions,
     },
+    #[serde(rename = "query_tree_v2")]
+    QueryTreeV2 {
+        path: PathBuf,
+        #[serde(default = "default_true")]
+        strict_acl: bool,
+        #[serde(default)]
+        warm_only: bool,
+        #[serde(default)]
+        trigger_warm: bool,
+        #[serde(flatten)]
+        options: TreeQueryOptions,
+    },
     LsDir {
         path: PathBuf,
     },
     WalkDir {
         path: PathBuf,
     },
+    #[serde(rename = "walk_dir_v2")]
+    WalkDirV2 {
+        path: PathBuf,
+        #[serde(default = "default_true")]
+        strict_acl: bool,
+        #[serde(default)]
+        warm_only: bool,
+        #[serde(default)]
+        trigger_warm: bool,
+    },
+}
+#[derive(Debug)]
+struct AuthDenied(io::Error);
+impl std::fmt::Display for AuthDenied {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.0)
+    }
+}
+impl std::error::Error for AuthDenied {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.0)
+    }
+}
+fn is_access_denied(err: &anyhow::Error) -> bool {
+    err.chain().any(|cause| {
+        cause.downcast_ref::<io::Error>().is_some_and(|io_err| {
+            io_err.kind() == io::ErrorKind::PermissionDenied
+                || io_err.raw_os_error() == Some(ERROR_ACCESS_DENIED as i32)
+        })
+    })
 }
 fn send(w: &mut impl Write, reply: &impl Serialize) -> Result<()> {
     serde_json::to_writer(&mut *w, reply)?;
@@ -413,7 +489,22 @@ fn answer<T: Serialize>(w: &mut impl Write, id: u64, result: Result<Option<T>>) 
                 result: Value::Null,
             },
         ),
-        Err(e) => send(w, &json!({"id":id,"ok":false,"error":e.to_string()})),
+        Err(e) => {
+            let code = if e.is::<AuthDenied>() {
+                Some("auth_denied")
+            } else if is_access_denied(&e) {
+                Some("access_denied")
+            } else {
+                None
+            };
+            match code {
+                Some(code) => send(
+                    w,
+                    &json!({"id":id,"ok":false,"code":code,"error":e.to_string()}),
+                ),
+                None => send(w, &json!({"id":id,"ok":false,"error":e.to_string()})),
+            }
+        }
     }
 }
 
@@ -562,13 +653,110 @@ pub(super) fn open_client_child(
     Ok(Some(handle))
 }
 
+fn access_denied() -> io::Error {
+    io::Error::from_raw_os_error(ERROR_ACCESS_DENIED as i32)
+}
+
+/// Fail-closed validation of an impersonated client token:
+/// requires Mandatory Integrity Level >= Medium (S-1-16-8192), non-AppContainer,
+/// and zero restricting SIDs (rejecting sandboxed/restricted tokens even for the owner SID,
+/// while permitting standard Medium-IL UAC split tokens).
+fn validate_client_token(tok: &OwnedHandle) -> io::Result<()> {
+    let raw = tok.as_raw_handle().cast();
+
+    // 1. Mandatory Integrity Level >= SECURITY_MANDATORY_MEDIUM_RID (0x2000).
+    let mut size = 0u32;
+    unsafe {
+        GetTokenInformation(raw, TokenIntegrityLevel, null_mut(), 0, &mut size);
+    }
+    if (size as usize) < size_of::<TOKEN_MANDATORY_LABEL>() {
+        return Err(access_denied());
+    }
+    let mut buf = vec![0usize; (size as usize).div_ceil(size_of::<usize>())];
+    ok(unsafe {
+        GetTokenInformation(
+            raw,
+            TokenIntegrityLevel,
+            buf.as_mut_ptr().cast(),
+            size,
+            &mut size,
+        )
+    })
+    .map_err(|_| access_denied())?;
+    let label = unsafe { &*buf.as_ptr().cast::<TOKEN_MANDATORY_LABEL>() };
+    let sid = label.Label.Sid;
+    if sid.is_null() || unsafe { IsValidSid(sid) } == 0 {
+        return Err(access_denied());
+    }
+    let auth = unsafe { &*GetSidIdentifierAuthority(sid) };
+    if auth.Value != [0, 0, 0, 0, 0, 16] {
+        return Err(access_denied());
+    }
+    let sub_count = unsafe { *GetSidSubAuthorityCount(sid) };
+    if sub_count == 0 {
+        return Err(access_denied());
+    }
+    let rid = unsafe { *GetSidSubAuthority(sid, u32::from(sub_count - 1)) };
+    if rid < SECURITY_MANDATORY_MEDIUM_RID as u32 {
+        return Err(access_denied());
+    }
+
+    // 2. Reject AppContainer tokens (UWP / MSIX / Edge / sandboxed workers).
+    let mut is_app_container = 1u32;
+    let mut app_size = size_of::<u32>() as u32;
+    ok(unsafe {
+        GetTokenInformation(
+            raw,
+            TokenIsAppContainer,
+            (&mut is_app_container as *mut u32).cast(),
+            app_size,
+            &mut app_size,
+        )
+    })
+    .map_err(|_| access_denied())?;
+    if is_app_container != 0 {
+        return Err(access_denied());
+    }
+
+    // 3. Reject tokens carrying restricting SIDs (fail-closed on query failure, unlike IsTokenRestricted).
+    let mut rs_size = 0u32;
+    unsafe {
+        GetTokenInformation(raw, TokenRestrictedSids, null_mut(), 0, &mut rs_size);
+    }
+    if (rs_size as usize) < size_of::<u32>() {
+        return Err(access_denied());
+    }
+    let mut rs_buf = vec![
+        0usize;
+        (rs_size as usize)
+            .max(size_of::<TOKEN_GROUPS>())
+            .div_ceil(size_of::<usize>())
+    ];
+    ok(unsafe {
+        GetTokenInformation(
+            raw,
+            TokenRestrictedSids,
+            rs_buf.as_mut_ptr().cast(),
+            rs_size,
+            &mut rs_size,
+        )
+    })
+    .map_err(|_| access_denied())?;
+    let restricted_count = unsafe { (*rs_buf.as_ptr().cast::<TOKEN_GROUPS>()).GroupCount };
+    if restricted_count != 0 {
+        return Err(access_denied());
+    }
+
+    Ok(())
+}
+
 impl Connection {
     fn caller_auth(&self) -> Result<CallerAuth> {
         #[cfg(test)]
         if self.fixture {
             return Ok(CallerAuth::TestBypass);
         }
-        ok(unsafe { ImpersonateNamedPipeClient(self.pipe.raw()) })?;
+        ok(unsafe { ImpersonateNamedPipeClient(self.pipe.raw()) }).map_err(AuthDenied)?;
         struct Revert;
         impl Drop for Revert {
             fn drop(&mut self) {
@@ -586,8 +774,10 @@ impl Connection {
                 1,
                 &mut raw_tok,
             )
-        })?;
-        let raw_tok = owned(raw_tok)?;
+        })
+        .map_err(AuthDenied)?;
+        let raw_tok = owned(raw_tok).map_err(AuthDenied)?;
+        validate_client_token(&raw_tok).map_err(AuthDenied)?;
         let mut dup_tok = null_mut();
         ok(unsafe {
             DuplicateTokenEx(
@@ -598,8 +788,11 @@ impl Connection {
                 TokenImpersonation,
                 &mut dup_tok,
             )
-        })?;
-        Ok(CallerAuth::Token(Arc::new(owned(dup_tok)?)))
+        })
+        .map_err(AuthDenied)?;
+        Ok(CallerAuth::Token(Arc::new(
+            owned(dup_tok).map_err(AuthDenied)?,
+        )))
     }
 }
 struct Connection {
@@ -609,7 +802,13 @@ struct Connection {
     busy: AtomicBool,
     cancel: AtomicBool,
 }
-fn handle(client: &Connection, manager: &NtfsVolumeManager, stop: &AtomicBool) -> Result<()> {
+fn handle(
+    client: &Connection,
+    service_strict_acl: bool,
+    manager: &NtfsVolumeManager,
+    stop: &AtomicBool,
+    service_stop: Option<&'static AtomicBool>,
+) -> Result<()> {
     let transfer = Transfer {
         pipe: &client.pipe,
         budget: Budget {
@@ -649,18 +848,52 @@ fn handle(client: &Connection, manager: &NtfsVolumeManager, stop: &AtomicBool) -
         match op {
             Operation::Ping => send(
                 &mut writer,
-                &json!({"id":id,"ok":true,"protocol_version":1,"version":VERSION}),
+                &json!({"id":id,"ok":true,"protocol_version":1,"version":VERSION,"strict_acl":service_strict_acl}),
             )?,
             Operation::Stats => {
-                let mut stats = manager.stats();
-                stats["backend"] = json!("mft_service");
-                answer(&mut writer, id, Ok(Some(stats)))?;
+                let result = client.caller_auth().map(|_auth| {
+                    let mut stats = manager.stats();
+                    stats["backend"] = json!("mft_service");
+                    stats["strict_acl"] = json!(service_strict_acl);
+                    Some(stats)
+                });
+                answer(&mut writer, id, result)?;
             }
             Operation::Du { path, options } => {
+                // Legacy v1 clients expect strict per-directory ACL checks and synchronous loads.
                 let result = client
                     .caller_auth()
                     .and_then(|auth| {
-                        manager.query(&path, cancel, |g| g.du(&path, &options, &auth, cancel))
+                        manager.query(&path, cancel, |g| {
+                            g.du(&path, &options, &auth, true, cancel)
+                        })
+                    })
+                    .map(|r| {
+                        r.map(|mut du| {
+                            du.backend = "mft_service".into();
+                            du
+                        })
+                    });
+                answer(&mut writer, id, result)?;
+            }
+            Operation::DuV2 {
+                path,
+                strict_acl,
+                warm_only,
+                trigger_warm,
+                options,
+            } => {
+                let effective_strict = service_strict_acl || strict_acl;
+                let policy = QueryPolicy {
+                    warm_only,
+                    trigger_warm,
+                };
+                let result = client
+                    .caller_auth()
+                    .and_then(|auth| {
+                        manager.query_with(&path, policy, cancel, service_stop, |g| {
+                            g.du(&path, &options, &auth, effective_strict, cancel)
+                        })
                     })
                     .map(|r| {
                         r.map(|mut du| {
@@ -688,7 +921,7 @@ fn handle(client: &Connection, manager: &NtfsVolumeManager, stop: &AtomicBool) -
                 }
                 let result = client.caller_auth().and_then(|auth| {
                     manager.query(&path, cancel, |g| {
-                        g.query_tree(&path, &options, &auth, cancel)
+                        g.query_tree(&path, &options, &auth, true, cancel)
                     })
                 });
                 answer(
@@ -716,7 +949,46 @@ fn handle(client: &Connection, manager: &NtfsVolumeManager, stop: &AtomicBool) -
                 }
                 let result = client.caller_auth().and_then(|auth| {
                     manager.query(&path, cancel, |g| {
-                        g.query_tree(&path, &options, &auth, cancel)
+                        g.query_tree(&path, &options, &auth, true, cancel)
+                    })
+                });
+                answer(
+                    &mut writer,
+                    id,
+                    result.map(|r| {
+                        r.map(|mut r| {
+                            r.backend = "mft_service".into();
+                            r
+                        })
+                    }),
+                )?;
+            }
+            Operation::QueryTreeV2 {
+                path,
+                strict_acl,
+                warm_only,
+                trigger_warm,
+                options,
+            } => {
+                if options.spill.is_some() {
+                    answer(
+                        &mut writer,
+                        id,
+                        Err::<Option<TreeQueryResult>, _>(anyhow::anyhow!(
+                            "Spill output is not permitted on the read-only service"
+                        )),
+                    )?;
+                    client.busy.store(false, Ordering::Relaxed);
+                    continue;
+                }
+                let effective_strict = service_strict_acl || strict_acl;
+                let policy = QueryPolicy {
+                    warm_only,
+                    trigger_warm,
+                };
+                let result = client.caller_auth().and_then(|auth| {
+                    manager.query_with(&path, policy, cancel, service_stop, |g| {
+                        g.query_tree(&path, &options, &auth, effective_strict, cancel)
                     })
                 });
                 answer(
@@ -735,33 +1007,78 @@ fn handle(client: &Connection, manager: &NtfsVolumeManager, stop: &AtomicBool) -
                 id,
                 client
                     .caller_auth()
-                    .and_then(|auth| manager.query(&path, cancel, |g| Ok(g.ls_dir(&path, &auth)))),
+                    .and_then(|auth| manager.query(&path, cancel, |g| g.ls_dir(&path, &auth))),
             )?,
             Operation::WalkDir { path } => answer(
                 &mut writer,
                 id,
                 client.caller_auth().and_then(|auth| {
-                    manager.query(&path, cancel, |g| g.walk_tree(&path, &auth, cancel))
+                    manager.query(&path, cancel, |g| g.walk_tree(&path, &auth, true, cancel))
                 }),
             )?,
+            Operation::WalkDirV2 {
+                path,
+                strict_acl,
+                warm_only,
+                trigger_warm,
+            } => {
+                let effective_strict = service_strict_acl || strict_acl;
+                let policy = QueryPolicy {
+                    warm_only,
+                    trigger_warm,
+                };
+                answer(
+                    &mut writer,
+                    id,
+                    client.caller_auth().and_then(|auth| {
+                        manager.query_with(&path, policy, cancel, service_stop, |g| {
+                            g.walk_tree(&path, &auth, effective_strict, cancel)
+                        })
+                    }),
+                )?;
+            }
         }
         client.busy.store(false, Ordering::Relaxed);
     }
 }
 
+fn pipe_sddl(sid: &str) -> Result<String> {
+    Ok(format!(
+        "D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;{PIPE_OWNER_SDDL_MASK};;;{})S:(ML;;NWNR;;;ME)",
+        canonical_sid(sid)?
+    ))
+}
+
 fn serve(
     name: &str,
     sid: &str,
+    strict_acl: bool,
     manager: &NtfsVolumeManager,
     stop: &AtomicBool,
+    service_stop: Option<&'static AtomicBool>,
     ready: impl FnOnce() -> Result<()>,
 ) -> Result<()> {
-    let sd = descriptor(&format!(
-        "D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;{})",
-        canonical_sid(sid)?
-    ))?;
     #[cfg(test)]
     let fixture = name != PIPE_NAME;
+    // In production the service runs as LocalSystem (granted GA), so the owner ACE excludes
+    // FILE_CREATE_PIPE_INSTANCE (0x4). Unprivileged test fixtures run as the owner SID itself
+    // and need to create multiple listening instances for concurrency tests.
+    let sddl = {
+        #[cfg(test)]
+        if fixture && !elevated() {
+            format!(
+                "D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;{})S:(ML;;NWNR;;;ME)",
+                canonical_sid(sid)?
+            )
+        } else {
+            pipe_sddl(sid)?
+        }
+        #[cfg(not(test))]
+        {
+            pipe_sddl(sid)?
+        }
+    };
+    let sd = descriptor(&sddl)?;
     let name = wide(name);
     let mut next = listen(&name, &sd, true)?;
     let clients = Mutex::new(Vec::<Weak<Connection>>::new());
@@ -810,10 +1127,6 @@ fn serve(
         });
         let result = (|| -> Result<()> {
             while !stop.load(Ordering::Relaxed) {
-                if clients.lock().unwrap().len() >= 64 {
-                    std::thread::sleep(Duration::from_millis(25));
-                    continue;
-                }
                 let budget = Budget {
                     cancel: Some(stop),
                     deadline: None,
@@ -822,20 +1135,47 @@ fn serve(
                     if stop.load(Ordering::Relaxed) {
                         break;
                     }
+                    // A client may connect and immediately close the pipe before ConnectNamedPipe
+                    // completes (ERROR_NO_DATA / ERROR_PIPE_NOT_CONNECTED / ERROR_BROKEN_PIPE).
+                    // Swap in a fresh listening instance before dropping the dead handle so one
+                    // transient client disconnect never tears down the service.
+                    if matches!(
+                        e.raw_os_error(),
+                        Some(c)
+                            if c == ERROR_NO_DATA as i32
+                                || c == ERROR_PIPE_NOT_CONNECTED as i32
+                                || c == ERROR_BROKEN_PIPE as i32
+                                || c == ERROR_OPERATION_ABORTED as i32
+                    ) {
+                        let listening = listen(&name, &sd, false)?;
+                        drop(std::mem::replace(&mut next, listening));
+                        continue;
+                    }
                     return Err(e.into());
                 }
                 // Keep ownership of the name between connections.
                 let listening = listen(&name, &sd, false)?;
+                let accepted = std::mem::replace(&mut next, listening);
+                let at_capacity = {
+                    let mut list = clients.lock().unwrap();
+                    list.retain(|weak| weak.strong_count() > 0);
+                    list.len() >= 64
+                };
+                if at_capacity {
+                    // Fail fast when saturated instead of leaving a newly connected client blocked.
+                    drop(accepted);
+                    continue;
+                }
                 let connected = Arc::new(Connection {
                     #[cfg(test)]
                     fixture,
-                    pipe: std::mem::replace(&mut next, listening),
+                    pipe: accepted,
                     busy: false.into(),
                     cancel: false.into(),
                 });
                 clients.lock().unwrap().push(Arc::downgrade(&connected));
                 std::thread::Builder::new().spawn_scoped(scope, move || {
-                    let _ = handle(&connected, manager, stop);
+                    let _ = handle(&connected, strict_acl, manager, stop, service_stop);
                 })?;
             }
             Ok(())
@@ -852,18 +1192,25 @@ struct Reply<T> {
     ok: bool,
     result: Option<T>,
     error: Option<String>,
+    #[serde(default)]
+    code: Option<String>,
     version: Option<String>,
     protocol_version: Option<u32>,
+    #[serde(default)]
+    strict_acl: Option<bool>,
 }
 struct MftClient {
     pipe: Pipe,
     next: u64,
 }
 #[derive(Debug)]
-struct QueryError(String);
+struct QueryError {
+    message: String,
+    code: Option<String>,
+}
 impl std::fmt::Display for QueryError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.0)
+        f.write_str(&self.message)
     }
 }
 impl std::error::Error for QueryError {}
@@ -874,7 +1221,7 @@ impl MftClient {
             owned(unsafe {
                 CreateFileW(
                     name.as_ptr(),
-                    GENERIC_READ | GENERIC_WRITE,
+                    PIPE_CLIENT_OPEN_ACCESS,
                     0,
                     null_mut(),
                     OPEN_EXISTING,
@@ -944,16 +1291,17 @@ impl MftClient {
             "Invalid metadata response frame"
         );
         if !reply.ok {
-            return Err(QueryError(
-                reply
+            return Err(QueryError {
+                message: reply
                     .error
                     .unwrap_or_else(|| "Metadata query failed".into()),
-            )
+                code: reply.code,
+            }
             .into());
         }
         Ok(reply)
     }
-    fn ping(&mut self, deadline: Instant) -> Result<String> {
+    fn ping_info(&mut self, deadline: Instant) -> Result<(String, Option<bool>)> {
         let r = self.request::<Value>(
             json!({"op":"ping"}),
             Budget {
@@ -965,14 +1313,35 @@ impl MftClient {
             r.protocol_version == Some(1),
             "Unsupported metadata protocol"
         );
-        r.version.context("Missing service version")
+        let version = r.version.context("Missing service version")?;
+        Ok((version, r.strict_acl))
+    }
+    #[cfg(test)]
+    fn ping(&mut self, deadline: Instant) -> Result<String> {
+        self.ping_info(deadline).map(|(v, _)| v)
     }
 }
 
-fn remote<T: DeserializeOwned>(request: Value, cancel: &AtomicBool) -> Result<Option<T>> {
+enum RemoteOutcome<T> {
+    Value(T),
+    /// Service responded cleanly with `null` (e.g. cold warm_only miss or unsupported volume).
+    Miss,
+    /// Service was unreachable or failed during transport.
+    Unavailable,
+    LegacyUnsupported,
+    AuthDenied,
+    AccessDenied,
+}
+
+fn remote_outcome<T: DeserializeOwned>(
+    request: Value,
+    retry_on_disconnect: bool,
+    cancel: &AtomicBool,
+) -> Result<RemoteOutcome<T>> {
     thread_local! { static CLIENT:RefCell<Option<MftClient>> = const {RefCell::new(None)}; }
+    let attempts = if retry_on_disconnect { 2 } else { 1 };
     CLIENT.with_borrow_mut(|slot| {
-        for _ in 0..2 {
+        for _ in 0..attempts {
             check_cancel(cancel)?;
             if slot.is_none() {
                 *slot = MftClient::connect(PIPE_NAME, CONNECT_MS, None).ok();
@@ -985,15 +1354,48 @@ fn remote<T: DeserializeOwned>(request: Value, cancel: &AtomicBool) -> Result<Op
                     deadline: None,
                 },
             ) {
-                Ok(reply) => return Ok(reply.result),
-                Err(e) if e.is::<QueryError>() => return Ok(None),
-                Err(_) => *slot = None,
+                Ok(reply) => {
+                    return Ok(match reply.result {
+                        Some(v) => RemoteOutcome::Value(v),
+                        None => RemoteOutcome::Miss,
+                    });
+                }
+                Err(e) => {
+                    if let Some(qe) = e.downcast_ref::<QueryError>() {
+                        return Ok(match qe.code.as_deref() {
+                            Some("auth_denied") => RemoteOutcome::AuthDenied,
+                            Some("access_denied") => RemoteOutcome::AccessDenied,
+                            _ if qe.message == "Invalid metadata request" => {
+                                RemoteOutcome::LegacyUnsupported
+                            }
+                            _ => RemoteOutcome::Unavailable,
+                        });
+                    }
+                    *slot = None;
+                }
             }
         }
         check_cancel(cancel)?;
-        Ok(None)
+        Ok(RemoteOutcome::Unavailable)
     })
 }
+
+fn remote<T: DeserializeOwned>(request: Value, cancel: &AtomicBool) -> Result<Option<T>> {
+    match remote_outcome(request, true, cancel)? {
+        RemoteOutcome::Value(v) => Ok(Some(v)),
+        _ => Ok(None),
+    }
+}
+
+fn installed_service_strict_acl() -> bool {
+    match service_process_and_config() {
+        Ok(None) => false,
+        Ok(Some((_, Some(cfg)))) => cfg.strict_acl(),
+        // Fail closed whenever SCM status or service configuration cannot be verified.
+        Ok(Some((_, None))) | Err(_) => true,
+    }
+}
+
 pub(super) fn with_volume_stats(mut stats: Value, cancel: &AtomicBool) -> Result<Value> {
     let volume = if elevated() {
         Some(ntfs_mft::local().stats())
@@ -1011,19 +1413,50 @@ pub(super) fn with_volume_stats(mut stats: Value, cancel: &AtomicBool) -> Result
 pub(super) fn query_tree(
     path: &Path,
     opts: &TreeQueryOptions,
+    warm_only: bool,
+    trigger_warm: bool,
     cancel: &AtomicBool,
 ) -> Result<Option<TreeQueryResult>> {
+    let Some(path_str) = path.to_str() else {
+        return Ok(None);
+    };
+    let client_strict = env_strict_acl();
     let mut request = serde_json::to_value(opts)?;
-    // An older service would silently fold SYSTEM into HIDDEN, even on returned entries.
-    request["op"] = json!("query_tree_attrs");
-    request["path"] = json!(path);
-    if let Some(result) = remote(request, cancel)? {
-        return Ok(Some(result));
+    request["op"] = json!("query_tree_v2");
+    request["path"] = json!(path_str);
+    request["strict_acl"] = json!(client_strict);
+    request["warm_only"] = json!(warm_only);
+    request["trigger_warm"] = json!(trigger_warm);
+    match remote_outcome(request, !warm_only, cancel)? {
+        RemoteOutcome::Value(result) => return Ok(Some(result)),
+        RemoteOutcome::AccessDenied => return Err(access_denied().into()),
+        // Service already processed warm_only miss (including any background warm-up) or auth denial.
+        RemoteOutcome::AuthDenied | RemoteOutcome::Miss => return Ok(None),
+        RemoteOutcome::LegacyUnsupported if !warm_only => {
+            // Backward compatibility with an older v0.1.10 service on HDDs.
+            let mut legacy = serde_json::to_value(opts)?;
+            legacy["op"] = json!("query_tree_attrs");
+            legacy["path"] = json!(path_str);
+            match remote_outcome(legacy, true, cancel)? {
+                RemoteOutcome::Value(result) => return Ok(Some(result)),
+                RemoteOutcome::AccessDenied => return Err(access_denied().into()),
+                RemoteOutcome::AuthDenied | RemoteOutcome::Miss => return Ok(None),
+                _ => {}
+            }
+        }
+        RemoteOutcome::LegacyUnsupported | RemoteOutcome::Unavailable => {}
     }
     if elevated() {
         let auth = CallerAuth::CurrentProcess;
+        let strict = client_strict || installed_service_strict_acl();
+        let policy = QueryPolicy {
+            warm_only,
+            trigger_warm,
+        };
         let result = ntfs_mft::local()
-            .query(path, cancel, |g| g.query_tree(path, opts, &auth, cancel))
+            .query_with(path, policy, cancel, None, |g| {
+                g.query_tree(path, opts, &auth, strict, cancel)
+            })
             .ok()
             .flatten();
         check_cancel(cancel)?;
@@ -1031,22 +1464,58 @@ pub(super) fn query_tree(
     }
     Ok(None)
 }
-pub(super) fn du(path: &Path, opts: &DuOptions, cancel: &AtomicBool) -> Result<Option<Du>> {
+pub(super) fn du(
+    path: &Path,
+    opts: &DuOptions,
+    warm_only: bool,
+    trigger_warm: bool,
+    cancel: &AtomicBool,
+) -> Result<Option<Du>> {
+    let Some(path_str) = path.to_str() else {
+        return Ok(None);
+    };
+    let client_strict = env_strict_acl();
     let mut request = serde_json::to_value(opts)?;
-    // Older v1 services ignore unknown option fields. A distinct verb makes those services decline.
-    request["op"] = json!(if opts.skip_hidden || opts.skip_root_hidden == Some(true) {
-        "shell_du_attrs"
-    } else {
-        "shell_du"
-    });
-    request["path"] = json!(path);
-    if let Some(result) = remote(request, cancel)? {
-        return Ok(Some(result));
+    request["op"] = json!("shell_du_v2");
+    request["path"] = json!(path_str);
+    request["strict_acl"] = json!(client_strict);
+    request["warm_only"] = json!(warm_only);
+    request["trigger_warm"] = json!(trigger_warm);
+    match remote_outcome(request, !warm_only, cancel)? {
+        RemoteOutcome::Value(result) => return Ok(Some(result)),
+        // Preserve caller-token error_count handling in ops::du and avoid duplicate local warm-up.
+        RemoteOutcome::AuthDenied | RemoteOutcome::AccessDenied | RemoteOutcome::Miss => {
+            return Ok(None);
+        }
+        RemoteOutcome::LegacyUnsupported if !warm_only => {
+            let mut legacy = serde_json::to_value(opts)?;
+            legacy["op"] = json!(if opts.skip_hidden || opts.skip_root_hidden == Some(true) {
+                "shell_du_attrs"
+            } else {
+                "shell_du"
+            });
+            legacy["path"] = json!(path_str);
+            match remote_outcome(legacy, true, cancel)? {
+                RemoteOutcome::Value(result) => return Ok(Some(result)),
+                RemoteOutcome::AuthDenied | RemoteOutcome::AccessDenied | RemoteOutcome::Miss => {
+                    return Ok(None);
+                }
+                _ => {}
+            }
+        }
+        RemoteOutcome::LegacyUnsupported | RemoteOutcome::Unavailable => {}
     }
     if elevated() {
         let auth = CallerAuth::CurrentProcess;
+        let strict = client_strict || installed_service_strict_acl();
+        let policy = QueryPolicy {
+            warm_only,
+            trigger_warm,
+        };
         let result = ntfs_mft::local()
-            .query(path, cancel, |g| g.du(path, opts, &auth, cancel))
+            .query_with(path, policy, cancel, None, |g| {
+                g.du(path, opts, &auth, strict, cancel)
+            })
             .ok()
             .flatten();
         check_cancel(cancel)?;
@@ -1058,13 +1527,51 @@ pub(super) fn walk(
     path: &Path,
     cancel: &AtomicBool,
 ) -> Result<Option<(Vec<MftTreeEntry>, &'static str)>> {
-    if let Some(entries) = remote(json!({"op":"walk_dir","path":path}), cancel)? {
-        return Ok(Some((entries, "mft_service")));
+    let Some(path_str) = path.to_str() else {
+        return Ok(None);
+    };
+    let kind = super::platform::storage_kind(path);
+    if kind == super::platform::StorageKind::Network {
+        return Ok(None);
+    }
+    let warm_only = kind != super::platform::StorageKind::Hdd;
+    let trigger_warm = true;
+    let client_strict = env_strict_acl();
+    match remote_outcome(
+        json!({
+            "op":"walk_dir_v2",
+            "path":path_str,
+            "strict_acl":client_strict,
+            "warm_only":warm_only,
+            "trigger_warm":trigger_warm
+        }),
+        !warm_only,
+        cancel,
+    )? {
+        RemoteOutcome::Value(entries) => return Ok(Some((entries, "mft_service"))),
+        RemoteOutcome::AuthDenied | RemoteOutcome::AccessDenied | RemoteOutcome::Miss => {
+            return Ok(None);
+        }
+        RemoteOutcome::LegacyUnsupported if !warm_only => {
+            if let RemoteOutcome::Value(entries) =
+                remote_outcome(json!({"op":"walk_dir","path":path_str}), true, cancel)?
+            {
+                return Ok(Some((entries, "mft_service")));
+            }
+        }
+        RemoteOutcome::LegacyUnsupported | RemoteOutcome::Unavailable => {}
     }
     if elevated() {
         let auth = CallerAuth::CurrentProcess;
+        let strict = client_strict || installed_service_strict_acl();
+        let policy = QueryPolicy {
+            warm_only,
+            trigger_warm,
+        };
         let result = ntfs_mft::local()
-            .query(path, cancel, |g| g.walk_tree(path, &auth, cancel))
+            .query_with(path, policy, cancel, None, |g| {
+                g.walk_tree(path, &auth, strict, cancel)
+            })
             .ok()
             .flatten();
         check_cancel(cancel)?;
@@ -1095,23 +1602,25 @@ unsafe fn from_wide_z(p: *const u16) -> OsString {
     }
 }
 impl ServiceConfig {
-    fn metadata(target: &Path, sid: &str) -> Self {
+    fn metadata(target: &Path, sid: &str, strict_acl: bool) -> Self {
+        let mut args: Vec<&OsStr> = vec![
+            target.as_os_str(),
+            "--fs-service".as_ref(),
+            "--user-sid".as_ref(),
+            sid.as_ref(),
+        ];
+        if strict_acl {
+            args.push("--strict-acl".as_ref());
+        }
         Self {
-            command: quoted(&[
-                target.as_os_str(),
-                "--fs-service".as_ref(),
-                "--user-sid".as_ref(),
-                sid.as_ref(),
-            ]),
+            command: quoted(&args),
             account: wide("LocalSystem"),
             kind: SERVICE_WIN32_OWN_PROCESS,
             start: SERVICE_AUTO_START,
             error_control: SERVICE_ERROR_NORMAL,
         }
     }
-    // An administrator may have repurposed the SCM entry. Its configuration
-    // can be replaced, but only an identifiable installed copy is ours to remove.
-    fn installed_copy(&self) -> Option<PathBuf> {
+    fn parse_service_args(&self) -> Option<(PathBuf, Option<String>, bool)> {
         let mut argc = 0;
         let argv = unsafe { (shell32().ok()?.argv)(self.command.as_ptr(), &mut argc) };
         if argv.is_null() {
@@ -1122,33 +1631,41 @@ impl ServiceConfig {
             .iter()
             .map(|&arg| unsafe { from_wide_z(arg) })
             .collect();
-        if !matches!(args.len(), 2 | 4)
-            || args[1] != "--fs-service"
-            || (args.len() == 4
-                && (args[2] != "--user-sid"
-                    || !args[3].to_str().is_some_and(|s| canonical_sid(s).is_ok())))
-        {
+        if args.len() < 2 || args[1] != "--fs-service" {
             return None;
+        }
+        let mut sid: Option<String> = None;
+        let mut strict_acl = false;
+        let mut i = 2;
+        while i < args.len() {
+            match args[i].to_str() {
+                Some("--user-sid") if sid.is_none() => {
+                    i += 1;
+                    let raw = args.get(i)?.to_str()?;
+                    sid = Some(canonical_sid(raw).ok()?);
+                }
+                Some("--strict-acl") if !strict_acl => {
+                    strict_acl = true;
+                }
+                _ => return None,
+            }
+            i += 1;
         }
         let path = PathBuf::from(&args[0]);
         valid_target(&path).ok()?;
-        Some(path)
+        Some((path, sid, strict_acl))
+    }
+    // An administrator may have repurposed the SCM entry. Its configuration
+    // can be replaced, but only an identifiable installed copy is ours to remove.
+    fn installed_copy(&self) -> Option<PathBuf> {
+        self.parse_service_args().map(|(path, _, _)| path)
     }
     fn user_sid(&self) -> Option<String> {
-        let mut argc = 0;
-        let argv = unsafe { (shell32().ok()?.argv)(self.command.as_ptr(), &mut argc) };
-        if argv.is_null() {
-            return None;
-        }
-        let _release = Local(argv.cast());
-        let args: Vec<_> = unsafe { std::slice::from_raw_parts(argv, argc as usize) }
-            .iter()
-            .map(|&arg| unsafe { from_wide_z(arg) })
-            .collect();
-        if args.len() == 4 && args[1] == "--fs-service" && args[2] == "--user-sid" {
-            return canonical_sid(args[3].to_str()?).ok();
-        }
-        None
+        self.parse_service_args().and_then(|(_, sid, _)| sid)
+    }
+    fn strict_acl(&self) -> bool {
+        self.parse_service_args()
+            .is_some_and(|(_, _, strict)| strict)
     }
     fn is_local_system(&self) -> bool {
         let n = self
@@ -1482,17 +1999,21 @@ pub(super) fn status() -> Value {
         Ok(p) => p.is_some(),
         Err(e) => e.raw_os_error() == Some(ERROR_ACCESS_DENIED as i32),
     };
+    let configured_strict_acl = match &query {
+        Ok(Some((_, Some(cfg)))) => Some(cfg.strict_acl()),
+        _ => None,
+    };
     let running = query
         .ok()
         .flatten()
         .map(|(p, _)| p)
         .filter(|p| p.dwCurrentState == SERVICE_RUNNING);
-    let (version, pipe_error) = match running.as_ref() {
-        None => (None, None),
+    let (version, live_strict_acl, pipe_error) = match running.as_ref() {
+        None => (None, None, None),
         Some(p) => {
             let overall = Instant::now() + Duration::from_millis(350);
             let mut last_err: Option<&'static str> = None;
-            let mut got: Option<String> = None;
+            let mut got: Option<(String, Option<bool>)> = None;
             for attempt in 0..2 {
                 let remaining = overall.saturating_duration_since(Instant::now());
                 if remaining.is_zero() {
@@ -1500,10 +2021,10 @@ pub(super) fn status() -> Value {
                 }
                 let connect_ms = remaining.as_millis().min(CONNECT_MS as u128).max(1) as u32;
                 match MftClient::connect(PIPE_NAME, connect_ms, Some(p.dwProcessId))
-                    .and_then(|mut client| client.ping(overall))
+                    .and_then(|mut client| client.ping_info(overall))
                 {
-                    Ok(v) => {
-                        got = Some(v);
+                    Ok(info) => {
+                        got = Some(info);
                         last_err = None;
                         break;
                     }
@@ -1521,17 +2042,23 @@ pub(super) fn status() -> Value {
                     }
                 }
             }
-            (got, last_err)
+            match got {
+                Some((v, live_strict)) => (Some(v), live_strict, last_err),
+                None => (None, None, last_err),
+            }
         }
     };
+    let strict_acl = live_strict_acl.or(configured_strict_acl);
     json!({"supported":true,"installed":installed,"running":running.is_some(),"reachable":version.is_some(),
         "service_state":service_state,"pipe_error":pipe_error,"supports_ensure":true,"managed":managed,
+        "strict_acl":strict_acl,"configured_strict_acl":configured_strict_acl,"live_strict_acl":live_strict_acl,
         "version":version,"binary_version":VERSION,"elevated":elevated(),"pipe":PIPE_NAME})
 }
 
 static STOP: AtomicBool = AtomicBool::new(false);
 static REGISTRATION: Mutex<(usize, u32)> = Mutex::new((0, SERVICE_START_PENDING));
 static SERVICE_SID: OnceLock<String> = OnceLock::new();
+static SERVICE_STRICT_ACL: OnceLock<bool> = OnceLock::new();
 static SERVICE_RESULT: OnceLock<std::result::Result<(), String>> = OnceLock::new();
 fn report(state: u32, code: u32) -> io::Result<()> {
     let mut reg = REGISTRATION.lock().unwrap();
@@ -1590,8 +2117,10 @@ unsafe extern "system" fn service_main(_argc: u32, _argv: *mut *mut u16) {
         serve(
             PIPE_NAME,
             SERVICE_SID.get().context("Missing service SID")?,
+            SERVICE_STRICT_ACL.get().copied().unwrap_or(false),
             ntfs_mft::local(),
             &STOP,
+            Some(&STOP),
             || Ok(report(SERVICE_RUNNING, 0)?),
         )
     })();
@@ -1603,10 +2132,11 @@ unsafe extern "system" fn service_main(_argc: u32, _argv: *mut *mut u16) {
     let _ = SERVICE_RESULT.set(result.map_err(|e| format!("{e:#}")));
     let _ = report(SERVICE_STOPPED, code);
 }
-fn dispatch(sid: String) -> Result<()> {
+fn dispatch(sid: String, strict_acl: bool) -> Result<()> {
     SERVICE_SID
         .set(sid)
         .map_err(|_| anyhow!("Service dispatcher already running"))?;
+    let _ = SERVICE_STRICT_ACL.set(strict_acl);
     let mut name = wide(SERVICE);
     let table = [
         SERVICE_TABLE_ENTRYW {
@@ -1922,17 +2452,17 @@ fn stage(source: &Path, target: &Path) -> Result<Staged> {
         return Ok(temp);
     }
 }
-fn start_expecting(service: &Sc, expected_version: Option<&str>) -> Result<String> {
+fn start_expecting(service: &Sc, expected_version: Option<&str>) -> Result<(String, Option<bool>)> {
     ok(unsafe { StartServiceW(service.0, 0, null_mut()) })?;
     let end = Instant::now() + Duration::from_secs(5);
     while Instant::now() < end {
         let state = service.status()?;
         if state.dwCurrentState == SERVICE_RUNNING
             && let Ok(mut client) = MftClient::connect(PIPE_NAME, 0, Some(state.dwProcessId))
-            && let Ok(v) = client.ping(end)
+            && let Ok((v, strict)) = client.ping_info(end)
             && expected_version.is_none_or(|want| v == want)
         {
-            return Ok(v);
+            return Ok((v, strict));
         }
         ensure!(
             state.dwCurrentState != SERVICE_STOPPED,
@@ -2068,55 +2598,88 @@ fn process_image_path(pid: u32) -> Option<PathBuf> {
     }
 }
 
-fn needs_ensure_elevation() -> bool {
+fn needs_ensure_elevation(request_strict_acl: bool) -> Result<bool> {
     use std::cmp::Ordering;
     let st = status();
+    let strict_live = st["live_strict_acl"].as_bool() == Some(true);
+    let fail_strict = |reason: &str| -> Result<bool> {
+        if request_strict_acl && !strict_live {
+            bail!("Cannot apply --strict-acl: {reason}");
+        }
+        Ok(false)
+    };
     if st["managed"].as_bool() == Some(false) {
-        return false;
+        return fail_strict("existing service uses a custom or unmanaged SCM configuration");
     }
-    if matches!(
-        st["service_state"].as_str(),
-        Some("disabled" | "other_account" | "custom" | "pending" | "unknown")
-    ) {
-        return false;
+    if let Some(state @ ("disabled" | "other_account" | "custom" | "pending" | "unknown")) =
+        st["service_state"].as_str()
+    {
+        return fail_strict(&format!("service is in state '{state}'"));
     }
     if st["running"].as_bool() == Some(true) && st["reachable"].as_bool() != Some(true) {
-        return false;
+        return fail_strict("running service pipe is unreachable");
     }
     if st["reachable"].as_bool() == Some(true)
         && let Some(ver) = st["version"].as_str()
     {
-        return ver != VERSION && compare_semver(ver, VERSION) == Some(Ordering::Less);
+        return match compare_semver(ver, VERSION) {
+            Some(Ordering::Less) => Ok(true),
+            Some(Ordering::Equal) => {
+                let effective_strict =
+                    request_strict_acl || st["configured_strict_acl"].as_bool() == Some(true);
+                Ok(effective_strict
+                    && (st["live_strict_acl"].as_bool() != Some(true)
+                        || st["configured_strict_acl"].as_bool() != Some(true)))
+            }
+            // Never prompt UAC or downgrade against a newer or non-semver service; fail closed if
+            // the caller explicitly requested `--strict-acl` and the live service is not strict.
+            _ => fail_strict(&format!(
+                "cannot tighten newer or custom service {ver} from helper {VERSION}"
+            )),
+        };
     }
-    true
+    Ok(true)
 }
 
-fn install(target: &Path, sid: &str) -> Result<()> {
+fn install(target: &Path, sid: &str, strict_acl: bool) -> Result<()> {
     let _maintenance = Maintenance::lock()?;
-    install_locked(target, sid, None)
+    install_locked(target, sid, None, strict_acl)
 }
 
-fn ensure_service(target: &Path, caller_sid: &str) -> Result<()> {
+fn ensure_service(target: &Path, caller_sid: &str, request_strict_acl: bool) -> Result<()> {
     use std::cmp::Ordering;
     let _maintenance = Maintenance::lock()?;
     let scm = Sc::manager(SC_MANAGER_CONNECT | SC_MANAGER_CREATE_SERVICE)?;
     let access = SERVICE_QUERY_STATUS | SERVICE_QUERY_CONFIG | SERVICE_START;
     let Some(service) = scm.service(access)? else {
         drop(scm);
-        return install_locked(target, caller_sid, None);
+        return install_locked(target, caller_sid, None, request_strict_acl);
     };
     let Ok(cfg) = service.config() else {
         // Cannot inspect existing SCM configuration; never modify automatically.
+        if request_strict_acl {
+            bail!("Cannot apply --strict-acl: unable to query existing SCM service configuration");
+        }
         return Ok(());
     };
     // Only manage standard pi-prime services owned by this caller (auto-start LocalSystem,
-    // normal error control, exact `--fs-service --user-sid <caller_sid>`). Never touch
+    // normal error control, `--fs-service --user-sid <caller_sid> [--strict-acl]`). Never touch
     // admin-disabled, manual-start, custom-account, or other-user registrations.
     let Some(img) = cfg.is_managed_by(caller_sid) else {
+        if request_strict_acl {
+            bail!(
+                "Cannot apply --strict-acl: existing service is unmanaged or belongs to another account"
+            );
+        }
         return Ok(());
     };
+    let existing_strict = cfg.strict_acl();
+    let effective_strict = existing_strict || request_strict_acl;
     // Verify the registered image, its own owner/DACL, and its ancestor ACLs BEFORE starting or replacing it.
     let Ok(image_guards) = verify_service_image(&img) else {
+        if request_strict_acl {
+            bail!("Cannot apply --strict-acl: existing service image failed security verification");
+        }
         return Ok(());
     };
     let mut state = service.status()?;
@@ -2127,33 +2690,55 @@ fn ensure_service(target: &Path, caller_sid: &str) -> Result<()> {
             state = service.status()?;
         }
     }
-    let live_version = match state.dwCurrentState {
+    let live_info = match state.dwCurrentState {
         SERVICE_STOPPED => match start_expecting(&service, None) {
-            Ok(v) => Some(v),
+            Ok(info) => Some(info),
             // If starting failed or timed out before reporting its version, never overwrite
             // automatically (could downgrade a newer binary or fight an admin policy).
-            Err(_) => return Ok(()),
+            Err(e) => {
+                if request_strict_acl {
+                    return Err(e.context("Cannot apply --strict-acl: failed to start service"));
+                }
+                return Ok(());
+            }
         },
         SERVICE_RUNNING => {
             // Fail closed if we cannot confirm the running process matches SCM's configured image,
             // so a newer binary already staged pending restart is never overwritten.
             let Some(running_img) = process_image_path(state.dwProcessId) else {
+                if request_strict_acl {
+                    bail!("Cannot apply --strict-acl: unable to verify running service image");
+                }
                 return Ok(());
             };
             if !identical_path(&running_img, &img) {
+                if request_strict_acl {
+                    bail!(
+                        "Cannot apply --strict-acl: running service binary does not match SCM config"
+                    );
+                }
                 return Ok(());
             }
             let deadline = Instant::now() + Duration::from_millis(500);
             MftClient::connect(PIPE_NAME, CONNECT_MS, Some(state.dwProcessId))
-                .and_then(|mut c| c.ping(deadline))
+                .and_then(|mut c| c.ping_info(deadline))
                 .ok()
         }
-        _ => return Ok(()),
+        _ => {
+            if request_strict_acl {
+                bail!("Cannot apply --strict-acl: service is not in a manageable state");
+            }
+            return Ok(());
+        }
     };
-    let Some(live) = live_version else {
+    let Some((live, live_strict)) = live_info else {
+        if request_strict_acl {
+            bail!("Cannot apply --strict-acl: running service pipe did not respond to ping");
+        }
         return Ok(());
     };
-    if live == VERSION {
+    let needs_tighten = effective_strict && (!existing_strict || live_strict != Some(true));
+    if live == VERSION && !needs_tighten {
         return Ok(());
     }
     match compare_semver(&live, VERSION) {
@@ -2161,16 +2746,35 @@ fn ensure_service(target: &Path, caller_sid: &str) -> Result<()> {
             drop(image_guards);
             drop(service);
             drop(scm);
-            // Upgrade in place at the existing verified image path so custom `--target` paths are preserved,
-            // re-verifying managed ownership under SCM before modifying.
-            install_locked(&img, caller_sid, Some(caller_sid))
+            // Upgrade in place at the existing verified image path so custom `--target` paths
+            // and any existing `--strict-acl` policy are preserved.
+            install_locked(&img, caller_sid, Some(caller_sid), effective_strict)
         }
-        // Never downgrade a newer or non-semver custom service automatically.
-        _ => Ok(()),
+        Some(Ordering::Equal) if needs_tighten => {
+            drop(image_guards);
+            drop(service);
+            drop(scm);
+            install_locked(&img, caller_sid, Some(caller_sid), true)
+        }
+        // Never downgrade a newer or non-semver custom service automatically; fail closed if
+        // `--strict-acl` was explicitly requested and is not live.
+        _ => {
+            if request_strict_acl && live_strict != Some(true) {
+                bail!(
+                    "Cannot apply --strict-acl to newer or custom service {live} from helper {VERSION}"
+                );
+            }
+            Ok(())
+        }
     }
 }
 
-fn install_locked(target: &Path, sid: &str, require_managed_sid: Option<&str>) -> Result<()> {
+fn install_locked(
+    target: &Path,
+    sid: &str,
+    require_managed_sid: Option<&str>,
+    strict_acl: bool,
+) -> Result<()> {
     use std::os::windows::fs::MetadataExt;
     let source = std::env::current_exe()?;
     let _guards = protected_parent(target, true)?;
@@ -2189,6 +2793,10 @@ fn install_locked(target: &Path, sid: &str, require_managed_sid: Option<&str>) -
         return Ok(());
     }
     let old_copy = old.as_ref().and_then(ServiceConfig::installed_copy);
+    // Preserve any existing `--strict-acl` policy across both `--ensure-service` and in-place
+    // `--install-service` upgrades; relaxing back to default requires an explicit uninstall first.
+    let effective_strict =
+        strict_acl || (old_copy.is_some() && old.as_ref().is_some_and(ServiceConfig::strict_acl));
     let replacing = old_copy.as_ref().is_some_and(|p| identical_path(p, target));
     let present = match fs::symlink_metadata(target) {
         Ok(m) => {
@@ -2212,7 +2820,7 @@ fn install_locked(target: &Path, sid: &str, require_managed_sid: Option<&str>) -
         was_running = s.status()?.dwCurrentState != SERVICE_STOPPED;
         s.stop()?;
     }
-    let config = ServiceConfig::metadata(target, sid);
+    let config = ServiceConfig::metadata(target, sid, effective_strict);
     let mut published = false;
     let apply = (|| -> Result<()> {
         if let Some(temp) = &staged {
@@ -2300,7 +2908,7 @@ fn uninstall() -> Result<()> {
     Ok(())
 }
 pub(crate) fn run(mode: &str, args: &[OsString]) -> Result<()> {
-    let (mut target, mut sid, mut attempted) = (None, None, false);
+    let (mut target, mut sid, mut attempted, mut strict_acl) = (None, None, false, false);
     let mut args = args.iter();
     while let Some(flag) = args.next() {
         match flag.to_str() {
@@ -2321,6 +2929,14 @@ pub(crate) fn run(mode: &str, args: &[OsString]) -> Result<()> {
                         .context("Missing --user-sid")?,
                 )?)
             }
+            Some("--strict-acl")
+                if matches!(
+                    mode,
+                    "--install-service" | "--ensure-service" | "--fs-service"
+                ) && !strict_acl =>
+            {
+                strict_acl = true
+            }
             Some("--elevated-child")
                 if matches!(
                     mode,
@@ -2337,7 +2953,7 @@ pub(crate) fn run(mode: &str, args: &[OsString]) -> Result<()> {
         "Service command requires an elevated token"
     );
     match mode {
-        "--fs-service" => dispatch(sid.map_or_else(user_sid, Ok)?),
+        "--fs-service" => dispatch(sid.map_or_else(user_sid, Ok)?, strict_acl),
         "--install-service" | "--ensure-service" => {
             let target = std::path::absolute(target.map_or_else(default_target, Ok)?)?;
             valid_target(&target)?;
@@ -2348,30 +2964,34 @@ pub(crate) fn run(mode: &str, args: &[OsString]) -> Result<()> {
             };
             if elevated() {
                 if mode == "--ensure-service" {
-                    ensure_service(&target, &sid)
+                    ensure_service(&target, &sid, strict_acl)
                 } else {
-                    install(&target, &sid)
+                    install(&target, &sid, strict_acl)
                 }
             } else {
                 // Serialize concurrent unprivileged `--ensure-service` startups per user session
                 // so two Pi windows opening together only trigger one UAC prompt.
                 let _ensure_guard = if mode == "--ensure-service" {
                     let guard = LocalEnsureLock::lock()?;
-                    if !needs_ensure_elevation() {
+                    if !needs_ensure_elevation(strict_acl)? {
                         return Ok(());
                     }
                     Some(guard)
                 } else {
                     None
                 };
-                elevate(&[
+                let mut child_args: Vec<&OsStr> = vec![
                     mode.as_ref(),
                     "--target".as_ref(),
                     target.as_os_str(),
                     "--user-sid".as_ref(),
                     sid.as_ref(),
                     "--elevated-child".as_ref(),
-                ])
+                ];
+                if strict_acl {
+                    child_args.push("--strict-acl".as_ref());
+                }
+                elevate(&child_args)
             }
         }
         "--uninstall-service" => {
@@ -2409,8 +3029,11 @@ mod tests {
         }
         std::thread::scope(|s| {
             let (ready, rx) = mpsc::sync_channel(1);
-            let server =
-                s.spawn(|| serve(&name, &sid, &manager, &stop, move || Ok(ready.send(())?)));
+            let server = s.spawn(|| {
+                serve(&name, &sid, false, &manager, &stop, None, move || {
+                    Ok(ready.send(())?)
+                })
+            });
             let shutdown = Shutdown(&stop);
             rx.recv_timeout(Duration::from_secs(5)).unwrap();
             let mut client = connect();
@@ -2420,27 +3043,34 @@ mod tests {
                 cancel: None,
             };
             assert_eq!(client.ping(end).unwrap(), VERSION);
-            let du = client
-                .request::<Du>(json!({"op":"du","path":r"Q:\Lab","max_depth":0}), budget)
-                .unwrap()
-                .result
-                .unwrap();
-            assert_eq!(du.backend, "mft_service");
-            assert_eq!(du.totals.file_count, 5);
-            assert!(du.entries.is_empty());
-            for mode in ["entries", "count", "measure", "group_ext"] {
-                let result = client
-                    .request::<TreeQueryResult>(
-                        json!({"op":"query_tree","path":r"Q:\Lab","mode":mode,
-                    "sort_by":"size","descending":true,"limit":1}),
+            for op in ["du", "shell_du_v2"] {
+                let du = client
+                    .request::<Du>(
+                        json!({"op":op,"path":r"Q:\Lab","max_depth":0,"strict_acl":false,"warm_only":true}),
                         budget,
                     )
                     .unwrap()
                     .result
                     .unwrap();
-                assert_eq!(result.backend, "mft_service");
-                assert!(result.total_matched > 1);
-                assert_eq!(result.entries.len(), usize::from(mode == "entries"));
+                assert_eq!(du.backend, "mft_service");
+                assert_eq!(du.totals.file_count, 5);
+                assert!(du.entries.is_empty());
+            }
+            for op in ["query_tree", "query_tree_v2"] {
+                for mode in ["entries", "count", "measure", "group_ext"] {
+                    let result = client
+                        .request::<TreeQueryResult>(
+                            json!({"op":op,"path":r"Q:\Lab","mode":mode,"strict_acl":false,"warm_only":true,
+                        "sort_by":"size","descending":true,"limit":1}),
+                            budget,
+                        )
+                        .unwrap()
+                        .result
+                        .unwrap();
+                    assert_eq!(result.backend, "mft_service");
+                    assert!(result.total_matched > 1);
+                    assert_eq!(result.entries.len(), usize::from(mode == "entries"));
+                }
             }
             let ls = client
                 .request::<Vec<DirEntryInfo>>(json!({"op":"ls_dir","path":r"Q:\Lab"}), budget)
@@ -2451,16 +3081,21 @@ mod tests {
                 ls.iter()
                     .any(|e| e.name == "large" && e.allocated_size == 1024)
             );
-            let walk = client
-                .request::<Vec<MftTreeEntry>>(json!({"op":"walk_dir","path":r"Q:\Lab"}), budget)
-                .unwrap()
-                .result
-                .unwrap();
-            assert_eq!(walk.len(), 8);
-            assert!(
-                walk.iter()
-                    .any(|row| row.parent != 0 && row.info.name == "alias")
-            );
+            for op in ["walk_dir", "walk_dir_v2"] {
+                let walk = client
+                    .request::<Vec<MftTreeEntry>>(
+                        json!({"op":op,"path":r"Q:\Lab","strict_acl":false}),
+                        budget,
+                    )
+                    .unwrap()
+                    .result
+                    .unwrap();
+                assert_eq!(walk.len(), 8);
+                assert!(
+                    walk.iter()
+                        .any(|row| row.parent != 0 && row.info.name == "alias")
+                );
+            }
             for p in [r"\\server\share", r"Q:\Lab\junction"] {
                 assert!(
                     client
@@ -2531,20 +3166,47 @@ mod tests {
         let cfg = ServiceConfig::metadata(
             Path::new(r"C:\ProgramData\pi-prime\pi-prime-fs-svc.exe"),
             "S-1-5-18",
+            false,
         );
         assert_eq!(cfg.user_sid().as_deref(), Some("S-1-5-18"));
+        assert!(!cfg.strict_acl());
         assert!(cfg.is_local_system());
         assert!(cfg.is_managed_by("S-1-5-18").is_some());
         assert!(cfg.is_managed_by("S-1-5-21-1-2-3-1001").is_none());
+        let strict_cfg = ServiceConfig::metadata(
+            Path::new(r"C:\Program Files\pi prime\pi-prime-fs-svc.exe"),
+            "S-1-5-18",
+            true,
+        );
+        assert_eq!(strict_cfg.user_sid().as_deref(), Some("S-1-5-18"));
+        assert!(strict_cfg.strict_acl());
+        assert_eq!(
+            strict_cfg.is_managed_by("S-1-5-18"),
+            Some(PathBuf::from(
+                r"C:\Program Files\pi prime\pi-prime-fs-svc.exe"
+            ))
+        );
+        let mut unknown_flag = strict_cfg;
+        unknown_flag.command = quoted(&[
+            OsStr::new(r"C:\ProgramData\pi-prime\pi-prime-fs-svc.exe"),
+            OsStr::new("--fs-service"),
+            OsStr::new("--user-sid"),
+            OsStr::new("S-1-5-18"),
+            OsStr::new("--strict-acl"),
+            OsStr::new("--strict-acl"),
+        ]);
+        assert!(unknown_flag.installed_copy().is_none());
         let mut custom_start = ServiceConfig::metadata(
             Path::new(r"C:\ProgramData\pi-prime\pi-prime-fs-svc.exe"),
             "S-1-5-18",
+            false,
         );
         custom_start.start = SERVICE_DEMAND_START;
         assert!(custom_start.is_managed_by("S-1-5-18").is_none());
         let mut custom_acct = ServiceConfig::metadata(
             Path::new(r"C:\ProgramData\pi-prime\pi-prime-fs-svc.exe"),
             "S-1-5-18",
+            false,
         );
         custom_acct.account = wide(r"NT AUTHORITY\LocalService");
         assert!(!custom_acct.is_local_system());
@@ -2629,5 +3291,242 @@ mod tests {
             assert!(has_thread_token());
         }
         assert!(!has_thread_token());
+    }
+
+    #[test]
+    fn pipe_sddl_enforces_medium_mandatory_label_and_excludes_create_pipe_instance() {
+        use winapi::um::{accctrl::SE_KERNEL_OBJECT, aclapi::GetSecurityInfo};
+        let sid = user_sid().unwrap();
+        let sddl = pipe_sddl(&sid).unwrap();
+        let sd = descriptor(&sddl).unwrap();
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let name = format!(r"\\.\pipe\pi-prime-fs-sddl-{}-{nonce}", std::process::id());
+        let pipe = listen(&wide(&name), &sd, true).unwrap();
+
+        // Read back the kernel Mandatory Integrity Label on the live pipe handle.
+        let mut label_sd = null_mut();
+        let err = unsafe {
+            GetSecurityInfo(
+                pipe.raw(),
+                SE_KERNEL_OBJECT,
+                LABEL_SECURITY_INFORMATION,
+                null_mut(),
+                null_mut(),
+                null_mut(),
+                null_mut(),
+                &mut label_sd,
+            )
+        };
+        assert_eq!(err, 0);
+        let _free_label_sd = Local(label_sd);
+        let mut label_str = null_mut();
+        ok(unsafe {
+            ConvertSecurityDescriptorToStringSecurityDescriptorW(
+                label_sd,
+                SDDL_REVISION_1.into(),
+                LABEL_SECURITY_INFORMATION,
+                &mut label_str,
+                null_mut(),
+            )
+        })
+        .unwrap();
+        let _free_label_str = Local(label_str.cast());
+        let label_text = unsafe { from_wide_z(label_str) }
+            .to_string_lossy()
+            .into_owned();
+        assert!(
+            label_text.contains("(ML;;NWNR;;;ME)"),
+            "expected Medium NWNR mandatory label, got {label_text}"
+        );
+
+        // Verify the owner ACE mask excludes FILE_CREATE_PIPE_INSTANCE (0x0004).
+        let mut dacl = null_mut();
+        let mut dacl_sd = null_mut();
+        let err = unsafe {
+            GetSecurityInfo(
+                pipe.raw(),
+                SE_KERNEL_OBJECT,
+                DACL_SECURITY_INFORMATION,
+                null_mut(),
+                null_mut(),
+                &mut dacl,
+                null_mut(),
+                &mut dacl_sd,
+            )
+        };
+        assert_eq!(err, 0);
+        let _free_dacl_sd = Local(dacl_sd);
+        assert!(!dacl.is_null());
+        let mut found_owner = false;
+        for i in 0..unsafe { (*dacl).AceCount } {
+            let mut ace = null_mut();
+            ok(unsafe { GetAce(dacl, i.into(), &mut ace) }).unwrap();
+            let header = unsafe { &*ace.cast::<ACE_HEADER>() };
+            if header.AceType == ACCESS_ALLOWED_ACE_TYPE {
+                let a = unsafe { &*ace.cast::<ACCESS_ALLOWED_ACE>() };
+                let ace_sid = sid_text(std::ptr::addr_of!(a.SidStart).cast_mut().cast()).unwrap();
+                if ace_sid == sid {
+                    found_owner = true;
+                    assert_eq!(a.Mask & FILE_CREATE_PIPE_INSTANCE, 0);
+                    assert_eq!(a.Mask & PIPE_CLIENT_OPEN_ACCESS, PIPE_CLIENT_OPEN_ACCESS);
+                }
+            }
+        }
+        assert!(found_owner, "owner SID ACE missing from pipe DACL");
+
+        // Live kernel enforcement check: an unprivileged owner cannot create a second
+        // server instance against a pipe secured with `pipe_sddl` (no FILE_CREATE_PIPE_INSTANCE).
+        if !elevated() {
+            let err = listen(&wide(&name), &sd, false).err().unwrap();
+            let io_err = err.downcast_ref::<io::Error>().unwrap();
+            assert_eq!(io_err.raw_os_error(), Some(ERROR_ACCESS_DENIED as i32));
+        }
+    }
+
+    #[test]
+    fn validate_client_token_accepts_medium_and_rejects_low_il_and_restricted_tokens() {
+        let mut proc_tok = null_mut();
+        ok(unsafe {
+            OpenProcessToken(
+                GetCurrentProcess(),
+                TOKEN_DUPLICATE | TOKEN_QUERY,
+                &mut proc_tok,
+            )
+        })
+        .unwrap();
+        let proc_tok = owned(proc_tok).unwrap();
+        // Normal Medium (or higher) interactive process token must pass.
+        validate_client_token(&proc_tok).unwrap();
+
+        // A token with a restricting SID must be rejected with ERROR_ACCESS_DENIED.
+        let mut world_sid = null_mut();
+        ok(unsafe { ConvertStringSidToSidW(wide("S-1-1-0").as_ptr(), &mut world_sid) }).unwrap();
+        let _free_world = Local(world_sid);
+        let mut restrict = SID_AND_ATTRIBUTES {
+            Sid: world_sid,
+            Attributes: 0,
+        };
+        let mut restricted = null_mut();
+        ok(unsafe {
+            CreateRestrictedToken(
+                proc_tok.as_raw_handle().cast(),
+                0,
+                0,
+                null_mut(),
+                0,
+                null_mut(),
+                1,
+                &mut restrict,
+                &mut restricted,
+            )
+        })
+        .unwrap();
+        let restricted = owned(restricted).unwrap();
+        let err = validate_client_token(&restricted).unwrap_err();
+        assert_eq!(err.raw_os_error(), Some(ERROR_ACCESS_DENIED as i32));
+
+        // A token lowered to Low Integrity Level (S-1-16-4096) must be rejected.
+        let mut low_tok = null_mut();
+        ok(unsafe {
+            DuplicateTokenEx(
+                proc_tok.as_raw_handle().cast(),
+                TOKEN_QUERY | TOKEN_ADJUST_DEFAULT,
+                null_mut(),
+                SecurityImpersonation,
+                TokenImpersonation,
+                &mut low_tok,
+            )
+        })
+        .unwrap();
+        let low_tok = owned(low_tok).unwrap();
+        let mut low_sid = null_mut();
+        ok(unsafe { ConvertStringSidToSidW(wide("S-1-16-4096").as_ptr(), &mut low_sid) }).unwrap();
+        let _free_low = Local(low_sid);
+        let mut label = TOKEN_MANDATORY_LABEL {
+            Label: SID_AND_ATTRIBUTES {
+                Sid: low_sid,
+                Attributes: SE_GROUP_INTEGRITY,
+            },
+        };
+        ok(unsafe {
+            SetTokenInformation(
+                low_tok.as_raw_handle().cast(),
+                TokenIntegrityLevel,
+                (&mut label as *mut TOKEN_MANDATORY_LABEL).cast(),
+                size_of::<TOKEN_MANDATORY_LABEL>() as u32 + GetLengthSid(low_sid),
+            )
+        })
+        .unwrap();
+        let err = validate_client_token(&low_tok).unwrap_err();
+        assert_eq!(err.raw_os_error(), Some(ERROR_ACCESS_DENIED as i32));
+    }
+
+    #[test]
+    fn ping_info_reports_live_strict_acl_and_surrogate_paths_fail_closed() {
+        let bad = PathBuf::from(OsString::from_wide(&[
+            b'C' as u16,
+            b':' as u16,
+            b'\\' as u16,
+            0xD800,
+        ]));
+        let cancel = AtomicBool::new(false);
+        assert!(
+            query_tree(&bad, &TreeQueryOptions::default(), true, true, &cancel)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            du(&bad, &DuOptions::default(), true, true, &cancel)
+                .unwrap()
+                .is_none()
+        );
+        assert!(walk(&bad, &cancel).unwrap().is_none());
+
+        let sid = user_sid().unwrap();
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let name = format!(
+            r"\\.\pipe\pi-prime-fs-strict-{}-{nonce}",
+            std::process::id()
+        );
+        let stop = AtomicBool::new(false);
+        let ready = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+        let ready_server = Arc::clone(&ready);
+        let manager = ntfs_mft::tests::fixture_manager();
+        std::thread::scope(|s| {
+            let server = s.spawn(|| {
+                serve(&name, &sid, true, &manager, &stop, None, || {
+                    *ready_server.0.lock().unwrap() = true;
+                    ready_server.1.notify_all();
+                    Ok(())
+                })
+            });
+            struct Stop<'a>(&'a AtomicBool, &'a str);
+            impl Drop for Stop<'_> {
+                fn drop(&mut self) {
+                    self.0.store(true, Ordering::Relaxed);
+                    let _ = MftClient::connect(self.1, 200, Some(std::process::id()));
+                }
+            }
+            let _shutdown = Stop(&stop, &name);
+            let mut started = ready.0.lock().unwrap();
+            while !*started {
+                started = ready.1.wait(started).unwrap();
+            }
+            let mut client =
+                MftClient::connect(&name, CONNECT_MS, Some(std::process::id())).unwrap();
+            let (ver, live_strict) = client
+                .ping_info(Instant::now() + Duration::from_secs(5))
+                .unwrap();
+            assert_eq!(ver, VERSION);
+            assert_eq!(live_strict, Some(true));
+            drop(_shutdown);
+            server.join().unwrap().unwrap();
+        });
     }
 }

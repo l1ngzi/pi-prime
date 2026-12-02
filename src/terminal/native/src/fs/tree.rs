@@ -80,6 +80,8 @@ pub struct TreeQueryOptions {
     pub skip_win_hidden: bool,
     #[serde(default)]
     pub skip_win_system: bool,
+    #[serde(default)]
+    pub glob_overrides_hidden_files: bool,
     pub respect_gitignore: bool,
     pub require_git: bool,
     pub name_globs: Vec<GlobFilter>,
@@ -123,6 +125,7 @@ impl Default for TreeQueryOptions {
             skip_dotfiles: false,
             skip_win_hidden: false,
             skip_win_system: false,
+            glob_overrides_hidden_files: false,
             respect_gitignore: false,
             require_git: false,
             name_globs: vec![],
@@ -771,18 +774,19 @@ impl Query {
         acc
     }
     pub fn prune(&self, rel: &Path, info: &DirEntryInfo) -> Result<bool> {
-        Ok(
-            self.opts.skip_dotfiles && info.name.as_encoded_bytes().starts_with(b".")
-                || self.opts.skip_win_hidden && info.is_hidden
-                || self.opts.skip_win_system && info.is_system()
-                || info.traversable() && !self.dir_excludes.is_empty() && {
-                    let name = info.name.to_string_lossy();
-                    let path = lossy_normalized(rel);
-                    self.dir_excludes
-                        .iter()
-                        .any(|f| f.matches_either(&name, &path))
-                },
-        )
+        let apply_hidden = !self.opts.glob_overrides_hidden_files || info.traversable();
+        Ok(apply_hidden
+            && self.opts.skip_dotfiles
+            && info.name.as_encoded_bytes().starts_with(b".")
+            || apply_hidden && self.opts.skip_win_hidden && info.is_hidden
+            || self.opts.skip_win_system && info.is_system()
+            || info.traversable() && !self.dir_excludes.is_empty() && {
+                let name = info.name.to_string_lossy();
+                let path = lossy_normalized(rel);
+                self.dir_excludes
+                    .iter()
+                    .any(|f| f.matches_either(&name, &path))
+            })
     }
     #[cfg(windows)]
     pub(super) fn needs_rel_path(&self) -> bool {
@@ -795,8 +799,9 @@ impl Query {
         scratch_rel: &mut PathBuf,
         raw: &RawEntryView<'_>,
     ) -> bool {
-        if self.opts.skip_dotfiles && raw.name_utf16.first() == Some(&46)
-            || self.opts.skip_win_hidden && raw.is_hidden
+        let apply_hidden = !self.opts.glob_overrides_hidden_files || raw.traversable();
+        if apply_hidden && self.opts.skip_dotfiles && raw.name_utf16.first() == Some(&46)
+            || apply_hidden && self.opts.skip_win_hidden && raw.is_hidden
             || self.opts.skip_win_system && raw.is_system()
         {
             return true;
@@ -1772,16 +1777,16 @@ impl Query {
             check_cancel(cancel)?;
             let visited = self.inline_dirs.fetch_add(1, Relaxed);
             if visited >= INLINE_DIRS {
-                if !service_probed
-                    && !self.opts.respect_gitignore
-                    && self.opts.spill.is_none()
-                    && platform::storage_kind(&self.root) == platform::StorageKind::Hdd
-                {
+                if !service_probed && !self.opts.respect_gitignore && self.opts.spill.is_none() {
                     service_probed = true;
-                    if let Some(result) =
-                        super::win_service::query_tree(&self.root, &self.opts, cancel)?
-                    {
-                        return Ok(result);
+                    let kind = platform::storage_kind(&self.root);
+                    if kind != platform::StorageKind::Network {
+                        let warm_only = kind != platform::StorageKind::Hdd;
+                        if let Some(result) = super::win_service::query_tree(
+                            &self.root, &self.opts, warm_only, true, cancel,
+                        )? {
+                            return Ok(result);
+                        }
                     }
                 }
                 if ACTIVE_DISK_WALKS.load(Relaxed) < MAX_PARALLEL_DISK_WALKS {
@@ -2155,19 +2160,19 @@ impl Query {
             let visited = self.inline_dirs.fetch_add(1, Relaxed);
             if visited >= INLINE_DIRS {
                 // Keep the elevated SYSTEM service strictly read-only; spill writes stay in-process.
-                // On SSDs, parallel relative-handle NtQueryDirectoryFile already matches or beats
-                // pipe-backed MFT without IPC/USN serialization; keep MFT routing for spinning HDDs.
+                // On SSDs/NVMe, query only a warm resident `$MFT` (spawning a background warm-up if
+                // cold so the foreground walk never stalls); on HDDs wait synchronously for `$MFT`.
                 #[cfg(windows)]
-                if !service_probed
-                    && !self.opts.respect_gitignore
-                    && self.opts.spill.is_none()
-                    && platform::storage_kind(&self.root) == platform::StorageKind::Hdd
-                {
+                if !service_probed && !self.opts.respect_gitignore && self.opts.spill.is_none() {
                     service_probed = true;
-                    if let Some(result) =
-                        super::win_service::query_tree(&self.root, &self.opts, cancel)?
-                    {
-                        return Ok(result);
+                    let kind = platform::storage_kind(&self.root);
+                    if kind != platform::StorageKind::Network {
+                        let warm_only = kind != platform::StorageKind::Hdd;
+                        if let Some(result) = super::win_service::query_tree(
+                            &self.root, &self.opts, warm_only, true, cancel,
+                        )? {
+                            return Ok(result);
+                        }
                     }
                 }
                 if ACTIVE_DISK_WALKS.load(Relaxed) < MAX_PARALLEL_DISK_WALKS {

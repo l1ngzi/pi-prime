@@ -6,8 +6,8 @@ export interface GlobFilter {
 export type Predicate =
   | { op: "all" | "any"; terms: Predicate[] }
   | { op: "not"; term: Predicate }
-  | { op: "text"; field: string; filter: GlobFilter; regex: boolean }
-  | { op: "range"; field: string; min?: number; max?: number }
+  | { op: "text"; field: string; filter: GlobFilter; regex: boolean; exact?: string }
+  | { op: "range"; field: string; min?: number; max?: number; script?: boolean }
   | { op: "kind"; value: string }
   | { op: "empty" };
 
@@ -38,6 +38,7 @@ export interface TreeQueryOptions {
   skip_dotfiles?: boolean;
   skip_win_hidden?: boolean;
   skip_win_system?: boolean;
+  glob_overrides_hidden_files?: boolean;
   respect_gitignore?: boolean;
   require_git?: boolean;
   name_globs?: GlobFilter[];
@@ -82,8 +83,11 @@ export interface TreeQueryEntry {
 }
 export interface ShellCulture {
   uiLocale: string;
+  formatLocale?: string;
+  gregorian?: boolean;
   shortDate: string;
   shortTime: string;
+  longTime?: string;
   am: string;
   pm: string;
   decimalSeparator: string;

@@ -570,3 +570,30 @@ test("Windows exec_command supports workdir paths longer than MAX_PATH (260 char
     await runtime.dispose();
   }
 });
+
+test("PowerShell read-only fast-path and fail-closed error fallbacks match direct shell", { skip: !windows }, async t => {
+  const dir = join(cwd, "ps-syntax-parity");
+  await mkdir(join(dir, "sub"), { recursive: true });
+  await writeFile(join(dir, "a.ts"), "alpha");
+  await writeFile(join(dir, "sub", "b.ts"), "beta");
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const runtime = new TerminalRuntime();
+  t.after(() => runtime.dispose());
+  for (const cmd of [
+    "Get-ChildItem -Recurse:$false -Name",
+    "Get-ChildItem -File | Select-Object Parent, Name, LastWriteTime -First 5 | Format-Table -AutoSize",
+    "Get-ChildItem -Attributes File",
+    "Get-ChildItem -File | Measure-Object Length -Avg",
+  ]) {
+    const direct = await directShell(`Set-Location -LiteralPath ${quote(dir)}; ${cmd}`, {
+      ...process.env,
+      NO_COLOR: "1",
+      TERM: "dumb",
+    });
+    const actual = await runtime.exec({ cwd: dir, cmd, yield_time_ms: 10_000 });
+    assert.equal(actual.exit_code, direct.status, cmd);
+    if (direct.status === 0) {
+      assert.equal(actual.output, direct.stdout.replaceAll("\r\n", "\n"), cmd);
+    }
+  }
+});

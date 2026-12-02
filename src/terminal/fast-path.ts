@@ -6,6 +6,8 @@ import { basename, delimiter, dirname, extname, join, matchesGlob, relative, res
 import type { FsRuntime } from "./fs-runtime.ts";
 import type {
   MeasureStats,
+  Predicate,
+  ShellCulture,
   ShellGrepOptions,
   SpillOptions,
   SpillResult,
@@ -15,9 +17,20 @@ import type {
 import { MAX_OUTPUT_BYTES, OutputBuffer, utf8FloorBoundary } from "./output.ts";
 import type { TerminalOutput } from "./runtime.ts";
 import { supported } from "./shell-lexer.ts";
-import { and, glob } from "./shell-predicates.ts";
+import { and, canPushPredicate, glob, stripPredicateForRust } from "./shell-predicates.ts";
 import { planFastPath, type ShellPlan, type Source, type Target } from "./shell-plan.ts";
-import { doubleField, field, filterProcess, project, renderObjects, scalar, type Row } from "./shell-render.ts";
+import {
+  doubleField,
+  field,
+  filterProcess,
+  isDirInfo,
+  project,
+  renderObjects,
+  scalar,
+  valueText,
+  type Row,
+  type Value,
+} from "./shell-render.ts";
 import type { Column, Stage } from "./shell-stages.ts";
 
 export { planFastPath } from "./shell-plan.ts";
@@ -32,26 +45,18 @@ interface Context {
 const windows = process.platform === "win32";
 const eol = windows ? "\r\n" : "\n";
 const MAX_LOG_BYTES = 16 * 1024 * 1024;
-const binaries = new Map<string, boolean>();
 function onPath(name: string, cwd: string): boolean {
   const env = process.env.PATH ?? "";
-  const key = [name, env, ...(env.split(delimiter).some((p) => !p || p.startsWith(".")) ? [cwd] : [])].join(
-    "\0",
-  );
-  if (!binaries.has(key))
-    binaries.set(
-      key,
-      env.split(delimiter).some((d) => {
-        const path = resolve(cwd, d.replace(/^"|"$/g, ""), name + (windows ? ".exe" : ""));
-        try {
-          accessSync(path, windows ? constants.F_OK : constants.X_OK);
-          return statSync(path).isFile();
-        } catch {
-          return false;
-        }
-      }),
-    );
-  return binaries.get(key)!;
+  return env.split(delimiter).some((d) => {
+    const dir = d.replace(/^"|"$/g, "");
+    const path = resolve(cwd, dir, name + (windows ? ".exe" : ""));
+    try {
+      accessSync(path, windows ? constants.F_OK : constants.X_OK);
+      return statSync(path).isFile();
+    } catch {
+      return false;
+    }
+  });
 }
 async function expandsInBash(plan: ShellPlan) {
   if (!windows && (process.env.BASH_ENV || process.env["BASH_FUNC_" + plan.source.style + "%%"])) return true;
@@ -65,6 +70,7 @@ async function expandsInBash(plan: ShellPlan) {
   return false;
 }
 async function customIgnores(plan: ShellPlan) {
+  if (plan.binaries?.some((b) => !onPath(b, plan.cwd))) return true;
   if (!plan.binary) return false;
   if (!onPath(plan.binary, plan.cwd) || (plan.binary === "rg" && process.env.RIPGREP_CONFIG_PATH)) return true;
   for (const t of plan.targets) {
@@ -107,10 +113,143 @@ function displayPath(t: Target, rel: string, style: string) {
 }
 const collate = (a: string, b: string) => a.localeCompare(b);
 const psCollator = new Intl.Collator(undefined, { sensitivity: "accent" });
-function compareValues(a: string | number | null, b: string | number | null): number {
+const psCaseCollator = new Intl.Collator(undefined, { sensitivity: "variant", caseFirst: "lower" });
+const MISSING = Symbol("missing");
+type SortVal = Value | typeof MISSING;
+function compareValues(a: Value, b: Value, caseSensitive = false): number {
   if (a === null) return b === null ? 0 : -1;
   if (b === null) return 1;
-  return typeof a === "number" && typeof b === "number" ? a - b : psCollator.compare(String(a), String(b));
+  if (typeof a === "number" && typeof b === "number") return a - b;
+  if (typeof a === "boolean" && typeof b === "boolean") return Number(a) - Number(b);
+  if (a instanceof Date && b instanceof Date) return a.getTime() - b.getTime();
+  const sa = isDirInfo(a) ? a.path : String(a);
+  const sb = isDirInfo(b) ? b.path : String(b);
+  return (caseSensitive ? psCaseCollator : psCollator).compare(sa, sb);
+}
+function compareSortVal(a: SortVal, b: SortVal, desc: boolean, caseSensitive: boolean): number {
+  if (a === MISSING || b === MISSING) return a === b ? 0 : a === MISSING ? 1 : -1;
+  return compareValues(a, b, caseSensitive) * (desc ? -1 : 1);
+}
+function sortValue(row: Row, key: string): SortVal | undefined {
+  if (row.kind === "entry") {
+    if (row.dir && (key === "Length" || key === "DirectoryName" || key === "Directory")) return MISSING;
+    if (!row.dir && key === "Parent") return MISSING;
+  }
+  return field(row, key);
+}
+const whereFieldMap: Record<string, string> = {
+  fullname: "FullName",
+  name: "Name",
+  directoryname: "DirectoryName",
+  directory: "Directory",
+  parent: "Parent",
+  basename: "BaseName",
+  mode: "Mode",
+  extension: "Extension",
+};
+function psWildcardMatch(text: string, pattern: string, caseSensitive: boolean): boolean | undefined {
+  // Backtick escapes and bracket character classes have subtle PowerShell rules; defer them cleanly.
+  if (pattern.includes("`") || pattern.includes("[")) return undefined;
+  const re = "^" + pattern.replace(/[.+^${}()|\\]/g, "\\$&").replaceAll("*", "[\\s\\S]*").replaceAll("?", "[\\s\\S]") + "$";
+  return new RegExp(re, caseSensitive ? "" : "i").test(text);
+}
+function evalWhere(row: Row, p: Predicate): boolean | undefined {
+  switch (p.op) {
+    case "all": {
+      for (const term of p.terms) {
+        const hit = evalWhere(row, term);
+        if (hit === undefined) return undefined;
+        if (!hit) return false;
+      }
+      return true;
+    }
+    case "any": {
+      for (const term of p.terms) {
+        const hit = evalWhere(row, term);
+        if (hit === undefined) return undefined;
+        if (hit) return true;
+      }
+      return false;
+    }
+    case "not": {
+      const hit = evalWhere(row, p.term);
+      return hit === undefined ? undefined : !hit;
+    }
+    case "kind":
+      if (row.kind === "entry") return p.value === "ps_files" ? !row.dir : row.dir;
+      if (row.kind === "object") {
+        const v = field(row, "PSIsContainer");
+        return typeof v === "boolean" ? (p.value === "ps_files" ? !v : v) : undefined;
+      }
+      return undefined;
+    case "range": {
+      if (p.field === "mtime") {
+        const v =
+          row.kind === "entry"
+            ? row.mtime
+            : (() => {
+                const d = field(row, "LastWriteTime");
+                return d instanceof Date ? d.getTime() : undefined;
+              })();
+        if (v === undefined) return undefined;
+        return (p.min === undefined || v >= p.min) && (p.max === undefined || v <= p.max);
+      }
+      if (p.field === "length") {
+        if (row.kind === "entry" && row.dir) {
+          // Scriptblock `$_.Length` evaluates PowerShell's scalar length 1 for DirectoryInfo;
+          // simplified `Where-Object Length` sees missing property ($null, where $null -lt/-le N is True).
+          if (p.script) return (p.min === undefined || 1 >= p.min) && (p.max === undefined || 1 <= p.max);
+          return p.min === undefined && p.max !== undefined;
+        }
+        const v = field(row, "Length");
+        if (v === undefined) return undefined;
+        if (v === null) return p.min === undefined && p.max !== undefined;
+        if (typeof v !== "number") return undefined;
+        return (p.min === undefined || v >= p.min) && (p.max === undefined || v <= p.max);
+      }
+      return undefined;
+    }
+    case "text": {
+      const canonical = whereFieldMap[p.field];
+      const v = canonical ? field(row, canonical) : undefined;
+      if (v === undefined) return undefined;
+      if (v !== null && typeof v !== "string" && !isDirInfo(v)) return undefined;
+      let hit: boolean | undefined;
+      if (p.exact !== undefined) {
+        // DirectoryInfo does not equal strings under PowerShell -eq, and non-ASCII strings require .NET Unicode normalization.
+        if (isDirInfo(v)) return undefined;
+        if (v === null) hit = false;
+        else {
+          if (/[^\x00-\x7f]/.test(v) || /[^\x00-\x7f]/.test(p.exact)) return undefined;
+          hit = p.filter.case_sensitive ? v === p.exact : v.toLowerCase() === p.exact.toLowerCase();
+        }
+      } else {
+        const s = v === null ? "" : isDirInfo(v) ? v.path : v;
+        if (p.regex) {
+          // Only run JS RegExp for pure ASCII literal-metacharacter escapes; defer all .NET escapes (\a,\b,\d,\e,\s,\w,\A,\Z,\p,\1, etc.) and (?...) groups to pwsh.
+          if (/(?:\(\?|\\[^.*+?^${}()|[\]\\/-])/.test(p.filter.pattern)) return undefined;
+          try {
+            hit = new RegExp(p.filter.pattern, p.filter.case_sensitive ? "" : "i").test(s);
+          } catch {
+            return undefined;
+          }
+        } else hit = psWildcardMatch(s, p.filter.pattern, p.filter.case_sensitive);
+      }
+      if (hit === undefined) return undefined;
+      return hit !== Boolean(p.filter.negate);
+    }
+    default:
+      return undefined;
+  }
+}
+function comparePathComponents(a: string, b: string): number {
+  const pa = a.split("/"),
+    pb = b.split("/");
+  const len = Math.min(pa.length, pb.length);
+  for (let i = 0; i < len; i++) {
+    if (pa[i] !== pb[i]) return Buffer.compare(Buffer.from(pa[i]), Buffer.from(pb[i]));
+  }
+  return pa.length - pb.length;
 }
 function psExtension(name: string) {
   const i = name.lastIndexOf(".");
@@ -144,6 +283,11 @@ function measure(count: number, stats?: MeasureStats, stage?: Extract<Stage, { o
 }
 type Select = Extract<Stage, { op: "select" }>;
 function slice<T>(rows: T[], s: Select) {
+  if (s.skipLast !== undefined) {
+    const start = s.skip ?? 0;
+    const end = Math.max(start, rows.length - s.skipLast);
+    return rows.slice(start, end);
+  }
   if (s.skip)
     rows =
       s.last !== undefined && !s.first
@@ -154,6 +298,51 @@ function slice<T>(rows: T[], s: Select) {
   if (s.first !== undefined) rows = rows.slice(0, s.first);
   if (s.last !== undefined) rows = rows.slice(Math.max(0, rows.length - s.last));
   return rows;
+}
+function exactValueKey(v: Value): string | undefined {
+  if (v === null) return "N";
+  if (typeof v === "boolean") return v ? "B1" : "B0";
+  if (typeof v === "number") return "D" + (Object.is(v, -0) ? "0" : String(v));
+  if (v instanceof Date) return "T" + v.getTime();
+  if (isDirInfo(v)) return undefined;
+  return "S" + v;
+}
+function dedupeSelect(rows: Row[], projected: boolean): Row[] | undefined {
+  const seen = new Set<string>();
+  const seenDateCols = new Map<string, Set<number>>();
+  const out: Row[] = [];
+  for (const row of rows) {
+    let key: string;
+    if (projected && row.kind === "object") {
+      const entries: [string, string][] = [];
+      for (const [k, v] of Object.entries(row.props)) {
+        if (v instanceof Date) {
+          let dates = seenDateCols.get(k);
+          if (!dates) {
+            dates = new Set<number>();
+            seenDateCols.set(k, dates);
+          }
+          // Rust bridge timestamps have millisecond resolution; defer ms ties to pwsh for 100ns tick parity.
+          if (dates.has(v.getTime())) return undefined;
+          dates.add(v.getTime());
+        }
+        const vk = exactValueKey(v);
+        if (vk === undefined) return undefined;
+        entries.push([k, vk]);
+      }
+      key = JSON.stringify(entries);
+    } else if (!projected && row.kind === "text") {
+      const vk = exactValueKey(row.value);
+      if (vk === undefined) return undefined;
+      key = vk;
+    } else if (!projected && row.kind === "entry") key = "E" + row.path;
+    else return undefined;
+    if (!seen.has(key)) {
+      seen.add(key);
+      out.push(row);
+    }
+  }
+  return out;
 }
 const propertySort: Record<string, TreeQueryOptions["sort_by"]> = {
   Name: "name",
@@ -171,20 +360,55 @@ function pushTree(
   if (
     stages[0]?.op === "sort" &&
     !stages[0].unique &&
+    stages[0].top === undefined &&
+    stages[0].bottom === undefined &&
     (stages[1]?.op === "wc" || stages[1]?.op === "measure" || (stages.length === 1 && member === "count"))
   )
     stages.shift();
-  while (stages[0]?.op === "where" && !source.names && source.style === "gci") {
+  while (
+    stages[0]?.op === "where" &&
+    !source.names &&
+    source.style === "gci" &&
+    canPushPredicate(stages[0].predicate, o.entry_kind)
+  ) {
     const s = stages.shift() as Extract<Stage, { op: "where" }>;
-    o.predicate = and(o.predicate, s.predicate);
+    o.predicate = and(o.predicate, stripPredicateForRust(s.predicate));
   }
   const countMember = member === "count" || member === "array_count";
   let counted = false,
     aggregate: Extract<Stage, { op: "measure" }> | undefined,
     grouped = false;
-  if (single) {
+  const postFiltered = Boolean(source.attrFilter || source.impossible || source.strictAfterMs !== undefined);
+  if (source.maxResults !== undefined && !postFiltered) {
+    o.limit = source.maxResults;
+    if (
+      single &&
+      stages[0]?.op === "select" &&
+      stages[0].first !== undefined &&
+      stages[0].last === undefined &&
+      stages[0].skip === undefined &&
+      stages[0].skipLast === undefined &&
+      !stages[0].unique
+    ) {
+      o.limit = Math.min(source.maxResults, stages[0].first);
+      if (stages[0].expand || stages[0].columns)
+        stages[0] = { op: "select", expand: stages[0].expand, columns: stages[0].columns };
+      else stages.shift();
+    }
+  } else if (single && !postFiltered && !source.sortPath && source.maxResults === undefined) {
     const sort = stages[0];
-    if (sort?.op === "sort" && source.style === "gci" && !source.names && propertySort[sort.key]) {
+    if (
+      sort?.op === "sort" &&
+      source.style === "gci" &&
+      !source.names &&
+      (!sort.keys || sort.keys.length <= 1) &&
+      !sort.unique &&
+      !sort.caseSensitive &&
+      sort.top === undefined &&
+      sort.bottom === undefined &&
+      propertySort[sort.key] &&
+      !(sort.key === "Length" && !sort.desc && o.entry_kind !== "ps_files")
+    ) {
       o.sort_by = propertySort[sort.key];
       o.descending = sort.desc;
       stages.shift();
@@ -204,7 +428,9 @@ function pushTree(
       !stages[0].numeric &&
       !stages[0].human &&
       stages[1]?.op === "select" &&
-      stages[1].first !== undefined
+      stages[1].first !== undefined &&
+      !stages[1].unique &&
+      stages[1].skipLast === undefined
     ) {
       o.sort_by = "path";
       o.descending = stages[0].desc;
@@ -213,6 +439,8 @@ function pushTree(
     const select = stages[0];
     if (
       select?.op === "select" &&
+      !select.unique &&
+      select.skipLast === undefined &&
       (select.first !== undefined || select.last !== undefined || select.skip !== undefined) &&
       !(select.last !== undefined && (select.first !== undefined || select.skip !== undefined))
     ) {
@@ -224,18 +452,24 @@ function pushTree(
       else stages.shift();
     }
   }
+  if (source.sortPath) o.max_collect = Math.min(o.max_collect ?? 5_000, 5_000);
   if (o.limit !== undefined && o.max_collect !== null)
     o.max_collect = Math.max(o.max_collect ?? 0, Math.min(2_000_000, (o.skip ?? 0) + o.limit));
   const s = stages[0];
-  if ((s?.op === "measure" && !s.field && !s.stats.length) || s?.op === "wc") {
+  if (
+    !postFiltered &&
+    source.maxResults === undefined &&
+    ((s?.op === "measure" && !s.field && !s.stats.length) || s?.op === "wc")
+  ) {
     o.mode = "count";
     counted = true;
     stages.shift();
     if (s.op === "measure") aggregate = s;
-  } else if (!stages.length && countMember) {
+  } else if (!postFiltered && source.maxResults === undefined && !stages.length && countMember) {
     o.mode = "count";
     counted = true;
   } else if (
+    !postFiltered &&
     o.limit === undefined &&
     o.tail === undefined &&
     !o.skip &&
@@ -248,6 +482,7 @@ function pushTree(
     aggregate = s;
     stages.shift();
   } else if (
+    !postFiltered &&
     s?.op === "group" &&
     s.field === "Extension" &&
     source.style === "gci" &&
@@ -265,7 +500,11 @@ function pushTree(
 }
 function selectsGroupScalars(stages: Stage[]): boolean {
   for (const s of stages) {
-    if (s.op === "sort" && (s.key === "Count" || s.key === "Name")) continue;
+    if (
+      s.op === "sort" &&
+      (s.keys ? s.keys.every((k) => k === "Count" || k === "Name") : s.key === "Count" || s.key === "Name")
+    )
+      continue;
     if (s.op !== "select") return false;
     if (s.expand) return s.expand === "Count" || s.expand === "Name";
     if (s.columns) return s.columns.every((c) => c.field === "Name" || c.field === "Count");
@@ -331,11 +570,20 @@ async function tree(
     next.op === "select" &&
     next.expand === "FullName" &&
     !next.columns &&
+    !next.unique &&
     next.first === undefined &&
     next.last === undefined &&
-    next.skip === undefined;
+    next.skip === undefined &&
+    next.skipLast === undefined;
   if (expandFullName) stages.shift();
-  const fuse = next?.op === "sls" && !source.names && !grouped && !counted && !aggregate;
+  const fuse =
+    next?.op === "sls" &&
+    !source.names &&
+    !grouped &&
+    !counted &&
+    !aggregate &&
+    !source.attrFilter &&
+    !source.impossible;
   if (fuse) stages.shift();
   const canSpill =
     plan.targets.length === 1 &&
@@ -346,6 +594,10 @@ async function tree(
     !grouped &&
     !fuse &&
     !source.listing &&
+    !source.attrFilter &&
+    !source.impossible &&
+    !source.sortPath &&
+    source.strictAfterMs === undefined &&
     (expandFullName || source.names || source.style !== "gci");
   // A folder-size pipeline over immediate children is one subtree census, including
   // when -Force differs between the outer and inner Get-ChildItem commands.
@@ -353,6 +605,8 @@ async function tree(
     next?.op === "rollup" &&
     source.style === "gci" &&
     !source.names &&
+    !source.attrFilter &&
+    !source.impossible &&
     o.max_depth === 1 &&
     !o.predicate &&
     o.limit === undefined &&
@@ -404,6 +658,8 @@ async function tree(
   for (const t of plan.targets) {
     const info = await lstat(t.path);
     supported(!info.isSymbolicLink() || source.style === "find");
+    if (source.style === "fd") supported(info.isDirectory());
+    if (source.impossible) continue;
     const options = { ...o, path_prefix: t.display };
     if (
       source.plainChildren &&
@@ -450,6 +706,31 @@ async function tree(
     if (result.truncated && result.spill?.log_written && spillLogPath)
       await unlink(spillLogPath).catch(() => {});
     supported(!result.truncated);
+    if (source.attrFilter) {
+      result.entries = result.entries.filter((e) => {
+        supported(e.attributes !== undefined);
+        const a = e.attributes;
+        return source.attrFilter!.some((c) => (a & c.require) === c.require && (a & c.forbid) === 0);
+      });
+      result.total_matched = result.entries.length;
+    }
+    if (source.strictAfterMs !== undefined) {
+      const cutoffNs = BigInt(source.strictAfterMs) * 1_000_000n;
+      const kept: TreeQueryEntry[] = [];
+      for (const e of result.entries) {
+        ctx.signal?.throwIfAborted();
+        if (e.mtime_ms === source.strictAfterMs) {
+          const st = await lstat(resolve(t.path, e.rel_path), { bigint: true });
+          if (st.mtimeNs <= cutoffNs) continue;
+        }
+        kept.push(e);
+      }
+      result.entries = kept;
+      result.total_matched = kept.length;
+    }
+    if (source.sortPath) {
+      result.entries.sort((a, b) => comparePathComponents(a.rel_path, b.rel_path));
+    }
     let n = Math.max(0, result.total_matched - (options.skip ?? 0));
     n = Math.min(n, options.limit ?? Infinity, options.tail ?? Infinity);
     matched += n;
@@ -513,6 +794,10 @@ async function tree(
         rows.push(scalar(value));
       }
     }
+  }
+  if (source.maxResults !== undefined && rows.length > source.maxResults) {
+    rows.splice(source.maxResults);
+    matched = Math.min(matched, source.maxResults);
   }
   let consumedMember = false;
   if (aggregate) {
@@ -642,6 +927,8 @@ async function grepRows(
     }
     if (
       stages[0]?.op === "select" &&
+      !stages[0].unique &&
+      stages[0].skipLast === undefined &&
       s.style !== "sls" &&
       !o.before_context &&
       !o.after_context &&
@@ -812,15 +1099,27 @@ function measureRows(rows: Row[], s: Extract<Stage, { op: "measure" }>): Row[] |
   return [measure(stats.count, stats, s)];
 }
 
-function noElementGroups(rows: Row[], key: string): Row[] | undefined {
-  const groups = new Map<string | number | null, Extract<Row, { kind: "group" }>>();
+function noElementGroups(rows: Row[], key: string, culture?: ShellCulture): Row[] | undefined {
+  const groups = new Map<string | number | boolean | null, Extract<Row, { kind: "group" }>>();
   for (const row of rows) {
     const value = field(row, key);
-    if (value === undefined) return undefined;
-    const id = typeof value === "string" ? value.toLocaleLowerCase() : value;
+    if (value === undefined || isDirInfo(value)) return undefined;
+    const id =
+      typeof value === "string"
+        ? value.toLocaleLowerCase()
+        : value instanceof Date
+          ? value.getTime()
+          : value;
     const group = groups.get(id);
-    if (group) group.count++;
-    else groups.set(id, { kind: "group", name: String(value ?? ""), value, count: 1 });
+    if (group) {
+      // Millisecond timestamp ties may differ at sub-millisecond NTFS tick resolution; defer to pwsh.
+      if (value instanceof Date) return undefined;
+      group.count++;
+    } else {
+      const name = valueText(value, false, false, culture);
+      if (name === undefined) return undefined;
+      groups.set(id, { kind: "group", name, value, count: 1 });
+    }
   }
   return [...groups.values()].sort((a, b) => compareValues(a.value ?? null, b.value ?? null));
 }
@@ -840,6 +1139,22 @@ async function outputRows(
     const s = stages[i];
     ctx.signal?.throwIfAborted();
     stageCode = 0;
+    if (s.op === "where") {
+      const filtered: Row[] = [];
+      let ok = true;
+      for (const row of rows) {
+        const keep = evalWhere(row, s.predicate);
+        if (keep === undefined) {
+          ok = false;
+          break;
+        }
+        if (keep) filtered.push(row);
+      }
+      if (ok) {
+        rows = filtered;
+        continue;
+      }
+    }
     if (s.op === "rollup") {
       rows = await rollup(rows, s, ctx);
       continue;
@@ -862,24 +1177,64 @@ async function outputRows(
     if (s.op === "select") {
       const selected = slice(rows, s);
       if (s.columns) {
-        const objects = selected.map((row) => project(row, s.columns!));
-        if (objects.every((obj) => obj !== undefined)) {
-          rows = objects;
-          continue;
+        const projectsLwt = s.columns.some((c) => c.field === "LastWriteTime");
+        const needsTickPrecisionLater =
+          projectsLwt &&
+          stages
+            .slice(i + 1)
+            .some(
+              (n) =>
+                n.op === "sort" ||
+                n.op === "where" ||
+                n.op === "group" ||
+                (n.op === "select" && Boolean(n.unique)),
+            );
+        const hasEntryMtimeTie =
+          needsTickPrecisionLater &&
+          (() => {
+            const seen = new Set<number>();
+            for (const row of selected) {
+              if (row.kind !== "entry") continue;
+              if (seen.has(row.mtime)) return true;
+              seen.add(row.mtime);
+            }
+            return false;
+          })();
+        if (!hasEntryMtimeTie) {
+          const objects = selected.map((row) => project(row, s.columns!));
+          if (objects.every((obj) => obj !== undefined)) {
+            const out = s.unique ? dedupeSelect(objects, true) : objects;
+            if (out) {
+              rows = out;
+              continue;
+            }
+          }
         }
       } else if (s.expand) {
         const key = s.expand;
         const expanded = selected.map((row): Row | undefined => {
+          if (
+            row.kind === "entry" &&
+            (key === "Parent" || key === "Directory" || key === "LastWriteTime")
+          )
+            return undefined;
           const v = field(row, key);
-          return v == null ? undefined : { kind: "text", value: v, double: doubleField(row, key) };
+          if (v == null || v instanceof Date || isDirInfo(v)) return undefined;
+          return { kind: "text", value: v, double: doubleField(row, key) };
         });
         if (expanded.every((r) => r !== undefined)) {
-          rows = expanded;
-          continue;
+          const out = s.unique ? dedupeSelect(expanded, false) : expanded;
+          if (out) {
+            rows = out;
+            continue;
+          }
         }
       } else {
-        rows = selected;
-        continue;
+        const out = s.unique ? dedupeSelect(selected, false) : selected;
+        if (out) {
+          rows = out;
+          continue;
+        }
       }
     }
     if (s.op === "measure") {
@@ -890,7 +1245,7 @@ async function outputRows(
       }
     }
     if (s.op === "group" && s.noElement) {
-      const groups = noElementGroups(rows, s.field);
+      const groups = noElementGroups(rows, s.field, culture);
       if (groups) {
         rows = groups;
         continue;
@@ -915,22 +1270,63 @@ async function outputRows(
       continue;
     }
     if (s.op === "sort") {
+      const sortKeys = s.keys?.length ? s.keys : s.key ? [s.key] : [];
       const keyed = rows.map((row) => ({
         row,
-        key: s.key
-          ? field(row, s.key)
-          : row.kind === "text"
-            ? row.value
-            : row.kind === "object"
-              ? ""
-              : row.kind === "entry"
-                ? row.name
-                : undefined,
+        vals: sortKeys.length
+          ? sortKeys.map((k) => sortValue(row, k))
+          : [
+              row.kind === "text"
+                ? row.value
+                : row.kind === "object"
+                  ? ""
+                  : row.kind === "entry"
+                    ? row.name
+                    : undefined,
+            ],
       }));
-      if (keyed.every((item) => item.key !== undefined)) {
-        keyed.sort((a, b) => compareValues(a.key!, b.key!) * (s.desc ? -1 : 1));
-        rows = keyed.map((item) => item.row);
-        continue;
+      if (keyed.every((item) => item.vals.every((v) => v !== undefined))) {
+        let hasDateTie = false;
+        const numKeys = keyed[0]?.vals.length ?? 0;
+        for (let k = 0; k < numKeys && !hasDateTie; k++) {
+          const seenDates = new Set<number>();
+          for (const item of keyed) {
+            const v = item.vals[k];
+            if (v instanceof Date) {
+              const ms = v.getTime();
+              if (seenDates.has(ms)) {
+                hasDateTie = true;
+                break;
+              }
+              seenDates.add(ms);
+            }
+          }
+        }
+        if (!hasDateTie) {
+          const cs = Boolean(s.caseSensitive);
+          const cmpTuple = (a: (SortVal | undefined)[], b: (SortVal | undefined)[]) => {
+            for (let k = 0; k < a.length; k++) {
+              const d = compareSortVal(a[k]!, b[k]!, s.desc, cs);
+              if (d !== 0) return d;
+            }
+            return 0;
+          };
+          keyed.sort((a, b) => cmpTuple(a.vals, b.vals));
+          let ordered = keyed;
+          if (s.unique) {
+            const deduped: typeof keyed = [];
+            for (const item of keyed) {
+              const prev = deduped.at(-1);
+              if (!prev || cmpTuple(prev.vals, item.vals) !== 0) deduped.push(item);
+            }
+            ordered = deduped;
+          }
+          let out = ordered.map((item) => item.row);
+          if (s.top !== undefined) out = out.slice(0, s.top);
+          if (s.bottom !== undefined) out = s.bottom === 0 ? [] : out.slice(-s.bottom);
+          rows = out;
+          continue;
+        }
       }
     }
     if (s.op === "linegrep") {
@@ -1011,6 +1407,7 @@ async function outputRows(
       const key = member === "sum" ? "Sum" : "Count";
       let v = field(rows[0], key);
       if (v === undefined && member === "count") v = 1;
+      if (v instanceof Date || isDirInfo(v)) return { text: await render(rows, [], member), code: stageCode };
       rows = v == null ? [] : [{ kind: "text", value: v, double: doubleField(rows[0], key) }];
     } else if (member === "count") rows = [scalar(rows.length)];
     else return { text: await render(rows, [], member), code: stageCode };

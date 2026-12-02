@@ -19,6 +19,8 @@ export function numberArg(s: string | undefined): number {
 export function tokenize(source: string, platform: Platform): string[] {
   supported(!/[\0-\x08\x0b\x0c\x0e-\x1f]/.test(source));
   const win = platform === "win32";
+  // PowerShell treats Unicode curly quotes as interchangeable string delimiters even inside ASCII quotes.
+  if (win) supported(!/[\u2018\u2019\u201A\u201B\u201C\u201D\u201E\u201F]/.test(source));
   const tokens: string[] = [],
     stack: string[] = [];
   let start = -1,
@@ -41,6 +43,8 @@ export function tokenize(source: string, platform: Platform): string[] {
       quote = c;
       continue;
     }
+    // PowerShell accepts Unicode curly quotes as string delimiters; fail closed to pwsh.
+    if (win) supported(!/[\u2018\u2019\u201A\u201B\u201C\u201D\u201E\u201F]/.test(c));
     if (
       (win && c === tick) ||
       (!win && c === "\\") ||
@@ -121,7 +125,8 @@ export function word(raw: string, platform: Platform, path = false): string {
       }
       supported(
         !(c === "$" && /[\w$@*?!#({:\-]/.test(raw[i + 1] ?? " ")) &&
-          !(c === "%" && /^%\w+%/.test(raw.slice(i))),
+          !(c === "%" && /^%\w+%/.test(raw.slice(i))) &&
+          !(win && !quote && i === 0 && c === "@" && /\w/.test(raw[1] ?? "")),
       );
       if (c === tick) {
         supported(win && i + 1 < raw.length && !/[a-z0-9\r\n]/i.test(raw[i + 1]));
@@ -144,6 +149,68 @@ export function word(raw: string, platform: Platform, path = false): string {
   }
   return value;
 }
+export function expandPsHome(value: string): string {
+  if (!value.startsWith("~")) return value;
+  supported(/^~(?:[\\/]|$)/.test(value));
+  return homedir() + value.slice(1);
+}
+export function splitPsParam(token: string): { name: string; value?: string } {
+  const m = /^(-[A-Za-z][A-Za-z0-9]*):([\s\S]*)$/.exec(token);
+  if (!m) return { name: token.toLowerCase() };
+  supported(m[2].length > 0);
+  return { name: m[1].toLowerCase(), value: m[2] };
+}
+export function psSwitchValue(value: string | undefined): boolean {
+  if (value === undefined || /^\$true$/i.test(value)) return true;
+  if (/^\$false$/i.test(value)) return false;
+  supported(false);
+}
+function splitUnquotedCommas(token: string, platform: Platform): string[] {
+  const win = platform === "win32";
+  if (win) supported(!/[\u2018\u2019\u201A\u201B\u201C\u201D\u201E\u201F]/.test(token));
+  let q = "",
+    start = 0;
+  const segs: string[] = [];
+  for (let i = 0; i < token.length; i++) {
+    const c = token[i];
+    if (q) {
+      if (c === q) {
+        if (win && token[i + 1] === q) i++;
+        else q = "";
+      } else if (q === '"' && (win ? c === tick : c === "\\")) i++;
+    } else if (c === "'" || c === '"') q = c;
+    else if (win && /[\u2018\u2019\u201A\u201B\u201C\u201D\u201E\u201F]/.test(c)) supported(false);
+    else if ((win && c === tick) || (!win && c === "\\")) i++;
+    else if (c === ",") {
+      segs.push(token.slice(start, i));
+      start = i + 1;
+    }
+  }
+  segs.push(token.slice(start));
+  return segs;
+}
+export function endsWithUnquotedComma(token: string, platform: Platform): boolean {
+  const segs = splitUnquotedCommas(token, platform);
+  return segs.length > 1 && segs.at(-1) === "";
+}
+export function collectCommaTokens(
+  raw: string[],
+  start: number,
+  platform: Platform,
+  first?: string,
+): { tokens: string[]; end: number } {
+  const tokens = [first !== undefined ? first : raw[start]];
+  supported(tokens[0] !== undefined);
+  let i = start;
+  while (
+    endsWithUnquotedComma(tokens.at(-1)!, platform) ||
+    (i + 1 < raw.length && raw[i + 1].startsWith(","))
+  ) {
+    supported(i + 1 < raw.length && !raw[i + 1].startsWith("-"));
+    tokens.push(raw[++i]);
+  }
+  return { tokens, end: i };
+}
 export function hasShellGlob(token: string): boolean {
   let quote = "";
   for (let i = 0; i < token.length; i++) {
@@ -164,24 +231,38 @@ export function hasShellGlob(token: string): boolean {
   }
   return false;
 }
-export function commaWords(raw: string[], platform: Platform): string[] {
-  return raw.flatMap((token) => {
-    let q = "",
-      start = 0;
-    const items: string[] = [];
-    for (let i = 0; i < token.length; i++) {
-      const c = token[i];
-      if (q) {
-        if (c === q) q = "";
-      } else if (c === "'" || c === '"') q = c;
-      else if (c === ",") {
-        if (i > start) items.push(word(token.slice(start, i), platform));
-        start = i + 1;
+export function commaWords(raw: string[], platform: Platform, path = false): string[] {
+  const items: string[] = [];
+  let needItem = false;
+  for (const token of raw) {
+    const segs = splitUnquotedCommas(token, platform);
+    for (let j = 0; j < segs.length; j++) {
+      const seg = segs[j];
+      if (j === 0) {
+        if (seg === "") {
+          // Token starts with a comma; valid only immediately after a completed item.
+          supported(segs.length > 1 && !needItem && items.length > 0);
+          needItem = true;
+          continue;
+        }
+        supported(items.length === 0 || needItem);
+        items.push(word(seg, platform, path));
+        needItem = false;
+      } else {
+        // After a comma inside the same token.
+        if (seg === "") {
+          // Trailing comma at end of token (or standalone "," token) -> next token supplies next item.
+          supported(j === segs.length - 1 && (!needItem || segs.length === 2));
+          needItem = true;
+        } else {
+          items.push(word(seg, platform, path));
+          needItem = false;
+        }
       }
     }
-    if (start < token.length) items.push(word(token.slice(start), platform));
-    return items;
-  });
+  }
+  supported(!needItem && items.length > 0);
+  return items;
 }
 
 export function unwrap(

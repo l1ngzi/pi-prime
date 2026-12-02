@@ -53,7 +53,7 @@ pi install npm:pi-prime
 或固定到 GitHub Release 标签：
 
 ```bash
-pi install git:github.com/l1ngzi/pi-prime@v0.1.10
+pi install git:github.com/l1ngzi/pi-prime@v0.1.11
 ```
 
 临时试用（不写入配置）：
@@ -116,7 +116,7 @@ pi -e npm:pi-prime
 }
 ```
 
-如需卸载已安装的服务，可运行 `/terminal fs uninstall`。
+如需卸载已安装的服务，可运行 `/terminal fs uninstall`。默认情况下，`pi-prime-fs-svc` 将命名管道严格限定为安装它的当前 Windows 用户且要求 Medium 或更高完整性级别（拒绝 AppContainer 与受限令牌），在查询根目录校验访问权限，并对 SSD/NVMe 和 HDD 卷提供就绪即用的内存 `$MFT` + USN 索引与非阻塞后台预热。如需在每个遍历子目录上强制逐级 ACL 校验，可在安装服务时传入 `--strict-acl`（升级时在 SCM 中持久保留），或在客户端设置环境变量 `PI_PRIME_MFT_STRICT_ACL=1`。
 
 <details>
 <summary>可选环境变量</summary>

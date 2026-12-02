@@ -36,6 +36,28 @@ const IDLE: Duration = Duration::from_secs(30 * 60);
 // Nested Rayon `into_par_iter` frames consume ~12 KiB each on Windows; switch to iterative DFS
 // at depth 32 to guarantee a large safety margin on 2 MiB worker stacks even for branching trees.
 const MAX_RELATIVE_HANDLE_DEPTH: usize = 32;
+// Bound synchronous USN catch-up on warm-only SSD requests so bulk churn hands off to background.
+const WARM_USN_CHANGE_LIMIT: usize = 20_000;
+const WARM_USN_MAX_PAGES: usize = 16;
+const WARM_LOCK_WAIT: Duration = Duration::from_millis(50);
+const MAX_ACTIVE_WARMERS: usize = 2;
+
+static ACTIVE_WARMERS: AtomicUsize = AtomicUsize::new(0);
+
+#[derive(Clone, Copy, Default)]
+pub(super) struct QueryPolicy {
+    pub warm_only: bool,
+    pub trigger_warm: bool,
+}
+
+#[derive(Debug)]
+struct UsnCatchupOverflow;
+impl std::fmt::Display for UsnCatchupOverflow {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("USN catch-up exceeded warm-only foreground budget")
+    }
+}
+impl std::error::Error for UsnCatchupOverflow {}
 
 fn mft_query_pool() -> &'static rayon::ThreadPool {
     static POOL: OnceLock<rayon::ThreadPool> = OnceLock::new();
@@ -359,7 +381,9 @@ fn parse_record(record: &mut [u8], sector: usize, driver: bool) -> Result<Option
             }
             DATA if attr[9] == 0 => {
                 if attr[8] == 0 {
-                    node.sizes = Some((resident(attr)?.len() as u64, 0));
+                    let len = resident(attr)?.len() as u64;
+                    // NTFS reports resident $DATA AllocationSize rounded up to an 8-byte boundary.
+                    node.sizes = Some((len, len.next_multiple_of(8)));
                 } else if quad(attr, 16)? == 0 {
                     let compressed = word(attr, 12)? & 0x8001 != 0
                         && (word(attr, 34)? > 0 || word(attr, 32)? >= 72);
@@ -606,24 +630,33 @@ impl VolumeIndex {
             .collect::<Option<Vec<_>>>()?;
         self.resolve_path(&parts)
     }
-    pub fn ls_dir(&self, path: &Path, auth: &CallerAuth) -> Option<Vec<DirEntryInfo>> {
-        let id = self.path_id(path)?;
-        let guard = auth.impersonate().ok()?;
-        let _handle = self.open_root(&guard, path, id).ok()?;
-        self.nodes[id as usize].as_ref()?.directory().then(|| {
+    pub fn ls_dir(&self, path: &Path, auth: &CallerAuth) -> Result<Option<Vec<DirEntryInfo>>> {
+        let Some(id) = self.path_id(path) else {
+            return Ok(None);
+        };
+        if !self.nodes[id as usize]
+            .as_ref()
+            .is_some_and(MftNode::directory)
+        {
+            return Ok(None);
+        }
+        let guard = auth.impersonate()?;
+        let _handle = self.open_root(&guard, path, id)?;
+        Ok(Some(
             self.children[id as usize]
                 .iter()
                 .filter_map(|&e| {
                     let (node, name) = self.edge(id, e)?;
                     Some(node.entry(name, e.child, self.serial))
                 })
-                .collect()
-        })
+                .collect(),
+        ))
     }
     pub fn walk_tree(
         &self,
         path: &Path,
         auth: &CallerAuth,
+        strict_acl: bool,
         cancel: &AtomicBool,
     ) -> Result<Option<Vec<MftTreeEntry>>> {
         let Some(root) = self.path_id(path) else {
@@ -641,12 +674,19 @@ impl VolumeIndex {
             Child {
                 id: u32,
                 parent_out: u32,
-                parent_handle: Arc<Option<OwnedHandle>>,
+                parent_handle: Option<Arc<Option<OwnedHandle>>>,
                 name: &'a [u16],
             },
         }
         let guard = auth.impersonate()?;
         let root_handle = self.open_root(&guard, path, root)?;
+        let (guard, root_handle) = if strict_acl {
+            (Some(guard), root_handle)
+        } else {
+            drop(root_handle);
+            drop(guard);
+            (None, None)
+        };
         let mut out = Vec::new();
         let mut seen = Seen::new(self.nodes.len());
         seen.insert(root);
@@ -669,8 +709,15 @@ impl VolumeIndex {
                     parent_handle,
                     name,
                 } => {
-                    let h = self.open_child(&guard, parent_handle.as_ref().as_ref(), name, id)?;
-                    drop(parent_handle);
+                    let h = if let Some(g) = guard.as_ref() {
+                        let parent_ref =
+                            parent_handle.as_ref().and_then(|arc| arc.as_ref().as_ref());
+                        let opened = self.open_child(g, parent_ref, name, id)?;
+                        drop(parent_handle);
+                        opened
+                    } else {
+                        None
+                    };
                     (id, parent_out, h)
                 }
             };
@@ -687,9 +734,12 @@ impl VolumeIndex {
                         info: node.entry(name, e.child, self.serial),
                     });
                     if node.directory() && seen.insert(e.child) {
-                        let parent_handle = Arc::clone(
-                            shared_parent.get_or_insert_with(|| Arc::new(handle.take().unwrap())),
-                        );
+                        let parent_handle = strict_acl.then(|| {
+                            Arc::clone(
+                                shared_parent
+                                    .get_or_insert_with(|| Arc::new(handle.take().unwrap())),
+                            )
+                        });
                         todo.push(WalkTask::Child {
                             id: e.child,
                             parent_out: u32::try_from(out.len())?,
@@ -712,7 +762,8 @@ impl VolumeIndex {
         &self,
         query: &Query,
         opts: &TreeQueryOptions,
-        guard: &ImpersonationGuard,
+        guard: Option<&ImpersonationGuard>,
+        strict_acl: bool,
         id: u32,
         handle: Option<OwnedHandle>,
         rel: &Path,
@@ -780,19 +831,28 @@ impl VolumeIndex {
                 entry_depth,
                 &[],
                 || {
-                    self.open_child(guard, parent_handle, name, edge.child)?;
+                    if strict_acl {
+                        let g = guard.context("Missing caller impersonation guard")?;
+                        self.open_child(g, parent_handle, name, edge.child)?;
+                    }
                     Ok(self.dir_is_empty(edge.child))
                 },
             ) {
                 break Err(e);
             }
             if can_descend && child.directory() && !ancestors.contains(&edge.child) {
-                let parent_handle = stack.last().unwrap().handle.as_ref();
-                let child_res = self.open_child(guard, parent_handle, name, edge.child);
-                if is_last {
-                    // Release parent handle once its final edge has been opened.
-                    stack.last_mut().unwrap().handle = None;
-                }
+                let child_res = if strict_acl {
+                    let parent_handle = stack.last().unwrap().handle.as_ref();
+                    let g = guard.context("Missing caller impersonation guard");
+                    let res = g.and_then(|g| self.open_child(g, parent_handle, name, edge.child));
+                    if is_last {
+                        // Release parent handle once its final edge has been opened.
+                        stack.last_mut().unwrap().handle = None;
+                    }
+                    res
+                } else {
+                    Ok(None)
+                };
                 match child_res {
                     Ok(child_handle) => {
                         ancestors.push(edge.child);
@@ -819,7 +879,8 @@ impl VolumeIndex {
         query: &Query,
         opts: &TreeQueryOptions,
         auth: &CallerAuth,
-        guard: &ImpersonationGuard,
+        guard: Option<&ImpersonationGuard>,
+        strict_acl: bool,
         mut id: u32,
         mut handle: Option<OwnedHandle>,
         rel: &Path,
@@ -840,8 +901,8 @@ impl VolumeIndex {
             if depth >= MAX_RELATIVE_HANDLE_DEPTH {
                 let cur_rel = owned_rel.as_deref().unwrap_or(rel);
                 break self.visit_tree_iterative(
-                    query, opts, guard, id, handle, cur_rel, depth, needs_rel, ancestors, cancel,
-                    acc,
+                    query, opts, guard, strict_acl, id, handle, cur_rel, depth, needs_rel,
+                    ancestors, cancel, acc,
                 );
             }
             let cur_rel = owned_rel.as_deref().unwrap_or(rel);
@@ -870,7 +931,10 @@ impl VolumeIndex {
                     depth + 1,
                     &[],
                     || {
-                        self.open_child(guard, handle.as_ref(), name, edge.child)?;
+                        if strict_acl {
+                            let g = guard.context("Missing caller impersonation guard")?;
+                            self.open_child(g, handle.as_ref(), name, edge.child)?;
+                        }
                         Ok(self.dir_is_empty(edge.child))
                     },
                 ) {
@@ -889,14 +953,20 @@ impl VolumeIndex {
             }
             if subdirs.len() == 1 {
                 let (child_id, child_name) = subdirs[0];
-                let child_res = self.open_child(guard, handle.as_ref(), child_name, child_id);
-                drop(handle);
-                match child_res {
-                    Ok(h) => handle = h,
-                    Err(e) if opts.ignore_errors && e.downcast_ref::<io::Error>().is_some() => {
-                        break Ok(());
+                if strict_acl {
+                    let g = match guard.context("Missing caller impersonation guard") {
+                        Ok(g) => g,
+                        Err(e) => break Err(e),
+                    };
+                    let child_res = self.open_child(g, handle.as_ref(), child_name, child_id);
+                    drop(handle);
+                    match child_res {
+                        Ok(h) => handle = h,
+                        Err(e) if opts.ignore_errors && e.downcast_ref::<io::Error>().is_some() => {
+                            break Ok(());
+                        }
+                        Err(e) => break Err(e),
                     }
-                    Err(e) => break Err(e),
                 }
                 if needs_rel {
                     let buf = owned_rel.get_or_insert_with(|| rel.to_path_buf());
@@ -915,21 +985,21 @@ impl VolumeIndex {
                 .try_fold(
                     || query.new_accumulator(),
                     |mut local, (child_id, child_name)| -> Result<Accumulator> {
-                        let worker_guard = auth.impersonate()?;
-                        let child_handle = match self.open_child(
-                            &worker_guard,
-                            parent_handle,
-                            child_name,
-                            child_id,
-                        ) {
-                            Ok(h) => h,
-                            Err(e)
-                                if opts.ignore_errors
-                                    && e.downcast_ref::<io::Error>().is_some() =>
-                            {
-                                return Ok(local);
-                            }
-                            Err(e) => return Err(e),
+                        let (worker_guard, child_handle) = if strict_acl {
+                            let g = auth.impersonate()?;
+                            let h = match self.open_child(&g, parent_handle, child_name, child_id) {
+                                Ok(h) => h,
+                                Err(e)
+                                    if opts.ignore_errors
+                                        && e.downcast_ref::<io::Error>().is_some() =>
+                                {
+                                    return Ok(local);
+                                }
+                                Err(e) => return Err(e),
+                            };
+                            (Some(g), h)
+                        } else {
+                            (None, None)
                         };
                         let mut child_ancestors = Vec::with_capacity(ancestors_slice.len() + 1);
                         child_ancestors.extend_from_slice(ancestors_slice);
@@ -940,7 +1010,8 @@ impl VolumeIndex {
                                 query,
                                 opts,
                                 auth,
-                                &worker_guard,
+                                worker_guard.as_ref(),
+                                strict_acl,
                                 child_id,
                                 child_handle,
                                 &child_rel,
@@ -955,7 +1026,8 @@ impl VolumeIndex {
                                 query,
                                 opts,
                                 auth,
-                                &worker_guard,
+                                worker_guard.as_ref(),
+                                strict_acl,
                                 child_id,
                                 child_handle,
                                 Path::new(""),
@@ -989,6 +1061,7 @@ impl VolumeIndex {
         path: &Path,
         opts: &TreeQueryOptions,
         auth: &CallerAuth,
+        strict_acl: bool,
         cancel: &AtomicBool,
     ) -> Result<Option<TreeQueryResult>> {
         let Some(root) = self.path_id(path) else {
@@ -1006,16 +1079,22 @@ impl VolumeIndex {
         }
         if !query.ordered {
             drop(guard);
+            let root_handle = if strict_acl { root_handle } else { None };
             let needs_rel = query.needs_rel_path();
             let mut acc = query.new_accumulator();
             mft_query_pool().install(|| -> Result<()> {
-                let worker_guard = auth.impersonate()?;
+                let worker_guard = if strict_acl {
+                    Some(auth.impersonate()?)
+                } else {
+                    None
+                };
                 let mut ancestors = vec![root];
                 self.visit_tree_parallel(
                     &query,
                     opts,
                     auth,
-                    &worker_guard,
+                    worker_guard.as_ref(),
+                    strict_acl,
                     root,
                     root_handle,
                     Path::new(""),
@@ -1029,6 +1108,13 @@ impl VolumeIndex {
             query.merge_directory(acc)?;
             return Ok(Some(query.finish("mft")?));
         }
+        let (guard, root_handle) = if strict_acl {
+            (Some(guard), root_handle)
+        } else {
+            drop(root_handle);
+            drop(guard);
+            (None, None)
+        };
         // DFS retains only active directory frames. Hard links have separate names.
         struct Frame {
             id: u32,
@@ -1041,20 +1127,33 @@ impl VolumeIndex {
         let ordered = query.ordered;
         let per_dir = ordered && (opts.powershell_order || opts.directory_order);
         let frame = |id: u32, handle: Option<OwnedHandle>, order| {
-            let sorted = (ordered && (opts.powershell_order || opts.directory_order)).then(|| {
+            let sorted = ordered.then(|| {
                 let mut edges = self.children[id as usize].clone();
-                edges.sort_by_cached_key(|&e| {
-                    self.edge(id, e).map(|(n, s)| {
-                        (
-                            opts.powershell_order && !n.is_dir,
-                            if opts.powershell_order {
-                                super::platform::ps_sort_key(&String::from_utf16_lossy(s))
-                            } else {
-                                String::from_utf16_lossy(s).to_lowercase().into_bytes()
-                            },
-                        )
-                    })
-                });
+                if opts.powershell_order {
+                    edges.sort_by_cached_key(|&e| {
+                        self.edge(id, e).map(|(n, s)| {
+                            (
+                                !n.is_dir,
+                                super::platform::ps_sort_key(&String::from_utf16_lossy(s)),
+                            )
+                        })
+                    });
+                } else if opts.sort_directory_names {
+                    edges.sort_by_cached_key(|&e| {
+                        self.edge(id, e)
+                            .map(|(_, s)| String::from_utf16_lossy(s).to_lowercase().into_bytes())
+                    });
+                } else {
+                    // Match NTFS B-tree directory enumeration order (case-insensitive ordinal).
+                    edges.sort_unstable_by(|&a, &b| match (self.edge(id, a), self.edge(id, b)) {
+                        (Some((_, sa)), Some((_, sb))) => {
+                            ordinal_cmp(sa, sb).then_with(|| sa.cmp(sb))
+                        }
+                        (Some(_), None) => std::cmp::Ordering::Less,
+                        (None, Some(_)) => std::cmp::Ordering::Greater,
+                        (None, None) => std::cmp::Ordering::Equal,
+                    });
+                }
                 edges
             });
             let mut subtree_ranks = Vec::new();
@@ -1130,7 +1229,9 @@ impl VolumeIndex {
                     depth,
                     &order,
                     || {
-                        self.open_child(&guard, parent_handle, name, edge.child)?;
+                        if let Some(g) = guard.as_ref() {
+                            self.open_child(g, parent_handle, name, edge.child)?;
+                        }
                         Ok(self.dir_is_empty(edge.child))
                     },
                 )?;
@@ -1138,8 +1239,13 @@ impl VolumeIndex {
                     && opts.max_depth.is_none_or(|n| depth < n)
                     && !stack.iter().any(|f| f.id == edge.child)
                 {
-                    let parent_handle = stack.last().unwrap().handle.as_ref();
-                    match self.open_child(&guard, parent_handle, name, edge.child) {
+                    let child_res = if let Some(g) = guard.as_ref() {
+                        let parent_handle = stack.last().unwrap().handle.as_ref();
+                        self.open_child(g, parent_handle, name, edge.child)
+                    } else {
+                        Ok(None)
+                    };
+                    match child_res {
                         Ok(child_handle) => {
                             if per_dir {
                                 let i = order.len() - 2;
@@ -1196,6 +1302,7 @@ impl VolumeIndex {
         path: &Path,
         opts: &DuOptions,
         auth: &CallerAuth,
+        strict_acl: bool,
         cancel: &AtomicBool,
     ) -> Result<Option<Du>> {
         let start = Instant::now();
@@ -1205,6 +1312,13 @@ impl VolumeIndex {
         let node = self.nodes[root as usize].as_ref().unwrap();
         let guard = auth.impersonate()?;
         let root_handle = self.open_root(&guard, path, root)?;
+        let (guard, root_handle) = if strict_acl {
+            (Some(guard), root_handle)
+        } else {
+            drop(root_handle);
+            drop(guard);
+            (None, None)
+        };
         let mut seen = Seen::new(self.nodes.len());
         seen.insert(root);
         let mut rows = DuRows::default();
@@ -1223,24 +1337,49 @@ impl VolumeIndex {
         struct DuFrame {
             id: u32,
             handle: Option<OwnedHandle>,
+            sorted: Option<Vec<Edge>>,
             next: usize,
             totals: Totals,
             pushed_rel: bool,
         }
-        let mut stack = vec![DuFrame {
-            id: root,
-            handle: root_handle,
-            next: 0,
-            totals: totals(node),
-            pushed_rel: false,
-        }];
+        let make_du_frame = |id: u32,
+                             handle: Option<OwnedHandle>,
+                             totals: Totals,
+                             pushed_rel: bool| {
+            let sorted = (opts.shell_order && self.children[id as usize].len() > 1).then(|| {
+                let mut edges = self.children[id as usize].clone();
+                // Match NTFS B-tree directory enumeration order (case-insensitive ordinal).
+                edges.sort_unstable_by(|&a, &b| match (self.edge(id, a), self.edge(id, b)) {
+                    (Some((_, sa)), Some((_, sb))) => ordinal_cmp(sa, sb).then_with(|| sa.cmp(sb)),
+                    (Some(_), None) => std::cmp::Ordering::Less,
+                    (None, Some(_)) => std::cmp::Ordering::Greater,
+                    (None, None) => std::cmp::Ordering::Equal,
+                });
+                edges
+            });
+            DuFrame {
+                id,
+                handle,
+                sorted,
+                next: 0,
+                totals,
+                pushed_rel,
+            }
+        };
+        let mut stack = vec![make_du_frame(root, root_handle, totals(node), false)];
         let mut order = Vec::new();
         let totals = loop {
             check_cancel(cancel)?;
             let depth = stack.len() - 1;
             let frame = stack.last_mut().unwrap();
             let id = frame.id;
-            if let Some(&e) = self.children[id as usize].get(frame.next) {
+            let next_edge = frame
+                .sorted
+                .as_deref()
+                .unwrap_or(&self.children[id as usize])
+                .get(frame.next)
+                .copied();
+            if let Some(e) = next_edge {
                 let edge_idx = frame.next;
                 frame.next += 1;
                 let Some((child, name)) = self.edge(id, e) else {
@@ -1275,15 +1414,16 @@ impl VolumeIndex {
                 }
                 let item = totals(child);
                 if child.directory() {
-                    let parent_handle = stack.last().unwrap().handle.as_ref();
-                    match self.open_child(&guard, parent_handle, name, e.child) {
-                        Ok(child_handle) => stack.push(DuFrame {
-                            id: e.child,
-                            handle: child_handle,
-                            next: 0,
-                            totals: item,
-                            pushed_rel: need_rel,
-                        }),
+                    let child_res = if let Some(g) = guard.as_ref() {
+                        let parent_handle = stack.last().unwrap().handle.as_ref();
+                        self.open_child(g, parent_handle, name, e.child)
+                    } else {
+                        Ok(None)
+                    };
+                    match child_res {
+                        Ok(child_handle) => {
+                            stack.push(make_du_frame(e.child, child_handle, item, need_rel))
+                        }
                         Err(err) if err.downcast_ref::<io::Error>().is_some() => {
                             let mut unreadable = item;
                             unreadable.error_count += 1;
@@ -1566,12 +1706,38 @@ impl Volume {
             return Err(io::Error::last_os_error().into());
         }
         let file = unsafe { File::from_raw_handle(h.cast()) };
+        let mut handle_serial = 0u32;
+        if unsafe {
+            GetVolumeInformationByHandleW(
+                file.as_raw_handle().cast(),
+                null_mut(),
+                0,
+                &mut handle_serial,
+                null_mut(),
+                null_mut(),
+                null_mut(),
+                0,
+            )
+        } != 0
+        {
+            ensure!(
+                u64::from(handle_serial) == serial,
+                "NTFS volume serial changed during open"
+            );
+        }
         Self::from_device(letter, serial, Box::new(file))
     }
     fn from_device(letter: u8, serial: u64, device: Box<dyn VolumeIo>) -> Result<Self> {
         let mut buf = [0; 128];
         let len = device.ioctl(FSCTL_GET_NTFS_VOLUME_DATA, &[], &mut buf)?;
         let b = &buf[..len];
+        let ntfs_serial = quad(b, 0)?;
+        if ntfs_serial != 0 {
+            ensure!(
+                u64::from(ntfs_serial as u32) == serial,
+                "NTFS volume serial mismatch"
+            );
+        }
         let v = Self {
             device,
             letter,
@@ -1904,30 +2070,47 @@ impl Volume {
         mark: &mut Journal,
         cancel: &AtomicBool,
     ) -> Result<()> {
+        self.sync_usn_bounded(graph, mark, None, None, cancel)
+    }
+    fn read_usn_updates(
+        &self,
+        start_mark: Journal,
+        max_changes: Option<usize>,
+        max_pages: Option<usize>,
+        cancel: &AtomicBool,
+    ) -> Result<(u64, Vec<(u32, Option<MftNode>)>)> {
         let end = self.journal()?;
         ensure!(
-            mark.id == end.id && (end.first..=end.next).contains(&mark.next),
+            start_mark.id == end.id && (end.first..=end.next).contains(&start_mark.next),
             "NTFS journal reset or wrapped"
         );
-        if mark.next == end.next {
-            return Ok(());
+        if start_mark.next == end.next {
+            return Ok((start_mark.next, Vec::new()));
         }
-        let mut cursor = mark.next;
+        let mut cursor = start_mark.next;
         let mut changed = HashSet::new();
         let mut page = vec![0; 256 * 1024];
+        let mut pages_read = 0usize;
         while cursor < end.next {
             check_cancel(cancel)?;
+            if max_pages.is_some_and(|cap| pages_read >= cap) {
+                return Err(UsnCatchupOverflow.into());
+            }
             // READ_USN_JOURNAL_DATA_V1, nonblocking and including unclosed files.
             let mut request = [0; 48];
             request[..8].copy_from_slice(&cursor.to_le_bytes());
             request[8..12].copy_from_slice(&u32::MAX.to_le_bytes());
-            request[32..40].copy_from_slice(&mark.id.to_le_bytes());
+            request[32..40].copy_from_slice(&start_mark.id.to_le_bytes());
             request[40..42].copy_from_slice(&2u16.to_le_bytes());
             request[42..44].copy_from_slice(&3u16.to_le_bytes());
             let n = self
                 .device
                 .ioctl(FSCTL_READ_USN_JOURNAL, &request, &mut page)?;
+            pages_read += 1;
             let next = usn_page(&page[..n], &mut changed)?;
+            if max_changes.is_some_and(|cap| changed.len() > cap) {
+                return Err(UsnCatchupOverflow.into());
+            }
             ensure!(next > cursor, "NTFS journal stopped before watermark");
             cursor = next;
         }
@@ -1936,8 +2119,21 @@ impl Volume {
             check_cancel(cancel)?;
             updates.push((id, self.live(id)?));
         }
-        graph.apply_updates(updates)?;
-        mark.next = cursor;
+        Ok((cursor, updates))
+    }
+    fn sync_usn_bounded(
+        &self,
+        graph: &mut VolumeIndex,
+        mark: &mut Journal,
+        max_changes: Option<usize>,
+        max_pages: Option<usize>,
+        cancel: &AtomicBool,
+    ) -> Result<()> {
+        let (cursor, updates) = self.read_usn_updates(*mark, max_changes, max_pages, cancel)?;
+        if cursor != mark.next {
+            graph.apply_updates(updates)?;
+            mark.next = cursor;
+        }
         Ok(())
     }
 }
@@ -1960,6 +2156,12 @@ struct Slot {
     cv: Condvar,
     cached: RwLock<Option<Cached>>,
     nodes: AtomicUsize,
+    warming: AtomicBool,
+}
+enum WarmRead<'a> {
+    Hit(SlotReadGuard<'a>, u64),
+    Cold(u64),
+    Busy,
 }
 enum SlotAccess<'a> {
     Read(SlotReadGuard<'a>, u64),
@@ -1987,11 +2189,20 @@ impl Drop for SlotReadGuard<'_> {
 struct SlotWriteGuard<'a> {
     guard: Option<RwLockWriteGuard<'a, Option<Cached>>>,
     slot: &'a Slot,
+    gen_at_acquire: u64,
     released: bool,
 }
 impl<'a> SlotWriteGuard<'a> {
     fn get_mut(&mut self) -> &mut Option<Cached> {
         self.guard.as_mut().unwrap()
+    }
+    fn finish_publish(mut self) {
+        self.guard.take();
+        let mut g = self.slot.gate.lock().unwrap();
+        g.writer = false;
+        g.publish_gen = g.publish_gen.wrapping_add(1);
+        self.slot.cv.notify_all();
+        self.released = true;
     }
     fn downgrade(mut self) -> Result<SlotReadGuard<'a>> {
         // Drop the write lock and acquire the read lock while `gate.writer == true`,
@@ -2053,6 +2264,19 @@ impl Slot {
             publish_gen,
         ))
     }
+    fn try_acquire_read_if_warm(&self) -> WarmRead<'_> {
+        let g = self.gate.lock().unwrap();
+        if g.writer || g.writers_waiting > 0 {
+            return WarmRead::Busy;
+        }
+        if self.nodes.load(Ordering::Relaxed) == 0 {
+            return WarmRead::Cold(g.publish_gen);
+        }
+        match self.finish_read_locked(g) {
+            Ok((read, publish_gen)) => WarmRead::Hit(read, publish_gen),
+            Err(_) => WarmRead::Busy,
+        }
+    }
     fn acquire_read(&self, cancel: &AtomicBool) -> Result<(SlotReadGuard<'_>, u64)> {
         let mut g = self.gate.lock().unwrap();
         while g.writer || g.writers_waiting > 0 {
@@ -2065,16 +2289,20 @@ impl Slot {
         check_cancel(cancel)?;
         self.finish_read_locked(g)
     }
-    fn acquire_write_or_fresh_read(
+    fn acquire_write_or_fresh_read_with(
         &self,
         cancel: &AtomicBool,
         observed_gen: u64,
-    ) -> Result<SlotAccess<'_>> {
+        deadline: Option<Instant>,
+    ) -> Result<Option<SlotAccess<'_>>> {
         let mut g = self.gate.lock().unwrap();
         if !g.writer && g.publish_gen != observed_gen && g.writers_waiting == 0 {
             check_cancel(cancel)?;
             let (read, publish_gen) = self.finish_read_locked(g)?;
-            return Ok(SlotAccess::Read(read, publish_gen));
+            return Ok(Some(SlotAccess::Read(read, publish_gen)));
+        }
+        if deadline.is_some() && self.warming.load(Ordering::Acquire) {
+            return Ok(None);
         }
         g.writers_waiting += 1;
         loop {
@@ -2091,12 +2319,26 @@ impl Slot {
                     self.cv.notify_all();
                 }
                 let (read, publish_gen) = self.finish_read_locked(g)?;
-                return Ok(SlotAccess::Read(read, publish_gen));
+                return Ok(Some(SlotAccess::Read(read, publish_gen)));
             }
             if !g.writer && g.readers == 0 {
                 break;
             }
-            let (next, _) = self.cv.wait_timeout(g, Duration::from_millis(10)).unwrap();
+            if let Some(end) = deadline {
+                if self.warming.load(Ordering::Acquire) || Instant::now() >= end {
+                    g.writers_waiting -= 1;
+                    if g.writers_waiting == 0 {
+                        self.cv.notify_all();
+                    }
+                    return Ok(None);
+                }
+            }
+            let wait = deadline.map_or(Duration::from_millis(10), |end| {
+                end.saturating_duration_since(Instant::now())
+                    .min(Duration::from_millis(10))
+                    .max(Duration::from_millis(1))
+            });
+            let (next, _) = self.cv.wait_timeout(g, wait).unwrap();
             g = next;
         }
         g.writers_waiting -= 1;
@@ -2105,6 +2347,7 @@ impl Slot {
             bail!("Operation aborted");
         }
         g.writer = true;
+        let gen_at_acquire = g.publish_gen;
         drop(g);
         let guard = match self.cached.try_write() {
             Ok(guard) => guard,
@@ -2115,17 +2358,64 @@ impl Slot {
                 bail!("NTFS volume state unavailable");
             }
         };
-        Ok(SlotAccess::Write(SlotWriteGuard {
+        Ok(Some(SlotAccess::Write(SlotWriteGuard {
             guard: Some(guard),
             slot: self,
+            gen_at_acquire,
             released: false,
-        }))
+        })))
+    }
+    fn acquire_write(&self, cancel: &AtomicBool) -> Result<SlotWriteGuard<'_>> {
+        let mut g = self.gate.lock().unwrap();
+        g.writers_waiting += 1;
+        while g.writer || g.readers > 0 {
+            if cancel.load(Ordering::Relaxed) {
+                g.writers_waiting -= 1;
+                if g.writers_waiting == 0 {
+                    self.cv.notify_all();
+                }
+                bail!("Operation aborted");
+            }
+            let (next, _) = self.cv.wait_timeout(g, Duration::from_millis(10)).unwrap();
+            g = next;
+        }
+        g.writers_waiting -= 1;
+        if cancel.load(Ordering::Relaxed) {
+            self.cv.notify_all();
+            bail!("Operation aborted");
+        }
+        g.writer = true;
+        let gen_at_acquire = g.publish_gen;
+        drop(g);
+        let guard = match self.cached.try_write() {
+            Ok(guard) => guard,
+            Err(_) => {
+                let mut g = self.gate.lock().unwrap();
+                g.writer = false;
+                self.cv.notify_all();
+                bail!("NTFS volume state unavailable");
+            }
+        };
+        Ok(SlotWriteGuard {
+            guard: Some(guard),
+            slot: self,
+            gen_at_acquire,
+            released: false,
+        })
+    }
+    fn acquire_write_or_fresh_read(
+        &self,
+        cancel: &AtomicBool,
+        observed_gen: u64,
+    ) -> Result<SlotAccess<'_>> {
+        self.acquire_write_or_fresh_read_with(cancel, observed_gen, None)
+            .map(|opt| opt.expect("unbounded write wait always yields access"))
     }
 }
 #[derive(Default)]
 pub(super) struct NtfsVolumeManager {
     volumes: Mutex<VecDeque<(u8, Instant, Arc<Slot>)>>,
-    syncs: AtomicU64,
+    syncs: Arc<AtomicU64>,
     #[cfg(test)]
     fixture: Option<VolumeIndex>,
 }
@@ -2133,12 +2423,41 @@ pub(super) fn local() -> &'static NtfsVolumeManager {
     static MANAGER: OnceLock<NtfsVolumeManager> = OnceLock::new();
     MANAGER.get_or_init(Default::default)
 }
+struct WarmerReservation;
+impl WarmerReservation {
+    fn try_acquire() -> Option<Self> {
+        ACTIVE_WARMERS
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+                (cur < MAX_ACTIVE_WARMERS).then_some(cur + 1)
+            })
+            .ok()
+            .map(|_| Self)
+    }
+}
+impl Drop for WarmerReservation {
+    fn drop(&mut self) {
+        ACTIVE_WARMERS.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
 impl NtfsVolumeManager {
     pub fn evict_idle(&self) {
-        self.volumes
-            .lock()
-            .unwrap()
-            .retain(|(_, last, slot)| last.elapsed() < IDLE || Arc::strong_count(slot) > 1);
+        let evicted: Vec<Arc<Slot>> = {
+            let mut volumes = self.volumes.lock().unwrap();
+            let mut dropped = Vec::new();
+            let mut i = 0;
+            while i < volumes.len() {
+                if volumes[i].1.elapsed() >= IDLE && Arc::strong_count(&volumes[i].2) == 1 {
+                    if let Some((_, _, slot)) = volumes.remove(i) {
+                        dropped.push(slot);
+                    }
+                } else {
+                    i += 1;
+                }
+            }
+            dropped
+        };
+        drop(evicted);
     }
     pub fn stats(&self) -> serde_json::Value {
         let (mut volumes, mut nodes) = (0, 0);
@@ -2162,6 +2481,16 @@ impl NtfsVolumeManager {
         cancel: &AtomicBool,
         query: impl FnOnce(&VolumeIndex) -> Result<Option<T>>,
     ) -> Result<Option<T>> {
+        self.query_with(path, QueryPolicy::default(), cancel, None, query)
+    }
+    pub fn query_with<T>(
+        &self,
+        path: &Path,
+        policy: QueryPolicy,
+        cancel: &AtomicBool,
+        service_stop: Option<&'static AtomicBool>,
+        query: impl FnOnce(&VolumeIndex) -> Result<Option<T>>,
+    ) -> Result<Option<T>> {
         check_cancel(cancel)?;
         let letter = drive(path)?;
         #[cfg(test)]
@@ -2169,42 +2498,357 @@ impl NtfsVolumeManager {
             return query(fixture);
         }
         let serial = volume_serial(letter)?;
-        self.query_volume(
+        self.query_volume_with(
             letter,
             serial,
+            policy,
             cancel,
-            || Volume::open(letter, serial),
+            service_stop,
+            move || Volume::open(letter, serial),
             query,
         )
     }
+    #[allow(clippy::too_many_arguments)]
+    fn spawn_warm(
+        &self,
+        letter: u8,
+        serial: u64,
+        start_gen: u64,
+        slot: &Arc<Slot>,
+        reserved: Option<WarmerReservation>,
+        service_stop: Option<&'static AtomicBool>,
+        open: impl Fn() -> Result<Volume> + Send + Sync + 'static,
+    ) {
+        if slot
+            .warming
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return;
+        }
+        let Some(reservation) = reserved.or_else(WarmerReservation::try_acquire) else {
+            slot.warming.store(false, Ordering::Release);
+            return;
+        };
+        let slot_for_thread = Arc::clone(slot);
+        let syncs = Arc::clone(&self.syncs);
+        let builder = std::thread::Builder::new().name(format!("mft-warm-{}", char::from(letter)));
+        if builder
+            .spawn(move || {
+                let slot = slot_for_thread;
+                struct WarmGuard(Arc<Slot>, #[allow(dead_code)] WarmerReservation);
+                impl Drop for WarmGuard {
+                    fn drop(&mut self) {
+                        self.0.warming.store(false, Ordering::Release);
+                    }
+                }
+                static NEVER_STOP: AtomicBool = AtomicBool::new(false);
+                let _guard = WarmGuard(Arc::clone(&slot), reservation);
+                let stop = service_stop.unwrap_or(&NEVER_STOP);
+                if stop.load(Ordering::Relaxed) {
+                    return;
+                }
+                // If a warm graph already exists for this serial (e.g. after a bulk USN burst),
+                // read USN journal and changed MFT records OUTSIDE the slot write lock, then
+                // briefly take the write lock only to validate generation/watermark and apply.
+                let catchup_base = match slot.try_acquire_read_if_warm() {
+                    WarmRead::Hit(read, obs_gen) => read
+                        .get()
+                        .and_then(|v| (v.graph.serial == serial).then_some((obs_gen, v.mark))),
+                    WarmRead::Busy => return,
+                    WarmRead::Cold(_) => None,
+                };
+                if let Some((obs_gen, start_mark)) = catchup_base {
+                    if let Ok(volume) = open()
+                        && let Ok((new_cursor, updates)) =
+                            volume.read_usn_updates(start_mark, None, None, stop)
+                    {
+                        if let Ok(mut write) = slot.acquire_write(stop) {
+                            if write.gen_at_acquire == obs_gen
+                                && let Some(v) = write.get_mut().as_mut()
+                                && v.graph.serial == serial
+                                && v.mark.id == start_mark.id
+                                && v.mark.next == start_mark.next
+                            {
+                                if new_cursor == start_mark.next
+                                    || v.graph.apply_updates(updates).is_ok()
+                                {
+                                    v.mark.next = new_cursor;
+                                    slot.nodes.store(v.graph.count, Ordering::Relaxed);
+                                    syncs.fetch_add(1, Ordering::Relaxed);
+                                    write.finish_publish();
+                                    return;
+                                }
+                                *write.get_mut() = None;
+                                slot.nodes.store(0, Ordering::Relaxed);
+                            } else {
+                                // Another writer already advanced/replaced this slot.
+                                return;
+                            }
+                        } else {
+                            return;
+                        }
+                    } else if stop.load(Ordering::Relaxed) {
+                        return;
+                    }
+                }
+                // Build the full snapshot OUTSIDE the slot write lock so readers never block.
+                for attempt in 0..2 {
+                    if stop.load(Ordering::Relaxed) {
+                        return;
+                    }
+                    let Ok(volume) = open() else { return };
+                    let Some(mut mark) = volume.journal().ok() else {
+                        return;
+                    };
+                    let Ok(mut graph) = volume.snapshot(stop) else {
+                        return;
+                    };
+                    if stop.load(Ordering::Relaxed) {
+                        return;
+                    }
+                    if volume
+                        .sync_usn_bounded(&mut graph, &mut mark, None, None, stop)
+                        .is_err()
+                    {
+                        if attempt == 0 && !stop.load(Ordering::Relaxed) {
+                            continue;
+                        }
+                        return;
+                    }
+                    if let Ok(mut write) = slot.acquire_write(stop) {
+                        // Never overwrite a newer publish (e.g. a drive letter rebound while warming).
+                        if write.gen_at_acquire == start_gen {
+                            let count = graph.count;
+                            *write.get_mut() = Some(Cached {
+                                volume,
+                                graph,
+                                mark,
+                            });
+                            slot.nodes.store(count, Ordering::Relaxed);
+                            syncs.fetch_add(1, Ordering::Relaxed);
+                            write.finish_publish();
+                        }
+                    }
+                    return;
+                }
+            })
+            .is_err()
+        {
+            slot.warming.store(false, Ordering::Release);
+        }
+    }
+    #[cfg(test)]
     fn query_volume<T>(
         &self,
         letter: u8,
         serial: u64,
         cancel: &AtomicBool,
-        open: impl Fn() -> Result<Volume>,
+        open: impl Fn() -> Result<Volume> + Send + Sync + 'static,
         query: impl FnOnce(&VolumeIndex) -> Result<Option<T>>,
     ) -> Result<Option<T>> {
+        self.query_volume_with(
+            letter,
+            serial,
+            QueryPolicy::default(),
+            cancel,
+            None,
+            open,
+            query,
+        )
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn query_volume_with<T>(
+        &self,
+        letter: u8,
+        serial: u64,
+        policy: QueryPolicy,
+        cancel: &AtomicBool,
+        service_stop: Option<&'static AtomicBool>,
+        open: impl Fn() -> Result<Volume> + Send + Sync + 'static,
+        query: impl FnOnce(&VolumeIndex) -> Result<Option<T>>,
+    ) -> Result<Option<T>> {
+        let mut evicted: Option<Arc<Slot>> = None;
+        let mut pre_reserved: Option<WarmerReservation> = None;
         let slot = {
             let mut volumes = self.volumes.lock().unwrap();
-            let slot = volumes
-                .iter()
-                .position(|v| v.0 == letter)
-                .and_then(|at| volumes.remove(at))
-                .map(|v| v.2)
-                .unwrap_or_default();
-            if volumes.len() == 4 {
-                let Some(idle) = volumes
-                    .iter()
-                    .position(|(_, _, s)| Arc::strong_count(s) == 1)
-                else {
+            if let Some(at) = volumes.iter().position(|v| v.0 == letter) {
+                let (_, _, existing) = volumes.remove(at).unwrap();
+                volumes.push_back((letter, Instant::now(), existing.clone()));
+                existing
+            } else if policy.warm_only {
+                if !policy.trigger_warm {
+                    return Ok(None);
+                }
+                // Reserve a background warmer budget slot atomically BEFORE evicting any hot LRU
+                // volume so concurrent cold probes cannot evict hot volumes and then fail reservation.
+                let Some(reservation) = WarmerReservation::try_acquire() else {
                     return Ok(None);
                 };
-                volumes.remove(idle);
+                if volumes.len() == 4 {
+                    let Some(idle) = volumes
+                        .iter()
+                        .position(|(_, _, s)| Arc::strong_count(s) == 1)
+                    else {
+                        return Ok(None);
+                    };
+                    evicted = volumes.remove(idle).map(|(_, _, s)| s);
+                }
+                pre_reserved = Some(reservation);
+                let fresh = Arc::new(Slot::default());
+                volumes.push_back((letter, Instant::now(), fresh.clone()));
+                fresh
+            } else {
+                if volumes.len() == 4 {
+                    let Some(idle) = volumes
+                        .iter()
+                        .position(|(_, _, s)| Arc::strong_count(s) == 1)
+                    else {
+                        return Ok(None);
+                    };
+                    evicted = volumes.remove(idle).map(|(_, _, s)| s);
+                }
+                let fresh = Arc::new(Slot::default());
+                volumes.push_back((letter, Instant::now(), fresh.clone()));
+                fresh
             }
-            volumes.push_back((letter, Instant::now(), slot.clone()));
-            slot
         };
+        // Drop any evicted volume index OUTSIDE the volumes mutex.
+        drop(evicted);
+        if policy.warm_only {
+            if slot.warming.load(Ordering::Acquire) {
+                return Ok(None);
+            }
+            let (read, observed_gen) = match slot.try_acquire_read_if_warm() {
+                WarmRead::Hit(read, observed_gen) => (read, observed_gen),
+                WarmRead::Busy => return Ok(None),
+                WarmRead::Cold(start_gen) => {
+                    if policy.trigger_warm {
+                        self.spawn_warm(
+                            letter,
+                            serial,
+                            start_gen,
+                            &slot,
+                            pre_reserved,
+                            service_stop,
+                            open,
+                        );
+                    }
+                    return Ok(None);
+                }
+            };
+            let needs_usn = if let Some(v) = read.get()
+                && v.graph.serial == serial
+            {
+                match v.volume.journal() {
+                    Ok(end) if end.id == v.mark.id && end.next == v.mark.next => {
+                        self.syncs.fetch_add(1, Ordering::Relaxed);
+                        return query(&v.graph);
+                    }
+                    Ok(end)
+                        if end.id == v.mark.id && (end.first..=end.next).contains(&v.mark.next) =>
+                    {
+                        true
+                    }
+                    _ => false,
+                }
+            } else {
+                false
+            };
+            drop(read);
+            if !needs_usn {
+                if policy.trigger_warm {
+                    self.spawn_warm(
+                        letter,
+                        serial,
+                        observed_gen,
+                        &slot,
+                        pre_reserved,
+                        service_stop,
+                        open,
+                    );
+                }
+                return Ok(None);
+            }
+            let deadline = Some(Instant::now() + WARM_LOCK_WAIT);
+            let mut obs = observed_gen;
+            let mut write = loop {
+                match slot.acquire_write_or_fresh_read_with(cancel, obs, deadline)? {
+                    None => return Ok(None),
+                    Some(SlotAccess::Read(read, publish_gen)) => {
+                        obs = publish_gen;
+                        if let Some(v) = read.get()
+                            && v.graph.serial == serial
+                            && v.volume
+                                .journal()
+                                .ok()
+                                .is_some_and(|end| end.id == v.mark.id && end.next == v.mark.next)
+                        {
+                            self.syncs.fetch_add(1, Ordering::Relaxed);
+                            return query(&v.graph);
+                        }
+                        if deadline.is_some_and(|end| Instant::now() >= end) {
+                            return Ok(None);
+                        }
+                    }
+                    Some(SlotAccess::Write(write)) => break write,
+                }
+            };
+            check_cancel(cancel)?;
+            if let Some(v) = write.get_mut().as_mut()
+                && v.graph.serial == serial
+            {
+                match v.volume.sync_usn_bounded(
+                    &mut v.graph,
+                    &mut v.mark,
+                    Some(WARM_USN_CHANGE_LIMIT),
+                    Some(WARM_USN_MAX_PAGES),
+                    cancel,
+                ) {
+                    Ok(()) => {
+                        self.syncs.fetch_add(1, Ordering::Relaxed);
+                        slot.nodes.store(v.graph.count, Ordering::Relaxed);
+                        let read = write.downgrade()?;
+                        return query(&read.get().unwrap().graph);
+                    }
+                    Err(e) if cancel.load(Ordering::Relaxed) => return Err(e),
+                    Err(e) if e.is::<UsnCatchupOverflow>() => {
+                        let start_gen = write.gen_at_acquire;
+                        drop(write);
+                        if policy.trigger_warm {
+                            self.spawn_warm(
+                                letter,
+                                serial,
+                                start_gen,
+                                &slot,
+                                pre_reserved,
+                                service_stop,
+                                open,
+                            );
+                        }
+                        return Ok(None);
+                    }
+                    Err(_) => {
+                        *write.get_mut() = None;
+                        slot.nodes.store(0, Ordering::Relaxed);
+                    }
+                }
+            }
+            let start_gen = write.gen_at_acquire;
+            drop(write);
+            if policy.trigger_warm {
+                self.spawn_warm(
+                    letter,
+                    serial,
+                    start_gen,
+                    &slot,
+                    pre_reserved,
+                    service_stop,
+                    open,
+                );
+            }
+            return Ok(None);
+        }
         let mut observed_gen = 0u64;
         // Fast concurrent shared-read path: if the cached graph is already at the latest
         // USN watermark, run immediately in parallel with other readers on the same volume.
@@ -2526,7 +3170,21 @@ pub(super) mod tests {
         let node = parse_record(&mut raw, 512, false).unwrap().unwrap().node;
         assert_eq!(word(&raw, 510).unwrap(), 0x6a6a);
         assert_eq!(word(&raw, 1022).unwrap(), 0);
-        assert_eq!(node.sizes, Some((450, 0)));
+        assert_eq!(node.sizes, Some((450, 456)));
+        for (len, alloc) in [(0usize, 0u64), (1, 8), (7, 8), (8, 8), (9, 16)] {
+            let mut r = record(
+                25,
+                false,
+                0,
+                vec![
+                    standard(0),
+                    name(16, "r", 1),
+                    resident_attr(DATA, &vec![0x55; len]),
+                ],
+            );
+            let parsed = parse_record(&mut r, 512, false).unwrap().unwrap().node;
+            assert_eq!(parsed.sizes, Some((len as u64, alloc)));
+        }
         assert_eq!(node.links.len(), 2);
         let entry = node.entry(&node.links[0].name, 18, 42);
         assert_eq!(entry.mtime_ns, 12300);
@@ -2577,48 +3235,57 @@ pub(super) mod tests {
         assert_eq!(g.resolve_path(&["Lab", "junction", "unreachable"]), None);
         assert_eq!(g.resolve_path(&["lab", "ALPHA~1"]), None);
         let auth = CallerAuth::TestBypass;
-        assert!(g.ls_dir(Path::new(r"R:\Lab"), &auth).is_none());
-        assert!(g.ls_dir(Path::new(r"Q:\Lab\junction"), &auth).is_none());
-        let ls = g.ls_dir(root, &auth).unwrap();
+        assert!(g.ls_dir(Path::new(r"R:\Lab"), &auth).unwrap().is_none());
+        assert!(
+            g.ls_dir(Path::new(r"Q:\Lab\junction"), &auth)
+                .unwrap()
+                .is_none()
+        );
+        let ls = g.ls_dir(root, &auth).unwrap().unwrap();
         assert_eq!(ls.len(), 6);
         assert!(ls.iter().any(|i| i.name == "symlink" && i.is_symlink));
-        let walk = g.walk_tree(root, &auth, &RUN).unwrap().unwrap();
-        assert_eq!(walk.len(), 8);
-        assert!(walk.iter().any(|r| r.info.name == "alias" && r.parent != 0));
-        assert!(!walk.iter().any(|r| r.info.name == "unreachable"));
-        let mut opts = DuOptions {
-            max_depth: 2,
-            limit: 99,
-            ..Default::default()
-        };
-        let du = g.du(root, &opts, &auth, &RUN).unwrap().unwrap();
-        assert_eq!((du.totals.file_count, du.totals.dir_count), (5, 2));
-        assert_eq!(
-            (du.totals.logical_bytes, du.totals.allocated_bytes),
-            (10690, 5120)
-        );
-        assert_eq!(du.entries.iter().find(|e| !e.is_dir).unwrap().path, "dense");
-        opts.apparent_size = true;
-        let du = g.du(root, &opts, &auth, &RUN).unwrap().unwrap();
-        assert_eq!(
-            du.entries.iter().find(|e| !e.is_dir).unwrap().logical_bytes,
-            8192
-        );
-        opts.max_depth = 1;
-        opts.include_files = false;
-        opts.limit = 1;
-        let du = g.du(root, &opts, &auth, &RUN).unwrap().unwrap();
-        assert_eq!(du.entries.len(), 1);
-        assert_eq!(du.entries[0].path, "nested");
-        opts.max_depth = 0;
-        assert!(
-            g.du(root, &opts, &auth, &RUN)
-                .unwrap()
-                .unwrap()
-                .entries
-                .is_empty()
-        );
-        assert!(g.walk_tree(root, &auth, &AtomicBool::new(true)).is_err());
+        for strict in [false, true] {
+            let walk = g.walk_tree(root, &auth, strict, &RUN).unwrap().unwrap();
+            assert_eq!(walk.len(), 8);
+            assert!(walk.iter().any(|r| r.info.name == "alias" && r.parent != 0));
+            assert!(!walk.iter().any(|r| r.info.name == "unreachable"));
+            let mut opts = DuOptions {
+                max_depth: 2,
+                limit: 99,
+                ..Default::default()
+            };
+            let du = g.du(root, &opts, &auth, strict, &RUN).unwrap().unwrap();
+            assert_eq!((du.totals.file_count, du.totals.dir_count), (5, 2));
+            assert_eq!(
+                (du.totals.logical_bytes, du.totals.allocated_bytes),
+                (10690, 5576)
+            );
+            assert_eq!(du.entries.iter().find(|e| !e.is_dir).unwrap().path, "dense");
+            opts.apparent_size = true;
+            let du = g.du(root, &opts, &auth, strict, &RUN).unwrap().unwrap();
+            assert_eq!(
+                du.entries.iter().find(|e| !e.is_dir).unwrap().logical_bytes,
+                8192
+            );
+            opts.max_depth = 1;
+            opts.include_files = false;
+            opts.limit = 1;
+            let du = g.du(root, &opts, &auth, strict, &RUN).unwrap().unwrap();
+            assert_eq!(du.entries.len(), 1);
+            assert_eq!(du.entries[0].path, "nested");
+            opts.max_depth = 0;
+            assert!(
+                g.du(root, &opts, &auth, strict, &RUN)
+                    .unwrap()
+                    .unwrap()
+                    .entries
+                    .is_empty()
+            );
+            assert!(
+                g.walk_tree(root, &auth, strict, &AtomicBool::new(true))
+                    .is_err()
+            );
+        }
     }
     #[test]
     fn powershell_mft_descends_in_ntfs_order_after_listing_each_directory() {
@@ -2633,17 +3300,25 @@ pub(super) mod tests {
             powershell_order: true,
             ..Default::default()
         };
-        let r = g
-            .query_tree(Path::new(r"Q:\Lab"), &opts, &CallerAuth::TestBypass, &RUN)
-            .unwrap()
-            .unwrap();
-        let mut subtrees: Vec<_> = r
-            .entries
-            .iter()
-            .filter_map(|e| e.rel_path.split_once('/').map(|(dir, _)| dir))
-            .collect();
-        subtrees.dedup();
-        assert_eq!(subtrees, ["part.1", "part_1"]);
+        for strict in [false, true] {
+            let r = g
+                .query_tree(
+                    Path::new(r"Q:\Lab"),
+                    &opts,
+                    &CallerAuth::TestBypass,
+                    strict,
+                    &RUN,
+                )
+                .unwrap()
+                .unwrap();
+            let mut subtrees: Vec<_> = r
+                .entries
+                .iter()
+                .filter_map(|e| e.rel_path.split_once('/').map(|(dir, _)| dir))
+                .collect();
+            subtrees.dedup();
+            assert_eq!(subtrees, ["part.1", "part_1"]);
+        }
     }
 
     #[test]
@@ -2657,7 +3332,7 @@ pub(super) mod tests {
             ..Default::default()
         };
         let has_dense = |o: &TreeQueryOptions| {
-            g.query_tree(path, o, &auth, &RUN)
+            g.query_tree(path, o, &auth, false, &RUN)
                 .unwrap()
                 .unwrap()
                 .entries
@@ -2675,6 +3350,7 @@ pub(super) mod tests {
                     ..Default::default()
                 },
                 &auth,
+                false,
                 &RUN,
             )
             .unwrap()
@@ -2694,20 +3370,30 @@ pub(super) mod tests {
             limit: Some(1),
             ..Default::default()
         };
-        let r = g.query_tree(path, &o, &auth, &RUN).unwrap().unwrap();
-        assert_eq!(r.entries.len(), 1);
-        assert_eq!(r.entries[0].size, 8192);
-        assert!(!r.truncated);
-        o.mode = "count".into();
-        let r = g.query_tree(path, &o, &auth, &RUN).unwrap().unwrap();
-        assert!(r.total_matched > 1 && r.entries.is_empty());
-        let opts = DuOptions {
-            exclude_globs: vec!["nested".into(), "dense".into()],
-            ..Default::default()
-        };
-        let r = g.du(path, &opts, &auth, &RUN).unwrap().unwrap();
-        assert_eq!(r.totals.dir_count, 1);
-        assert!(r.entries.iter().all(|e| e.path != "dense"));
+        for strict in [false, true] {
+            let r = g
+                .query_tree(path, &o, &auth, strict, &RUN)
+                .unwrap()
+                .unwrap();
+            assert_eq!(r.entries.len(), 1);
+            assert_eq!(r.entries[0].size, 8192);
+            assert!(!r.truncated);
+            let mut count_o = o.clone();
+            count_o.mode = "count".into();
+            let r = g
+                .query_tree(path, &count_o, &auth, strict, &RUN)
+                .unwrap()
+                .unwrap();
+            assert!(r.total_matched > 1 && r.entries.is_empty());
+            let opts = DuOptions {
+                exclude_globs: vec!["nested".into(), "dense".into()],
+                ..Default::default()
+            };
+            let r = g.du(path, &opts, &auth, strict, &RUN).unwrap().unwrap();
+            assert_eq!(r.totals.dir_count, 1);
+            assert!(r.entries.iter().all(|e| e.path != "dense"));
+        }
+        let _ = &mut o;
     }
     fn usn(version: u16, id: u32) -> Vec<u8> {
         let (size, reason, name) = if version == 2 {
@@ -2796,12 +3482,13 @@ pub(super) mod tests {
             })))
         }
         fn query(&self, m: &NtfsVolumeManager) -> Result<Vec<DirEntryInfo>> {
+            let dev = self.clone();
             m.query_volume(
                 b'Q',
                 42,
                 &RUN,
-                || Volume::from_device(b'Q', 42, Box::new(self.clone())),
-                |g| Ok(g.ls_dir(Path::new(r"Q:\Lab"), &CallerAuth::TestBypass)),
+                move || Volume::from_device(b'Q', 42, Box::new(dev.clone())),
+                |g| g.ls_dir(Path::new(r"Q:\Lab"), &CallerAuth::TestBypass),
             )?
             .context("Fixture directory missing")
         }
@@ -3001,11 +3688,12 @@ pub(super) mod tests {
             disk.cancel_on_chunk = Some(flag.clone());
         }
         let m = NtfsVolumeManager::default();
+        let dev = device.clone();
         let result = m.query_volume(
             b'Q',
             42,
             &flag,
-            || Volume::from_device(b'Q', 42, Box::new(device.clone())),
+            move || Volume::from_device(b'Q', 42, Box::new(dev.clone())),
             |_| Ok(Some(())),
         );
         assert!(result.is_err());
@@ -3018,11 +3706,12 @@ pub(super) mod tests {
         let m = NtfsVolumeManager::default();
         let device = Device::new();
         for letter in b'A'..=b'E' {
+            let dev = device.clone();
             m.query_volume(
                 letter,
                 42,
                 &RUN,
-                || Volume::from_device(letter, 42, Box::new(device.clone())),
+                move || Volume::from_device(letter, 42, Box::new(dev.clone())),
                 |_| Ok(Some(())),
             )
             .unwrap();
@@ -3070,16 +3759,17 @@ pub(super) mod tests {
                 let b = Arc::clone(&barrier);
                 let m = &m;
                 s.spawn(move || {
+                    let dev = d.clone();
                     let count = m
                         .query_volume(
                             b'Q',
                             42,
                             &RUN,
-                            || Volume::from_device(b'Q', 42, Box::new(d.clone())),
+                            move || Volume::from_device(b'Q', 42, Box::new(dev.clone())),
                             |g| {
                                 b.wait();
                                 Ok(Some(
-                                    g.ls_dir(Path::new(r"Q:\Lab"), &CallerAuth::TestBypass)
+                                    g.ls_dir(Path::new(r"Q:\Lab"), &CallerAuth::TestBypass)?
                                         .unwrap()
                                         .len(),
                                 ))
@@ -3100,11 +3790,12 @@ pub(super) mod tests {
             d.changes = usn(2, 18);
         }
         let cancelled = AtomicBool::new(true);
+        let dev = device.clone();
         let res = m.query_volume(
             b'Q',
             42,
             &cancelled,
-            || Volume::from_device(b'Q', 42, Box::new(device.clone())),
+            move || Volume::from_device(b'Q', 42, Box::new(dev.clone())),
             |_| Ok(Some(())),
         );
         assert!(res.is_err());
@@ -3113,6 +3804,82 @@ pub(super) mod tests {
 
         // Subsequent uncancelled query syncs incrementally without reopening or re-snapshotting.
         assert_eq!(device.query(&m).unwrap().len(), 6);
+        assert_eq!(device.0.lock().unwrap().opens, 1);
+    }
+
+    #[test]
+    fn warm_only_returns_immediately_on_cold_triggers_background_warm_and_hits_hot_cache() {
+        let device = Device::new();
+        let m = NtfsVolumeManager::default();
+        let policy = QueryPolicy {
+            warm_only: true,
+            trigger_warm: true,
+        };
+        let dev = device.clone();
+        let cold = m
+            .query_volume_with(
+                b'Q',
+                42,
+                policy,
+                &RUN,
+                None,
+                move || Volume::from_device(b'Q', 42, Box::new(dev.clone())),
+                |g| g.ls_dir(Path::new(r"Q:\Lab"), &CallerAuth::TestBypass),
+            )
+            .unwrap();
+        assert!(
+            cold.is_none(),
+            "cold warm_only query must return None immediately"
+        );
+
+        // Wait for coalesced background warmer to publish the snapshot (with 10ms yield sleep).
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut hot = None;
+        while Instant::now() < deadline {
+            let dev = device.clone();
+            if let Some(entries) = m
+                .query_volume_with(
+                    b'Q',
+                    42,
+                    policy,
+                    &RUN,
+                    None,
+                    move || Volume::from_device(b'Q', 42, Box::new(dev.clone())),
+                    |g| g.ls_dir(Path::new(r"Q:\Lab"), &CallerAuth::TestBypass),
+                )
+                .unwrap()
+            {
+                hot = Some(entries);
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(
+            hot.expect("background warmer should publish volume").len(),
+            6
+        );
+        assert_eq!(device.0.lock().unwrap().opens, 1);
+
+        // Incremental dirty USN catch-up succeeds under warm_only without re-opening the volume.
+        {
+            let mut d = device.0.lock().unwrap();
+            d.mark.as_mut().unwrap().next = 200;
+            d.changes = usn(2, 18);
+        }
+        let dev = device.clone();
+        let refreshed = m
+            .query_volume_with(
+                b'Q',
+                42,
+                policy,
+                &RUN,
+                None,
+                move || Volume::from_device(b'Q', 42, Box::new(dev.clone())),
+                |g| g.ls_dir(Path::new(r"Q:\Lab"), &CallerAuth::TestBypass),
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(refreshed.len(), 6);
         assert_eq!(device.0.lock().unwrap().opens, 1);
     }
 
@@ -3146,7 +3913,13 @@ pub(super) mod tests {
             ..Default::default()
         };
         let r = g
-            .query_tree(Path::new(r"Q:\Lab"), &opts, &CallerAuth::TestBypass, &RUN)
+            .query_tree(
+                Path::new(r"Q:\Lab"),
+                &opts,
+                &CallerAuth::TestBypass,
+                false,
+                &RUN,
+            )
             .unwrap()
             .unwrap();
         assert!(r.total_matched >= 2);
@@ -3162,6 +3935,7 @@ pub(super) mod tests {
                     ..Default::default()
                 },
                 &CallerAuth::TestBypass,
+                false,
                 &RUN,
             )
             .unwrap()
@@ -3235,6 +4009,7 @@ pub(super) mod tests {
                             ..Default::default()
                         },
                         &CallerAuth::TestBypass,
+                        false,
                         &RUN,
                     )
                     .unwrap()
@@ -3262,18 +4037,19 @@ pub(super) mod tests {
                 let m = &m;
                 s.spawn(move || {
                     sb.wait();
+                    let dev = d.clone();
                     let count = m
                         .query_volume(
                             b'Q',
                             42,
                             &RUN,
-                            || Volume::from_device(b'Q', 42, Box::new(d.clone())),
+                            move || Volume::from_device(b'Q', 42, Box::new(dev.clone())),
                             |g| {
                                 // All 3 readers must reach this barrier simultaneously; if the 2
                                 // waiters serialized behind the write lock, this would deadlock.
                                 qb.wait();
                                 Ok(Some(
-                                    g.ls_dir(Path::new(r"Q:\Lab"), &CallerAuth::TestBypass)
+                                    g.ls_dir(Path::new(r"Q:\Lab"), &CallerAuth::TestBypass)?
                                         .unwrap()
                                         .len(),
                                 ))
@@ -3309,10 +4085,129 @@ pub(super) mod tests {
             });
         }
         let g = VolumeIndex::build(b'Q', 42, nodes, vec![], &RUN).unwrap();
-        let entries = g
-            .walk_tree(Path::new(r"Q:\"), &CallerAuth::TestBypass, &RUN)
+        for strict in [false, true] {
+            let entries = g
+                .walk_tree(Path::new(r"Q:\"), &CallerAuth::TestBypass, strict, &RUN)
+                .unwrap()
+                .unwrap();
+            assert_eq!(entries.len(), 64);
+        }
+    }
+
+    #[test]
+    fn warm_only_cold_without_trigger_preserves_four_volume_lru() {
+        let m = NtfsVolumeManager::default();
+        let device = Device::new();
+        for letter in b'A'..=b'D' {
+            let dev = device.clone();
+            m.query_volume(
+                letter,
+                42,
+                &RUN,
+                move || Volume::from_device(letter, 42, Box::new(dev.clone())),
+                |_| Ok(Some(())),
+            )
+            .unwrap();
+        }
+        assert_eq!(m.stats()["loaded_volumes"], 4);
+        let dev = device.clone();
+        let miss = m
+            .query_volume_with(
+                b'E',
+                42,
+                QueryPolicy {
+                    warm_only: true,
+                    trigger_warm: false,
+                },
+                &RUN,
+                None,
+                move || Volume::from_device(b'E', 42, Box::new(dev.clone())),
+                |_| Ok(Some(())),
+            )
+            .unwrap();
+        assert!(miss.is_none());
+        let letters: Vec<u8> = m.volumes.lock().unwrap().iter().map(|e| e.0).collect();
+        assert_eq!(letters, [b'A', b'B', b'C', b'D']);
+    }
+
+    #[test]
+    fn ordered_query_tree_and_shell_du_match_ntfs_ordinal_order() {
+        let mut nodes: Vec<Option<MftNode>> = (0..24).map(|_| None).collect();
+        nodes[ROOT as usize] = Some(MftNode {
+            sequence: 1,
+            is_dir: true,
+            ..Default::default()
+        });
+        for (id, name_str) in [(16u32, "_under.txt"), (17, "B.txt"), (18, "a.txt")] {
+            nodes[id as usize] = Some(MftNode {
+                sequence: 1,
+                is_dir: false,
+                sizes: Some((10, 16)),
+                links: vec![Link {
+                    parent: reference(ROOT),
+                    name: name_str.encode_utf16().collect(),
+                }],
+                ..Default::default()
+            });
+        }
+        let g = VolumeIndex::build(b'Q', 42, nodes, vec![], &RUN).unwrap();
+        let tree = g
+            .query_tree(
+                Path::new(r"Q:\"),
+                &TreeQueryOptions {
+                    directory_order: true,
+                    powershell_order: false,
+                    sort_directory_names: false,
+                    ..Default::default()
+                },
+                &CallerAuth::TestBypass,
+                false,
+                &RUN,
+            )
             .unwrap()
             .unwrap();
-        assert_eq!(entries.len(), 64);
+        let tree_names: Vec<&str> = tree.entries.iter().map(|i| i.rel_path.as_str()).collect();
+        assert_eq!(tree_names, ["a.txt", "B.txt", "_under.txt"]);
+
+        let traversal = g
+            .query_tree(
+                Path::new(r"Q:\"),
+                &TreeQueryOptions {
+                    sort_by: "traversal".into(),
+                    directory_order: false,
+                    powershell_order: false,
+                    ..Default::default()
+                },
+                &CallerAuth::TestBypass,
+                false,
+                &RUN,
+            )
+            .unwrap()
+            .unwrap();
+        let trav_names: Vec<&str> = traversal
+            .entries
+            .iter()
+            .map(|i| i.rel_path.as_str())
+            .collect();
+        assert_eq!(trav_names, ["a.txt", "B.txt", "_under.txt"]);
+
+        let du = g
+            .du(
+                Path::new(r"Q:\"),
+                &DuOptions {
+                    max_depth: 1,
+                    include_files: true,
+                    shell_order: true,
+                    limit: 10,
+                    ..Default::default()
+                },
+                &CallerAuth::TestBypass,
+                false,
+                &RUN,
+            )
+            .unwrap()
+            .unwrap();
+        let du_names: Vec<&str> = du.entries.iter().map(|e| e.path.as_str()).collect();
+        assert_eq!(du_names, ["a.txt", "B.txt", "_under.txt"]);
     }
 }
