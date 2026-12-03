@@ -4,6 +4,7 @@ import { isDeepStrictEqual } from "node:util";
 import { clampThinkingLevel, contentText, normalizeContext, retryAssistantCall, uuidv7, type Api, type ModelThinkingLevel, type Usage } from "@earendil-works/pi-ai";
 import { buildSessionProjection, convertToLlm, getAgentDir, getLatestCompactionEntry, serializeConversation, type CompactionEntry, type ExtensionAPI, type ProjectedSessionEntry, type SessionBeforeCompactEvent, type SessionManager } from "@earendil-works/pi-coding-agent";
 import { constraintFooter, savedConstraints } from "./constraint-memory.ts";
+import { GOOGLE_INTERACTIONS_API, withGoogleThinkingDefaults } from "./google-interactions-api.ts";
 import { toolResultText } from "./history-text.ts";
 
 const RETRY = { enabled: true, maxRetries: 4, baseDelayMs: 1000 };
@@ -398,7 +399,10 @@ export default function compact(pi: ExtensionAPI): void {
 				const source = packSource(parts, MAX_INPUT_BYTES - Buffer.byteLength(systemPrompt) - wireBytes - FRAMING_BYTES);
 				const context = normalizeContext({ systemPrompt, messages: [{ role: "user", content: source, timestamp: Date.now() }] });
 				const sessionId = uuidv7();
-				const level = requestModel.reasoning ? clampThinkingLevel(requestModel, tighten ? "low" : config.thinking) : "off";
+				const requested = tighten ? "low" : config.thinking;
+				const thinkingModel = requestModel.api === GOOGLE_INTERACTIONS_API ? withGoogleThinkingDefaults(requestModel) : requestModel;
+				const level = thinkingModel.reasoning && !(requestModel.api === GOOGLE_INTERACTIONS_API && requested === "off")
+					? clampThinkingLevel(thinkingModel, requested) : "off";
 				const response = await retryAssistantCall(
 					async () => {
 						const response = await ctx.modelRegistry.streamSimple(requestModel, context, {

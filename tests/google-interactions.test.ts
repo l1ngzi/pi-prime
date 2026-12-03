@@ -224,7 +224,7 @@ test("endpoint, identity and case-insensitive header precedence include header-o
 	assert.equal(mock.requests.length, 3);
 });
 
-test("wire steps retain only signed same-model thoughts, coalesce text, normalize cross-model calls and synthesize missing results", async () => {
+test("wire steps retain only verified same-origin or same-model thoughts, coalesce text, normalize foreign calls and synthesize missing results", async () => {
 	const thought = (thinking: string, thinkingSignature?: string) => ({ type: "thinking" as const, thinking, thinkingSignature });
 	const long = "a".repeat(128);
 	const foreign = [long + "|x", long + "/x", "valid-call"];
@@ -558,8 +558,8 @@ test("concurrent requests spend a continuation once; cleanup wins over an in-fli
 	}
 });
 
-test("continuations are scoped to endpoint, provider, model and transcript, and only clean terminal turns seed a chain", async () => {
-	for (const patch of [{ baseUrl: "https://other.example/v1beta" }, { provider: "proxy" }, { id: "other-model" }]) {
+test("continuations are scoped to endpoint, provider, API and compatible transcript, while chaining across models and agents", async () => {
+	for (const patch of [{ baseUrl: "https://other.example/v1beta" }, { provider: "proxy" }, { api: "other-interactions" as Api }]) {
 		clearGoogleInteractionState();
 		const mock = transport(), options = { apiKey: "offline", fetch: mock.fetch, sessionId: "same" };
 		const first = await stream(model, hello, options).result();
@@ -1758,4 +1758,258 @@ test("transient MALFORMED_RESPONSE, internal_error wire codes, and empty complet
 	}).result();
 	assert.equal(emptyCompleted.stopReason, "error");
 	assert.equal(isRetryableAssistantError(emptyCompleted), true, emptyCompleted.errorMessage);
+});
+
+test("cross-model and agent-to-model turns continue previous_interaction_id while respecting modality, deferred-image and rejection boundaries", async () => {
+	const neon = catalog("gemini-4-neon");
+	const hydrogen = catalog("gemini-4-hydrogen");
+	const research = catalog("deep-research-preview-04-2026");
+	const chain = transport((_body, n) => {
+		if (n === 1) return sse(completed("plan-1", [{ type: "thought", signature: "cGxhbg==", summary: [text("planning")] }, output("Plan"), call("call.1", "read", { id: "a" })], "requires_action"));
+		if (n === 2) return sse(completed("exec-2", [{ type: "thought", signature: "ZXhlYw==", summary: [text("executing")] }, output("Executed")]));
+		if (n === 3) return sse(completed("review-3", [output("Signed off")]));
+		return reply("next-" + n);
+	});
+	const options = { apiKey: "offline", sessionId: "orchestrator", fetch: chain.fetch };
+	const plan = await stream({ ...neon, baseUrl: "" }, normalizeContext({ messages: [user("Design plan")], tools: [tool] }), options).result();
+	const toolReply = receipt("call.1", [text("file body")]);
+	const executed = await stream({ ...hydrogen, baseUrl: "https://generativelanguage.googleapis.com/v1beta/" },
+		normalizeContext({ messages: [user("Design plan"), plan, toolReply], tools: [tool] }), options).result();
+	const reviewed = await stream(neon, context(user("Design plan"), plan, toolReply, executed, user("Verify")), options).result();
+	assert.equal(reviewed.stopReason, "stop");
+	assert.deepEqual(chain.requests.map(r => [r.body.model, r.body.previous_interaction_id, r.body.input]), [
+		["gemini-4-neon", undefined, [input("Design plan")]],
+		["gemini-4-hydrogen", "plan-1", [{ type: "function_result", call_id: "call.1", name: "read", result: [text("file body")] }]],
+		["gemini-4-neon", "exec-2", [input("Verify")]],
+	]);
+
+	// Deep Research agent interaction continues into a standard Gemini model.
+	const agentChain = transport((_body, n) => reply("agent-step-" + n));
+	const agentOpts = { apiKey: "offline", sessionId: "agent-handoff", fetch: agentChain.fetch };
+	const gathered = await stream(research, context(user("Gather sources")), agentOpts).result();
+	await stream(hydrogen, context(user("Gather sources"), gathered, user("Format as table")), agentOpts).result();
+	assert.equal(agentChain.requests[0].body.agent, research.id);
+	assert.equal(agentChain.requests[1].body.model, hydrogen.id);
+	assert.equal(agentChain.requests[1].body.previous_interaction_id, "agent-step-1");
+	assert.deepEqual(agentChain.requests[1].body.input, [input("Format as table")]);
+
+	// Image-bearing turns reset continuation when switching between vision and text-only models, or Gemini 2.5 deferred tool images and Gemini 4 inline images.
+	const visionMock = transport((_body, n) => reply("vis-" + n));
+	const visionOpts = { apiKey: "offline", sessionId: "modality", fetch: visionMock.fetch };
+	const withImg = await stream(neon, context({ role: "user", content: [text("inspect"), image], timestamp: 0 }), visionOpts).result();
+	const textOnly = { ...hydrogen, input: ["text"] as Model<Api>["input"] };
+	await stream(textOnly, context({ role: "user", content: [text("inspect"), image], timestamp: 0 }, withImg, user("summarize")), visionOpts).result();
+	assert.equal(visionMock.requests[1].body.previous_interaction_id, undefined);
+	assert.deepEqual(visionMock.requests[1].body.input[0], { type: "user_input", content: [text("inspect"), text("(image omitted: model does not support images)")] });
+
+	const deferredMock = transport((_body, n) => n === 1 ? sse(completed("g25-call", [call("img-1", "read", { id: "x" })], "requires_action")) : reply("g25-" + n));
+	const deferredOpts = { apiKey: "offline", sessionId: "deferred-img", fetch: deferredMock.fetch };
+	const g25 = catalog("gemini-2.5-flash");
+	const g25Call = await stream(g25, context(user("read img")), deferredOpts).result();
+	const g25Done = await stream(g25, context(user("read img"), g25Call, receipt("img-1", [image])), deferredOpts).result();
+	assert.equal(deferredMock.requests[1].body.previous_interaction_id, "g25-call");
+	await stream(neon, context(user("read img"), g25Call, receipt("img-1", [image]), g25Done, user("more")), deferredOpts).result();
+	assert.equal(deferredMock.requests[2].body.previous_interaction_id, undefined);
+	assert.equal(deferredMock.requests[2].body.input.at(-1).content[0].text, "more");
+
+	// Semantic cross-model rejection falls back once without disabling store/background for the session.
+	for (const message of [
+		"previous_interaction_id is not supported when switching models",
+		"The previous_interaction_id parameter is not supported when switching models",
+		"Field previous_interaction_id is not supported when switching models",
+		"Interaction seed-1 cannot be continued with model gemini-2.5-flash",
+		"Model gemini-2.5-flash is incompatible with interaction seed-1",
+	]) {
+		clearGoogleInteractionState();
+		const mock = transport((_body, n) => {
+			if (n === 1) return sse(completed("seed-1", [{ type: "thought", signature: "c2VlZA==", summary: [text("seed")] }, output("Seed")]));
+			if (n === 2) return googleError(400, message);
+			return reply("reseeded-" + n);
+		});
+		const opts = { apiKey: "offline", sessionId: "cross-reject", fetch: mock.fetch };
+		const first = await stream(neon, hello, opts).result();
+		const second = await stream(g25, context(user("hello"), first, user("two")), opts).result();
+		assert.equal(second.stopReason, "stop", second.errorMessage);
+		assert.equal(second.diagnostics?.[0]?.details?.reason, "invalid_interaction", message);
+		assert.equal(mock.requests[2].body.store, true, message);
+		assert.equal(mock.requests[2].body.background, true, message);
+		assert.deepEqual(mock.requests[2].body.input, [
+			input("hello"), { type: "thought", signature: "c2VlZA==", summary: [text("seed")] }, output("Seed"), input("two"),
+		], message);
+		await stream(g25, context(user("hello"), first, user("two"), second, user("three")), opts).result();
+		assert.equal(mock.requests[3].body.previous_interaction_id, "reseeded-3", message);
+	}
+
+	// Switching endpoints drops both previous_interaction_id and prior-endpoint signed thoughts (including cloned messages and colliding responseIds).
+	clearGoogleInteractionState();
+	const nowBackup = Date.now;
+	try {
+		Date.now = () => 777;
+		const colliding = transport(() => sse(completed("1", [{ type: "thought", signature: "c2FtZQ==", summary: [text("same thought")] }, output("Same reply")])));
+		const fromOfficial = await stream(neon, hello, { apiKey: "offline", sessionId: "ep-a", fetch: colliding.fetch }).result();
+		const clonedFromOfficial = structuredClone(fromOfficial);
+		await stream({ ...neon, baseUrl: "https://proxy.example/v1beta" }, hello, { apiKey: "offline", sessionId: "ep-b", fetch: colliding.fetch }).result();
+		await stream({ ...hydrogen, baseUrl: "https://proxy.example/v1beta" }, context(user("hello"), clonedFromOfficial, user("on proxy")),
+			{ apiKey: "offline", sessionId: "ep-b", fetch: colliding.fetch }).result();
+		assert.equal(colliding.requests[2].body.previous_interaction_id, undefined);
+		assert.deepEqual(colliding.requests[2].body.input, [input("hello"), output("Same reply"), input("on proxy")]);
+	} finally {
+		Date.now = nowBackup;
+	}
+
+	// Different credentials, GCP project headers, or custom gateway tenant headers on the same endpoint never share interaction IDs.
+	clearGoogleInteractionState();
+	const multiProject = transport((_body, n) => reply("proj-" + n));
+	const projA = await stream(neon, hello, { apiKey: "project-A", sessionId: "shared-session", fetch: multiProject.fetch }).result();
+	const projB = await stream(hydrogen, context(user("hello"), projA, user("two")),
+		{ apiKey: "project-B", sessionId: "shared-session", fetch: multiProject.fetch }).result();
+	assert.equal(multiProject.requests[1].body.previous_interaction_id, undefined);
+	await stream(neon, context(user("hello"), projA, user("two"), projB, user("three")),
+		{ apiKey: "project-B", headers: { "x-goog-user-project": "billing-2" }, sessionId: "shared-session", fetch: multiProject.fetch }).result();
+	assert.equal(multiProject.requests[2].body.previous_interaction_id, undefined);
+	clearGoogleInteractionState();
+	const gatewayA = await stream({ ...neon, baseUrl: "https://gateway.example/v1beta", headers: { "X-Api-Key": "tenant-A" } },
+		hello, { apiKey: "shared-proxy-key", sessionId: "gw", fetch: multiProject.fetch }).result();
+	await stream({ ...hydrogen, baseUrl: "https://gateway.example/v1beta", headers: { "X-Api-Key": "tenant-B" } },
+		context(user("hello"), gatewayA, user("two")), { apiKey: "shared-proxy-key", sessionId: "gw", fetch: multiProject.fetch }).result();
+	assert.equal(multiProject.requests[4].body.previous_interaction_id, undefined);
+	clearGoogleInteractionState();
+	const projB1 = await stream(neon, hello, { apiKey: "project-B", sessionId: "shared-b", fetch: multiProject.fetch }).result();
+	await stream(hydrogen, context(user("hello"), projB1, user("two")),
+		{ apiKey: "project-B", sessionId: "shared-b", fetch: multiProject.fetch }).result();
+	assert.equal(multiProject.requests[6].body.previous_interaction_id, "proj-6");
+
+	// Repeated per-session cleanups advance monotonically so an in-flight failed turn from after cleanup #1 cannot restore after cleanup #2.
+	clearGoogleInteractionState();
+	clearGoogleInteractionState("twice");
+	const seededAfterFirst = await stream(neon, hello, { apiKey: "offline", sessionId: "twice", fetch: async () => reply("stale-after-1") }).result();
+	const holdInFlight = gate(), startedInFlight = gate();
+	const raceMock = wire(async (_r, n) => {
+		if (n === 1) {
+			startedInFlight.resolve();
+			await holdInFlight.promise;
+			return sse(start(0, output("half")), streamError("unavailable", "high demand"));
+		}
+		if (n === 2) return sse(start(0, output("half")), streamError("unavailable", "high demand"));
+		return reply("fresh-after-2");
+	});
+	const inFlight = stream(hydrogen, context(user("hello"), seededAfterFirst, user("two")),
+		{ apiKey: "offline", sessionId: "twice", fetch: raceMock.fetch }).result();
+	await startedInFlight.promise;
+	clearGoogleInteractionState("twice");
+	// Create an empty slot in the new epoch without publishing a link.
+	await stream(neon, hello, { apiKey: "offline", sessionId: "twice", fetch: raceMock.fetch }).result();
+	holdInFlight.resolve();
+	await inFlight;
+	await stream(hydrogen, context(user("hello"), seededAfterFirst, user("two")),
+		{ apiKey: "offline", sessionId: "twice", fetch: raceMock.fetch }).result();
+	assert.equal(raceMock.requests[2].body.previous_interaction_id, undefined);
+
+	// onPayload hooks that rewrite input do not publish a mismatched continuation prefix for subsequent models.
+	clearGoogleInteractionState();
+	const hookMock = transport((_body, n) => reply("hook-" + n));
+	const hookedFirst = await stream(neon, context(user("secret"), user("question")), {
+		apiKey: "offline", sessionId: "hook-rewrite", fetch: hookMock.fetch,
+		onPayload(body) {
+			const req = body as { input: unknown[] };
+			req.input = req.input.slice(1);
+			return req;
+		},
+	}).result();
+	await stream(hydrogen, context(user("secret"), user("question"), hookedFirst, user("follow-up")),
+		{ apiKey: "offline", sessionId: "hook-rewrite", fetch: hookMock.fetch }).result();
+	assert.equal(hookMock.requests[1].body.previous_interaction_id, undefined);
+	assert.equal(hookMock.requests[1].body.input.length, 4);
+
+	// Field-level unsupported previous_interaction_id errors disable continuation for the session so later turns never repeat HTTP 400.
+	for (const fieldError of [
+		"Unsupported field: previous_interaction_id",
+		'Field "previous_interaction_id" is not supported',
+		"previous_interaction_id is not supported",
+	]) {
+		clearGoogleInteractionState();
+		const fieldMock = transport((_body, n) => n === 2 ? googleError(400, fieldError) : reply("turn-" + n));
+		const fieldOpts = { apiKey: "offline", sessionId: "field-off", fetch: fieldMock.fetch };
+		const t1 = await stream(neon, hello, fieldOpts).result();
+		const t2 = await stream(hydrogen, context(user("hello"), t1, user("two")), fieldOpts).result();
+		assert.equal(t2.diagnostics?.[0]?.details?.reason, "unsupported_fields", fieldError);
+		assert.equal(fieldMock.requests[2].body.store, false, fieldError);
+		await stream(hydrogen, context(user("hello"), t1, user("two"), t2, user("three")), fieldOpts).result();
+		assert.equal(fieldMock.requests.length, 4, fieldError);
+		assert.equal(fieldMock.requests[3].body.previous_interaction_id, undefined, fieldError);
+		assert.equal(fieldMock.requests[3].body.store, false, fieldError);
+	}
+});
+
+test("custom Gemini 4 and Gemini 3 models without thinkingLevelMap avoid minimal 400s and preserve Neon/Hydrogen xhigh", async () => {
+	const custom = (id: string, thinkingLevelMap?: Model<Api>["thinkingLevelMap"]): Model<Api> => ({
+		...model, id, thinkingLevelMap,
+		samplingParamsByThinkingLevel: { low: { top_p: 0.8 }, high: { top_p: 0.9 }, xhigh: { top_p: 0.95 } },
+	});
+	const cases: [Model<Api>, SimpleStreamOptions["reasoning"], string, number][] = [
+		[custom("gemini-4-neon"), "minimal", "low", 0.8],
+		[custom("gemini-4-neon"), undefined, "low", 0.8],
+		[custom("gemini-4-neon"), "xhigh", "xhigh", 0.95],
+		[custom("gemini-4-neon"), "max", "xhigh", 0.95],
+		[custom("vendor/gemini-4-hydrogen-preview", { xhigh: "xhigh", minimal: undefined }), "minimal", "low", 0.8],
+		[custom("gemini-4-carbon"), "minimal", "low", 0.8],
+		[custom("gemini-4-carbon"), "xhigh", "high", 0.9],
+		[custom("gemini-4-carbon"), "max", "high", 0.9],
+		[custom("gemini-4-carbon", { xhigh: "high", max: "max" }), "xhigh", "high", 0.95],
+		[custom("gemini-4-carbon", { xhigh: "high", max: "max" }), "max", "high", 0.5],
+		[custom("custom-non-gemini-alias", { max: "max" }), "max", "high", 0.5],
+		[custom("gemini-4-neon", { max: "max" }), "max", "xhigh", 0.5],
+		[custom("gemini-4-hydrogen"), "max", "xhigh", 0.95],
+		[custom("gemini-4-future"), "minimal", "low", 0.8],
+		[custom("gemini-3.8-flash-custom"), "minimal", "low", 0.8],
+		[custom("gemini-3.1-pro-custom"), "minimal", "low", 0.8],
+		[custom("gemini-3-pro-preview"), "medium", "high", 0.9],
+		[custom("gemini-3.6-flash-custom"), "minimal", "minimal", 0.5],
+		[custom("gemini-4.1-flash-lite", { minimal: "minimal" }), "minimal", "minimal", 0.5],
+	];
+	for (const [target, reasoning, expected, expectedTopP] of cases) {
+		const mock = transport();
+		let observedTopP: unknown;
+		await streamSimple({ ...target, samplingParams: { top_p: 0.5 } }, hello, {
+			apiKey: "offline", fetch: mock.fetch, reasoning,
+			onPayload(body, m) {
+				assert.equal(m.id, target.id);
+				return body;
+			},
+		}).result();
+		// Verify wire thinking_level and summaries.
+		assert.deepEqual(mock.requests[0].body.generation_config, {
+			max_output_tokens: target.maxTokens,
+			thinking_level: expected,
+			thinking_summaries: reasoning ? "auto" : "none",
+		}, `${target.id} (${String(reasoning)})`);
+		// Verify samplingParamsByThinkingLevel resolved against the clamped level via service_tier.
+		const tierTarget: Model<Api> = {
+			...target,
+			samplingParams: { service_tier: "standard" },
+			samplingParamsByThinkingLevel: {
+				low: { service_tier: "low-tier" },
+				high: { service_tier: "high-tier" },
+				xhigh: { service_tier: "xhigh-tier" },
+			},
+		};
+		const tierMock = transport();
+		await streamSimple(tierTarget, hello, { apiKey: "offline", fetch: tierMock.fetch, reasoning }).result();
+		observedTopP = tierMock.requests[0].body.service_tier;
+		const expectedTier = expectedTopP === 0.8 ? "low-tier" : expectedTopP === 0.9 ? "high-tier" : expectedTopP === 0.95 ? "xhigh-tier" : "standard";
+		assert.equal(observedTopP, expectedTier, `${target.id} tier (${String(reasoning)})`);
+	}
+
+	// Direct stream() callers passing legacy budgetTokens or uppercase MINIMAL on custom Gemini 4 also clamp to low.
+	for (const thinking of [
+		{ enabled: true, level: "MINIMAL" as const },
+		{ enabled: true, budgetTokens: 512 },
+		{ enabled: false },
+	]) {
+		const body = await payload({ messages: [] }, custom("gemini-4-neon"), { thinking });
+		assert.equal(body.generation_config.thinking_level, "low");
+		assert.equal(body.generation_config.thinking_summaries, thinking.enabled ? "auto" : "none");
+	}
+	const maxMapped = await payload({ messages: [] }, custom("gemini-4-neon", { max: "max" }), { thinking: { enabled: true, level: "xhigh" } });
+	assert.equal(maxMapped.generation_config.thinking_level, "xhigh");
 });

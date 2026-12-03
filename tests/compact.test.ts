@@ -964,6 +964,20 @@ test("ModelRuntime sends Interactions structured output on the draft and preserv
 	assert.deepEqual(requests[0].response_format, { type: "text", mime_type: "application/json", schema });
 	assert.equal(requests[1].response_format, undefined);
 	assert.deepEqual(f.notices, []);
+
+	// Custom Gemini 4 Neon in models.json without thinkingLevelMap preserves xhigh on the draft and clamps tighten/minimal to low.
+	const customId = "gemini-4-neon-custom";
+	await writeFile(modelsPath, JSON.stringify({ providers: { google: { baseUrl, headers: { "x-route": "handoff" }, models: [{ id: customId, reasoning: true }] } } }));
+	const customRuntime = await ModelRuntime.create({ credentials, modelsPath, modelsStore: new InMemoryModelsStore(), refreshOnCreate: false });
+	await google({ registerProvider: (provider: Provider) => customRuntime.registerNativeProvider(provider) } as ExtensionAPI);
+	for (const [configured, expectedDraft, expectedSummaries] of [["xhigh", "xhigh", "auto"], ["minimal", "low", "auto"], ["off", "low", "none"]] as const) {
+		requests.length = 0;
+		await configure({ provider: "google", model: customId, thinking: configured });
+		const cf = setup({ registry: new ModelRegistry(customRuntime) });
+		await cf.success();
+		assert.deepEqual(requests.map(r => r.generation_config.thinking_level), [expectedDraft, "low"]);
+		assert.deepEqual(requests.map(r => r.generation_config.thinking_summaries), [expectedSummaries, "auto"]);
+	}
 });
 
 test("bound AgentSession records unused compaction usage through pi.appendUsage and emits entry_appended", async t => {

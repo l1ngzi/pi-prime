@@ -1,5 +1,6 @@
 import { createHash, randomUUID } from "node:crypto";
 import { setTimeout as sleep } from "node:timers/promises";
+import { isDeepStrictEqual } from "node:util";
 import {
 	appendAssistantMessageDiagnostic, calculateCost, clampThinkingLevel, collapseSystemMessages, createAssistantMessageEventStream,
 	getCurrentTools, getIdentityHeaders, getInitialSystemMessage, getSystemMessageText, isContextOverflow, isRetryableAssistantError,
@@ -69,12 +70,37 @@ function geminiMajorVersion(model: ChatModel): number | undefined {
 	return version ? Number(version[1]) : undefined;
 }
 
-function sameModel(model: ChatModel, message: AssistantMessage): boolean {
-	return message.provider === model.provider && message.api === model.api && message.model === model.id;
+const MAX_ORIGIN_ENTRIES = 10_000;
+const AMBIGUOUS_ORIGIN = Symbol("ambiguous_origin");
+const messageEndpoints = new WeakMap<AssistantMessage, string>();
+const responseEndpoints = new Map<string, string | typeof AMBIGUOUS_ORIGIN>();
+function responseFingerprint(message: Pick<AssistantMessage, "provider" | "api" | "model" | "responseId" | "timestamp" | "content">): string {
+	return createHash("sha256").update(JSON.stringify([
+		message.provider, message.api, message.model, message.responseId ?? "", message.timestamp, message.content,
+	])).digest("hex");
 }
 
-function assistantSteps(model: ChatModel, message: AssistantMessage, normalizeId: (id: string) => string): Step[] {
-	const same = sameModel(model, message);
+function rememberOriginEndpoint(message: AssistantMessage, href: string): void {
+	messageEndpoints.set(message, href);
+	const key = responseFingerprint(message);
+	const existing = responseEndpoints.get(key);
+	const next = existing === undefined || existing === href ? href : AMBIGUOUS_ORIGIN;
+	responseEndpoints.delete(key);
+	responseEndpoints.set(key, next);
+	if (responseEndpoints.size > MAX_ORIGIN_ENTRIES) responseEndpoints.delete(responseEndpoints.keys().next().value!);
+}
+
+function sameInteractionOrigin(model: ChatModel, targetHref: string, message: AssistantMessage): boolean {
+	if (message.provider !== model.provider || message.api !== model.api) return false;
+	const direct = messageEndpoints.get(message);
+	if (direct !== undefined) return direct === targetHref;
+	const recorded = responseEndpoints.get(responseFingerprint(message));
+	if (recorded === AMBIGUOUS_ORIGIN) return false;
+	return recorded !== undefined ? recorded === targetHref : message.model === model.id;
+}
+
+function assistantSteps(model: ChatModel, targetHref: string, message: AssistantMessage, normalizeId: (id: string) => string): Step[] {
+	const same = sameInteractionOrigin(model, targetHref, message);
 	const steps: Step[] = [];
 	for (const block of message.content ?? []) {
 		switch (block.type) {
@@ -101,7 +127,7 @@ function assistantSteps(model: ChatModel, message: AssistantMessage, normalizeId
 	return steps;
 }
 
-function transcriptSteps(model: ChatModel, messages: Message[]): Step[] {
+function transcriptSteps(model: ChatModel, targetHref: string, messages: Message[]): Step[] {
 	const vision = model.input.includes("image");
 	const inlineImages = (geminiMajorVersion(model) ?? 3) >= 3;
 	const steps: Step[] = [], deferredImages: WireImage[] = [];
@@ -159,7 +185,7 @@ function transcriptSteps(model: ChatModel, messages: Message[]): Step[] {
 				: subcontent(message.content ?? [], vision, "(image omitted: model does not support images)");
 			if (content.some(part => part.type === "image" || part.text)) steps.push({ type: "user_input", content });
 		} else if (message.stopReason !== "error" && message.stopReason !== "aborted") {
-			for (const step of assistantSteps(model, message, normalizeId)) {
+			for (const step of assistantSteps(model, targetHref, message, normalizeId)) {
 				steps.push(step);
 				if (step.type === "function_call") pending.set(step.id, step.name);
 			}
@@ -255,13 +281,55 @@ function toolParameters(tool: Tool, supported: boolean): { parameters: unknown; 
 	return { parameters: rewriteConstAsEnum(tool.parameters), strict: false };
 }
 
+function defaultThinkingLevelMap(modelId: string): Partial<Record<ModelThinkingLevel, GoogleInteractionsThinkingLevel | null>> | undefined {
+	const major = geminiMajorVersion({ id: modelId } as ChatModel);
+	if (major !== undefined && major >= 4) {
+		const xhigh = /gemini(?:-live)?-4(?:\.\d+)?-(?:neon|hydrogen)(?:$|[^a-z0-9])/i.test(modelId) ? "xhigh" : null;
+		return { off: null, minimal: null, low: "low", medium: "medium", high: "high", xhigh, max: null };
+	}
+	if (major === 3) {
+		if (/gemini(?:-live)?-3(?:\.0)?-pro(?:$|[^a-z0-9])/i.test(modelId)) {
+			return { off: null, minimal: null, low: "low", medium: null, high: "high", xhigh: null, max: null };
+		}
+		const noMinimal = /gemini(?:-live)?-3(?:\.\d+-pro|\.(?:[7-9]|\d{2,})-flash)(?:$|[^a-z0-9])/i.test(modelId);
+		return { off: null, minimal: noMinimal ? null : "minimal", low: "low", medium: "medium", high: "high", xhigh: null, max: null };
+	}
+	if (/gemini-pro-latest(?:$|[^a-z0-9])/i.test(modelId)) {
+		return { off: null, minimal: null, low: "low", medium: "medium", high: "high", xhigh: null, max: null };
+	}
+	if (/gemini-flash(?:-lite)?-latest(?:$|[^a-z0-9])/i.test(modelId)) {
+		return { off: null, minimal: "minimal", low: "low", medium: "medium", high: "high", xhigh: null, max: null };
+	}
+	if (/gemini-2\.5-/i.test(modelId)) {
+		return { minimal: null, low: "low", medium: "medium", high: "high", xhigh: null, max: null };
+	}
+	return undefined;
+}
+
+export function withGoogleThinkingDefaults<T extends ChatModel>(model: T): T {
+	const defaults = defaultThinkingLevelMap(model.id);
+	if (!defaults) return model;
+	const merged: NonNullable<ChatModel["thinkingLevelMap"]> = { ...defaults };
+	for (const [key, value] of Object.entries(model.thinkingLevelMap ?? {})) {
+		if (value !== undefined) merged[key as ModelThinkingLevel] = value;
+	}
+	return { ...model, thinkingLevelMap: merged };
+}
+
 function thinkingLevel(model: ChatModel, requested: ModelThinkingLevel): GoogleInteractionsThinkingLevel | undefined {
-	const level = clampThinkingLevel(model, requested);
+	const effective = withGoogleThinkingDefaults(model);
+	const level = clampThinkingLevel(effective, requested);
 	if (level === "off") return undefined;
-	const mapped = model.thinkingLevelMap?.[level];
-	const value = typeof mapped === "string" ? mapped.toLowerCase() : level;
-	if (/gemini-2\.5-/i.test(model.id) && value === "minimal") return "low";
-	if (value === "max" || (/gemini-2\.5-/i.test(model.id) && value === "xhigh")) return "high";
+	const resolveWire = (candidate: ModelThinkingLevel): string => {
+		const mapped = effective.thinkingLevelMap?.[candidate];
+		return typeof mapped === "string" ? mapped.toLowerCase() : candidate;
+	};
+	let value = resolveWire(level);
+	if (value === "max") {
+		const rawXhigh = effective.thinkingLevelMap?.xhigh;
+		const xhigh = typeof rawXhigh === "string" ? rawXhigh.toLowerCase() : undefined;
+		value = xhigh && xhigh !== "max" ? xhigh : "high";
+	}
 	switch (value) {
 		case "minimal": case "low": case "medium": case "high": case "xhigh": return value;
 		default: throw new Error(`Unsupported Google thinking level mapping for ${model.provider}/${model.id}: ${level} -> ${value}`);
@@ -1379,6 +1447,7 @@ const MAX_CONTINUATION_ENTRIES = 10_000;
 const sessions = new Map<string, SessionState | "off">();
 // Bumped by cleanup so turns that began earlier cannot hand links back afterwards.
 let globalEpoch = 0;
+let nextSessionEpoch = 0;
 const sessionEpochs = new Map<string, number>();
 const epochOf = (sessionId: string) => `${globalEpoch}:${sessionEpochs.get(sessionId) ?? 0}`;
 
@@ -1387,34 +1456,46 @@ export function clearGoogleInteractionState(sessionId?: string): void {
 		globalEpoch++;
 		sessions.clear();
 		sessionEpochs.clear();
+		responseEndpoints.clear();
 		return;
 	}
 	sessions.delete(sessionId);
 	sessionEpochs.delete(sessionId);
-	sessionEpochs.set(sessionId, (sessionEpochs.get(sessionId) ?? 0) + 1);
+	sessionEpochs.set(sessionId, ++nextSessionEpoch);
 	if (sessionEpochs.size > MAX_CONTINUATION_ENTRIES) sessionEpochs.delete(sessionEpochs.keys().next().value!);
 }
 
 /** Whether an error says the referenced previous interaction cannot be continued. */
 function rejectsContinuation(message: string): boolean {
-	return /previous_interaction_id|previous interaction|interaction.{0,40}(?:not found|expired)|cannot continue/i.test(message);
+	return /previous_interaction_id|previous interaction|interaction.{0,40}(?:not found|expired|incompatible|mismatch)|(?:incompatible|mismatch).{0,40}interaction|cannot (?:be )?continu/i.test(message);
 }
 registerSessionResourceCleanup(clearGoogleInteractionState);
 
-function prefixHash(model: ChatModel, steps: Step[]): string {
-	// Google carries only turns forward. Tools, instructions and generation settings
-	// belong to this request and can change without invalidating a conversation prefix.
-	return createHash("sha256").update(JSON.stringify([model.provider, model.baseUrl, model.id, steps])).digest("hex");
+const IGNORED_CREDENTIAL_HEADERS = new Set(["accept", "content-type", "user-agent"]);
+
+function headerIdentity(headers: Headers): [string, string][] {
+	const pairs: [string, string][] = [];
+	headers.forEach((value, key) => {
+		const lower = key.toLowerCase();
+		if (!IGNORED_CREDENTIAL_HEADERS.has(lower)) pairs.push([lower, value.trim()]);
+	});
+	return pairs.sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0);
 }
 
-function beginContinuation(model: ChatModel, steps: Step[], options: RequestOptions) {
+function prefixHash(model: ChatModel, url: URL, headers: Headers, steps: Step[]): string {
+	// Google carries turns forward across models and agents on the same Interactions endpoint
+	// and credential/header scope. Model selection, tools, instructions and generation settings belong to each request.
+	return createHash("sha256").update(JSON.stringify([model.provider, url.href, model.api, headerIdentity(headers), steps])).digest("hex");
+}
+
+function beginContinuation(model: ChatModel, url: URL, headers: Headers, steps: Step[], options: RequestOptions) {
 	const id = options.sessionId;
 	if (!id || options.cacheRetention === "none" || options.disableContinuation || options.store === false) return;
 	const saved = sessions.get(id);
 	if (saved === "off") return;
 	const candidate = saved?.previous;
 	const previous = candidate && steps.length > candidate.prefixStepCount
-		&& prefixHash(model, steps.slice(0, candidate.prefixStepCount)) === candidate.prefixHash ? candidate : undefined;
+		&& prefixHash(model, url, headers, steps.slice(0, candidate.prefixStepCount)) === candidate.prefixHash ? candidate : undefined;
 	// Claim a matching ID synchronously. Check the slot's identity before publishing
 	// so overlapping requests and requests finishing after cleanup cannot revive it.
 	const slot: SessionState = previous ? { loan: previous } : { previous: candidate };
@@ -1424,14 +1505,21 @@ function beginContinuation(model: ChatModel, steps: Step[], options: RequestOpti
 	return { id, slot, previous };
 }
 
+function isUnsupportedContinuationField(message: string): boolean {
+	if (/(?:unknown|unrecognized|unexpected|cannot find field)/i.test(message)
+		&& /\b(?:previous_interaction_id|store)\b/i.test(message)) return true;
+	if (!/(?:unsupported|not supported|not allowed)/i.test(message) || !/\b(?:previous_interaction_id|store)\b/i.test(message)) return false;
+	if (/\bstore\b/i.test(message)) return true;
+	return !/\b(?:switch\w*|mix\w*|cross[- ]model|different\s+(?:model|agent)|between\s+(?:models|agents)|from\s+(?:model|agent)|with\s+(?:model|agent)|modality)\b/i.test(message);
+}
+
 function fallbackReason(error: unknown, output: AssistantMessage): "unsupported_fields" | "invalid_interaction" | undefined {
 	if (!(error instanceof InteractionError) || isContextOverflow({ ...output, stopReason: "error", errorMessage: error.message })) return;
 	if (error.status !== undefined && error.status !== 400 && error.status !== 404) return;
 	const code = error.code?.toLowerCase() ?? "";
 	if (/^(401|403|429|unauthenticated|unauthorized|permission_denied|resource_exhausted|rate_limit_exceeded|too_many_requests|context_length_exceeded)$/.test(code)) return;
 	const message = error.message;
-	if (/(?:unknown|unrecognized|unsupported|unexpected|not supported|not allowed|cannot find field)/i.test(message)
-		&& /\b(previous_interaction_id|store)\b/i.test(message)) return "unsupported_fields";
+	if (isUnsupportedContinuationField(message)) return "unsupported_fields";
 	const reference = rejectsContinuation(message);
 	if (reference || (error.status === undefined && (code === "not_found" || /interaction|continuation/i.test(message)))) return "invalid_interaction";
 	if (error.status === 404 && (/interaction|continuation/i.test(message) || /: (?:requested entity (?:was )?)?not found\.?$/i.test(message)
@@ -1671,7 +1759,7 @@ function streamInteraction(model: ChatModel, context: TranscriptContext, options
 			const url = endpoint(model), headers = simpleHeaders ?? requestHeaders(model, options);
 			const messages = collapseSystemMessages({ ...context, messages: context.messages.map(message =>
 				message.content == null ? { ...message, content: [] } : message) }).messages;
-			const fullSteps = transcriptSteps(model, withoutInitialSystemMessage(messages));
+			const fullSteps = transcriptSteps(model, url.href, withoutInitialSystemMessage(messages));
 			const fields = requestFields(model, messages, options, simpleLevel);
 			const requiredToolParams = new Map<string, string[]>();
 			for (const tool of getCurrentTools(messages)) {
@@ -1680,7 +1768,7 @@ function streamInteraction(model: ChatModel, context: TranscriptContext, options
 				if (required.length) requiredToolParams.set(tool.name, required);
 			}
 			const lifecycle = { started: false };
-			let session = beginContinuation(model, fullSteps, options);
+			let session = beginContinuation(model, url, headers, fullSteps, options);
 			let previous = session?.previous;
 			// A failed turn must not cost the chain: hand the claimed link back unless a turn
 			// published a newer one, cleanup ran, or the server rejected it. An overlapping
@@ -1739,13 +1827,15 @@ function streamInteraction(model: ChatModel, context: TranscriptContext, options
 						output.stopReason = "pending";
 						continue;
 					}
+					rememberOriginEndpoint(output, url.href);
 					if (continued && reader?.rejectedContinuation) claimed = undefined;
 					if (session && sessions.get(session.id) === session.slot && isRecord(payload) && payload.store === true
+						&& payload.previous_interaction_id === request.previous_interaction_id && isDeepStrictEqual(payload.input, request.input)
 						&& output.responseId && (stopReason === "stop" || stopReason === "toolUse")) {
 						// Only steps actually returned by Google belong to the saved prefix. The
 						// tool results for an assistant function_call are input to the next turn.
-						const prefix = [...fullSteps, ...assistantSteps(model, output, id => id)];
-						session.slot.previous = { interactionId: output.responseId, prefixStepCount: prefix.length, prefixHash: prefixHash(model, prefix) };
+						const prefix = [...fullSteps, ...assistantSteps(model, url.href, output, id => id)];
+						session.slot.previous = { interactionId: output.responseId, prefixStepCount: prefix.length, prefixHash: prefixHash(model, url, headers, prefix) };
 						published = true;
 					}
 					break;
@@ -1771,7 +1861,7 @@ export const stream: StreamFunction<Api, GoogleInteractionsOptions> & StreamFunc
 
 export const streamSimple: StreamFunction<Api, SimpleStreamOptions> = (model, context, options = {}) => {
 	const requested = options.reasoning ?? "off";
-	const level = clampThinkingLevel(model, requested);
+	const level = clampThinkingLevel(withGoogleThinkingDefaults(model), requested);
 	return streamInteraction(model, context, { ...options, maxTokens: options.maxTokens ?? model.maxTokens,
 		samplingParams: { ...model.samplingParams, ...model.samplingParamsByThinkingLevel?.[level], ...options.samplingParams },
 		thinking: { enabled: requested !== "off" && level !== "off" } }, requested, requestHeaders(model, options));

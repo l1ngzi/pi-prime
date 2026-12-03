@@ -1,5 +1,14 @@
 # Changelog
 
+## [0.1.15] - 2026-12-04
+
+- **Cross-model Google Interactions continuations (`google-interactions-api.ts`)**:
+  - Enabled `previous_interaction_id` chaining across Gemini models and Deep Research agents sharing the same provider, canonical `/interactions` endpoint, API, and request header/credential scope (for example, planning with `gemini-4-neon` and continuing execution on `gemini-4-hydrogen` without re-uploading full history), while automatically resetting the chain across modality/deferred-image format boundaries or `onPayload`-rewritten inputs.
+  - Scoped cross-model `thought` signature and `function_call` ID replay to responses verified to originate from the exact target endpoint (with collision-safe content fingerprinting across cloned messages), preventing cross-endpoint signature leakage on stateless fallbacks.
+  - Distinguished unconditional schema/field rejections (`unsupported_fields`, disabling continuation for the session) from model- or agent-switching rejections (`invalid_interaction`, falling back once while keeping `store` and `background` active for the new model), and switched per-session cleanup epochs in `clearGoogleInteractionState(sessionId)` to a strictly monotonic counter.
+- **Gemini 4 & Gemini 3 thinking-level defaults (`google-interactions-api.ts`, `compact.ts`)**:
+  - Added family-level thinking-level defaults (`withGoogleThinkingDefaults`) when custom `models.json` entries omit or partially specify `thinkingLevelMap` (and for legacy `budgetTokens` callers): clamps unsupported `minimal` requests on Gemini 4, Gemini 3 Pro, and Gemini 3.7+/3.8 Flash to `low` instead of hitting HTTP 400s, preserves native `xhigh` (and `max -> xhigh`) on custom `gemini-4-neon` and `gemini-4-hydrogen` models while keeping non-`xhigh` models capped at `high`, and preserves `thinking_summaries: "none"` on `"off"` compaction drafts.
+
 ## [0.1.14] - 2026-12-03
 
 - **Pi 1.8.0 runtime & SDK adaptation (`package.json`, `compact.ts`, `codemode.ts`, `google-interactions-api.ts`, `openrouter.ts`, `terminal/`)**:
