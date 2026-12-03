@@ -336,7 +336,7 @@ const MAX_ERROR_BODY_CHARS = 4000;
 const MAX_CAUSE_DEPTH = 5;
 
 class InteractionError extends Error {
-	constructor(message: string, readonly status?: number, readonly code?: string) {
+	constructor(message: string, readonly status?: number, readonly code?: string, readonly headers?: Headers) {
 		super(message);
 	}
 }
@@ -372,7 +372,7 @@ async function responseError(response: Response): Promise<InteractionError> {
 	const code = isRecord(error) ? error.status ?? error.code : undefined;
 	const body = typeof message === "string" ? message : text ? truncateText(text.trim(), MAX_ERROR_BODY_CHARS) : response.statusText;
 	return new InteractionError(`Google API error (${response.status}): ${body}`,
-		response.status, typeof code === "string" ? code : undefined);
+		response.status, typeof code === "string" ? code : undefined, response.headers);
 }
 
 function retryDelay(headers: Headers | undefined, attempt: number, limit: number, message: string): number {
@@ -413,8 +413,16 @@ async function fetchHeaders(url: URL, init: RequestInit, options: StreamOptions)
 	}
 }
 
-async function openResponse(model: ChatModel, url: URL, headers: Headers, payload: unknown, options: StreamOptions): Promise<Response> {
-	const init = { method: "POST", headers, body: JSON.stringify(payload) };
+/**
+ * Open a request, retrying per `maxRetries`. A creation that may already be running
+ * server-side (`replayable: false`) is retried only after a rejection that proves it never
+ * started (429 quota, 503 overload). A transport failure before headers or a gateway error
+ * leaves that unknown, and a second POST would start a twin this client can neither read
+ * nor cancel.
+ */
+async function openResponse(model: ChatModel, url: URL, headers: Headers, payload: unknown, options: StreamOptions,
+	replayable = true): Promise<Response> {
+	const init: RequestInit = payload === undefined ? { method: "GET", headers } : { method: "POST", headers, body: JSON.stringify(payload) };
 	for (let attempt = 0; ; attempt++) {
 		options.signal?.throwIfAborted();
 		let response: Response | undefined, failure: unknown;
@@ -427,14 +435,14 @@ async function openResponse(model: ChatModel, url: URL, headers: Headers, payloa
 			try {
 				await options.onResponse?.({ status: response.status, headers: Object.fromEntries(response.headers) }, model);
 			} catch (error) {
-				await response.body?.cancel();
+				try { await response.body?.cancel(); } catch { /* Preserve the observer error. */ }
 				throw error;
 			}
 			if (response.ok) return response;
 			failure = await responseError(response);
 		}
 		options.signal?.throwIfAborted();
-		if (attempt >= (options.maxRetries ?? 0)) throw failure;
+		if (attempt >= (options.maxRetries ?? 0) || (!replayable && response?.status !== 429 && response?.status !== 503)) throw failure;
 		const status = response?.status ?? (isRecord(failure) && typeof failure.status === "number" ? failure.status : undefined);
 		const retryHeaders = response?.headers ?? (isRecord(failure) && failure.headers instanceof Headers ? failure.headers : undefined);
 		if (!shouldRetry(status, retryHeaders)) throw failure;
@@ -442,7 +450,15 @@ async function openResponse(model: ChatModel, url: URL, headers: Headers, payloa
 	}
 }
 
-interface SseFrame { event?: string; data: string }
+interface SseFrame { event?: string; data: string; partial?: boolean }
+
+// The connection, not the interaction, failed: a background interaction keeps running
+// server-side and can be re-attached. Carries the transport error for reporting.
+class StreamDropped extends Error {
+	constructor(readonly reason: unknown) {
+		super("Google Interactions stream dropped", { cause: reason });
+	}
+}
 
 class SseDecoder {
 	private line = "";
@@ -468,10 +484,11 @@ class SseDecoder {
 		this.line += chunk.slice(start);
 	}
 
+	// Data still pending at end of input was never terminated by a blank line.
 	*finish(): Generator<SseFrame> {
 		if (this.line) this.endLine();
 		const frame = this.endLine();
-		if (frame) yield frame;
+		if (frame) yield { ...frame, partial: true };
 	}
 
 	private endLine(): SseFrame | undefined {
@@ -499,8 +516,15 @@ async function* sseFrames(response: Response, signal?: AbortSignal): AsyncGenera
 	try {
 		for (;;) {
 			signal?.throwIfAborted();
-			const { done, value } = await reader.read();
+			let chunk: ReadableStreamReadResult<Uint8Array>;
+			try {
+				chunk = await reader.read();
+			} catch (error) {
+				signal?.throwIfAborted();
+				throw new StreamDropped(error);
+			}
 			signal?.throwIfAborted();
+			const { done, value } = chunk;
 			if (done) break;
 			yield* sse.push(utf8.decode(value, { stream: true }));
 		}
@@ -543,6 +567,7 @@ interface Snapshot {
 }
 
 interface StreamEvent {
+	event_id?: string;
 	event_type?: string;
 	type?: string;
 	index?: number;
@@ -566,20 +591,81 @@ function argumentText(value: unknown): string | undefined {
 	return isRecord(value) && Object.keys(value).length ? JSON.stringify(value) : undefined;
 }
 
+// Statuses after which the interaction produces nothing more (see InteractionStream.status).
+const TERMINAL_STATUSES = new Set(["completed", "requires_action", "incomplete", "requires_continuation", "cancelled", "failed", "budget_exceeded"]);
+
 class InteractionStream {
 	private blocks = new Map<number, OpenBlock>();
 	private callIds = new Set<string>();
+	/** Resume cursor: the newest event carrying an `event_id`. */
+	lastEventId?: string;
+	/** New cursors seen. Replays carry no ID or an already seen one, so they never count as progress. */
+	advances = 0;
+	// Every applied event ID. A re-attached stream may replay any of them; those were already applied.
+	private seen = new Set<string>();
+	// A delta applied after the cursor would be replayed by a resumed stream.
+	private dirty = false;
+	// Google reported an outcome (error event or terminal status), recorded before hooks run.
+	private reported = false;
+	/** The server said the referenced previous interaction cannot be continued. */
+	rejectedContinuation = false;
 
+	/**
+	 * @param strict Discard an event left unterminated at end of input, as SSE requires,
+	 * so a resumable stream re-reads it instead of applying a possibly cut event.
+	 */
 	constructor(private model: ChatModel, private events: AssistantMessageEventStream, private output: AssistantMessage,
-		private lifecycle: { started: boolean }) {}
+		private lifecycle: { started: boolean }, private strict = false) {}
+
+	/** Whether re-attaching after `lastEventId` replays only events this stream handles idempotently. */
+	get resumable(): boolean {
+		return !this.dirty;
+	}
+
+	/** Whether the server reported a terminal status or an error. */
+	get settled(): boolean {
+		return this.reported || this.output.stopReason !== "pending";
+	}
+
+	/**
+	 * A failed or cancelled status is final on its own; any other status may still await
+	 * `interaction.completed` for steps, tool arguments, thought signatures or usage.
+	 */
+	get terminated(): boolean {
+		return this.output.stopReason === "error" || this.output.stopReason === "aborted";
+	}
 
 	async read(response: Response, options: StreamOptions): Promise<Exclude<AssistantMessage["stopReason"], "pending">> {
 		for await (const frame of sseFrames(response, options.signal)) {
+			if (frame.partial && this.strict) throw new StreamDropped(new Error("Google Interactions stream ended inside an event"));
 			if (frame.data.trim() === "[DONE]") break;
-			const event: StreamEvent = JSON.parse(frame.data);
+			let event: StreamEvent;
+			try {
+				event = JSON.parse(frame.data);
+			} catch (error) {
+				// A connection that closes cleanly inside an event cut it short; the event was never applied.
+				if (frame.partial) throw new StreamDropped(new Error("Google Interactions stream ended inside an event"));
+				throw error;
+			}
+			const id = typeof event.event_id === "string" && event.event_id ? event.event_id : undefined;
+			if (id && this.seen.has(id)) continue;
+			const type = event.event_type ?? event.type ?? frame.event;
+			// Record what cleanup depends on before caller hooks run: a throwing hook must
+			// neither orphan a running interaction nor cancel or misjudge a finished one.
+			if (type?.startsWith("interaction.")) this.output.responseId ||= event.interaction?.id ?? event.interaction_id;
+			const status = type === "interaction.completed" ? event.interaction?.status ?? "completed" : type === "interaction.status_update" ? event.status : undefined;
+			if (type === "error") {
+				this.reported = true;
+				const code = String(event.error?.code ?? "");
+				const err = new InteractionError(event.error?.message || code || "Google stream error", undefined, code);
+				if (fallbackReason(err, this.output)) this.rejectedContinuation = true;
+			} else if (status && TERMINAL_STATUSES.has(status)) {
+				this.reported = true;
+				const message = event.interaction?.error?.message ?? event.error?.message;
+				if (message && rejectsContinuation(message)) this.rejectedContinuation = true;
+			}
 			await options.onProviderStreamEvent?.(event, this.model);
 			options.signal?.throwIfAborted();
-			const type = event.event_type ?? event.type ?? frame.event;
 			if (type === "error") {
 				const code = String(event.error?.code ?? "");
 				throw new InteractionError(event.error?.message || code || "Google stream error", undefined, code);
@@ -589,12 +675,23 @@ class InteractionStream {
 				this.lifecycle.started = true;
 			}
 			this.handle(type, event);
+			if (id) {
+				this.seen.add(id);
+				this.advances++;
+				this.lastEventId = id;
+				this.dirty = false;
+			} else if (type === "step.delta") this.dirty = true;
 			if (type === "interaction.completed") break;
 		}
 		options.signal?.throwIfAborted();
-		if (this.output.stopReason === "pending") throw new Error("Google Interactions stream ended without a terminal status");
+		if (this.output.stopReason === "pending") throw new StreamDropped(new Error("Google Interactions stream ended without a terminal status"));
+		return this.finish();
+	}
+
+	/** Close open blocks once the server reported a terminal status. */
+	finish(): Exclude<AssistantMessage["stopReason"], "pending"> {
 		for (const state of this.blocks.values()) this.close(state);
-		return this.output.stopReason;
+		return this.output.stopReason as Exclude<AssistantMessage["stopReason"], "pending">;
 	}
 
 	private append(state: OpenBlock, text: string | undefined): void {
@@ -765,13 +862,31 @@ class InteractionStream {
 }
 
 interface Continuation { interactionId: string; prefixStepCount: number; prefixHash: string }
-interface SessionState { previous?: Continuation }
+// `loan` is the link this slot's turn claimed; an older failed turn must not displace it.
+interface SessionState { previous?: Continuation; loan?: Continuation }
 const MAX_CONTINUATION_ENTRIES = 10_000;
 const sessions = new Map<string, SessionState | "off">();
+// Bumped by cleanup so turns that began earlier cannot hand links back afterwards.
+let globalEpoch = 0;
+const sessionEpochs = new Map<string, number>();
+const epochOf = (sessionId: string) => `${globalEpoch}:${sessionEpochs.get(sessionId) ?? 0}`;
 
 export function clearGoogleInteractionState(sessionId?: string): void {
-	if (sessionId === undefined) sessions.clear();
-	else sessions.delete(sessionId);
+	if (sessionId === undefined) {
+		globalEpoch++;
+		sessions.clear();
+		sessionEpochs.clear();
+		return;
+	}
+	sessions.delete(sessionId);
+	sessionEpochs.delete(sessionId);
+	sessionEpochs.set(sessionId, (sessionEpochs.get(sessionId) ?? 0) + 1);
+	if (sessionEpochs.size > MAX_CONTINUATION_ENTRIES) sessionEpochs.delete(sessionEpochs.keys().next().value!);
+}
+
+/** Whether an error says the referenced previous interaction cannot be continued. */
+function rejectsContinuation(message: string): boolean {
+	return /previous_interaction_id|previous interaction|interaction.{0,40}(?:not found|expired)|cannot continue/i.test(message);
 }
 registerSessionResourceCleanup(clearGoogleInteractionState);
 
@@ -791,7 +906,7 @@ function beginContinuation(model: ChatModel, steps: Step[], options: RequestOpti
 		&& prefixHash(model, steps.slice(0, candidate.prefixStepCount)) === candidate.prefixHash ? candidate : undefined;
 	// Claim a matching ID synchronously. Check the slot's identity before publishing
 	// so overlapping requests and requests finishing after cleanup cannot revive it.
-	const slot: SessionState = { previous: previous ? undefined : candidate };
+	const slot: SessionState = previous ? { loan: previous } : { previous: candidate };
 	sessions.delete(id);
 	sessions.set(id, slot);
 	if (sessions.size > MAX_CONTINUATION_ENTRIES) sessions.delete(sessions.keys().next().value!);
@@ -806,10 +921,85 @@ function fallbackReason(error: unknown, output: AssistantMessage): "unsupported_
 	const message = error.message;
 	if (/(?:unknown|unrecognized|unsupported|unexpected|not supported|not allowed|cannot find field)/i.test(message)
 		&& /\b(previous_interaction_id|store)\b/i.test(message)) return "unsupported_fields";
-	const reference = /previous_interaction_id|previous interaction|interaction.{0,40}not found|cannot continue|\bexpired\b/i.test(message);
+	const reference = rejectsContinuation(message);
 	if (reference || (error.status === undefined && (code === "not_found" || /interaction|continuation/i.test(message)))) return "invalid_interaction";
 	if (error.status === 404 && (/interaction|continuation/i.test(message) || /: (?:requested entity (?:was )?)?not found\.?$/i.test(message)
 		|| (code === "not_found" && !/\b(model|agent|endpoint|tool|route)\b/i.test(message)))) return "invalid_interaction";
+}
+
+// Only Google's own endpoint is known to run model interactions in the background and
+// serve resumable streams; proxies keep plain streaming.
+const OFFICIAL_HOST = "generativelanguage.googleapis.com";
+// Consecutive re-attach attempts that deliver no new event before the turn fails.
+const MAX_RESUME_ATTEMPTS = 4;
+
+function interactionUrl(base: URL, id: string, suffix = ""): URL {
+	const url = new URL(base);
+	url.pathname = `${base.pathname}/${encodeURIComponent(id)}${suffix}`;
+	return url;
+}
+
+/** Ask Google to stop a background interaction this client no longer reads. Best effort. */
+function cancelInteraction(base: URL, id: string, headers: Headers, options: StreamOptions): void {
+	const fetch = options.fetch ?? globalThis.fetch;
+	void (async () => {
+		const response = await fetch(interactionUrl(base, id, "/cancel"), { method: "POST", headers, body: "{}", signal: AbortSignal.timeout(10_000) });
+		await response.body?.cancel();
+	})().catch(() => {});
+}
+
+/**
+ * Read a turn to its terminal status. When the connection of a background interaction
+ * drops, re-attach with `GET /interactions/{id}?stream=true&last_event_id=…`; Google
+ * replays only events after the cursor, so already-rendered content is not repeated.
+ */
+async function readInteraction(model: ChatModel, base: URL, headers: Headers, first: Response, stream: InteractionStream,
+	output: AssistantMessage, background: boolean, options: StreamOptions): Promise<Exclude<AssistantMessage["stopReason"], "pending">> {
+	let response: Response | undefined = first, dropped: unknown, failures = 0;
+	// This loop is the only retry policy for re-attaching; it must see observer failures, whatever they throw.
+	let observerFailed = false;
+	const onResponse = options.onResponse;
+	const attach: StreamOptions = { ...options, maxRetries: 0, ...(onResponse && { onResponse: async (...args: Parameters<typeof onResponse>) => {
+		try { await onResponse(...args); } catch (error) { observerFailed = true; throw error; }
+	} }) };
+	for (;;) {
+		const progress = stream.advances;
+		if (response) {
+			try {
+				return await stream.read(response, options);
+			} catch (error) {
+				if (!(error instanceof StreamDropped)) throw error;
+				dropped = error.reason;
+			}
+		}
+		// A server-reported failure or cancellation is final; keep that reason instead of re-attaching.
+		if (stream.terminated) return stream.finish();
+		const id = output.responseId;
+		if (!background || !id || !stream.resumable || options.signal?.aborted) throw dropped;
+		failures = stream.advances > progress ? 1 : failures + 1;
+		if (failures > MAX_RESUME_ATTEMPTS) throw dropped;
+		appendAssistantMessageDiagnostic(output, { type: "google_stream_resumed", timestamp: Date.now(), error: { message: errorText(dropped) },
+			details: { interactionId: id, attempt: failures, ...(stream.lastEventId && { lastEventId: stream.lastEventId }) } });
+		const backoff = retryDelay(undefined, failures - 1, 0, "");
+		const delay = options.maxRetryDelayMs && options.maxRetryDelayMs > 0 ? Math.min(backoff, options.maxRetryDelayMs) : backoff;
+		await sleep(delay, undefined, { signal: options.signal });
+		const url = interactionUrl(base, id);
+		url.searchParams.set("stream", "true");
+		if (stream.lastEventId) url.searchParams.set("last_event_id", stream.lastEventId);
+		try {
+			response = await openResponse(model, url, headers, undefined, attach);
+		} catch (error) {
+			options.signal?.throwIfAborted();
+			if (observerFailed) throw error;
+			const definitive = error instanceof InteractionError && error.status !== undefined && !shouldRetry(error.status, error.headers);
+			appendAssistantMessageDiagnostic(output, { type: "google_stream_resume_failed", timestamp: Date.now(), error: { message: errorText(error) },
+				details: { interactionId: id, attempt: failures } });
+			// A definitive rejection (unsupported, gone, denied) will not change on retry.
+			// Report the drop that ended the turn; the rejection stays in diagnostics.
+			if (definitive) throw dropped;
+			response = undefined;
+		}
+	}
 }
 
 function streamInteraction(model: ChatModel, context: TranscriptContext, options: RequestOptions,
@@ -828,48 +1018,75 @@ function streamInteraction(model: ChatModel, context: TranscriptContext, options
 			const lifecycle = { started: false };
 			let session = beginContinuation(model, fullSteps, options);
 			let previous = session?.previous;
+			// A failed turn must not cost the chain: hand the claimed link back unless a turn
+			// published a newer one, cleanup ran, or the server rejected it. An overlapping
+			// newer turn may own the slot by then; it can still use the link.
+			let claimed = previous, published = false;
+			const epoch = session && epochOf(session.id);
+			const restore = () => {
+				if (published || !claimed || !session || epochOf(session.id) !== epoch) return;
+				const current = sessions.get(session.id);
+				// Never displace a link, published or out on loan to a newer turn.
+				if (current && current !== "off" && !current.previous && (current === session.slot || !current.loan)) current.previous = claimed;
+			};
 			let stopReason: Exclude<AssistantMessage["stopReason"], "pending">;
-			for (;;) {
-				options.signal?.throwIfAborted();
-				const request = { ...fields, store: Boolean(session) || "agent" in fields,
-					input: previous ? fullSteps.slice(previous.prefixStepCount) : fullSteps,
-					...(previous && { previous_interaction_id: previous.interactionId }) };
-				let payload: unknown = request;
-				if (options.onPayload) {
-					// Hooks may mutate in place. A fallback must start from pristine full history.
-					const copy = structuredClone(request);
-					const replacement = await options.onPayload(copy, model);
-					payload = replacement === undefined ? copy : replacement;
-				}
-				try {
-					const response = await openResponse(model, url, headers, payload, options);
-					stopReason = await new InteractionStream(model, events, output, lifecycle).read(response, options);
-				} catch (error) {
-					if (!previous || output.content.length || options.signal?.aborted || !isRecord(payload) || !payload.previous_interaction_id) throw error;
-					const reason = fallbackReason(error, output);
-					if (!reason) throw error;
-					appendAssistantMessageDiagnostic(output, { type: "google_interaction_fallback", timestamp: Date.now(),
-						error: { message: errorText(error) }, details: { reason, previousInteractionId: String(payload.previous_interaction_id) } });
-					if (reason === "unsupported_fields") {
-						if (session && sessions.get(session.id) === session.slot) sessions.set(session.id, "off");
-						session = undefined;
+			try {
+				for (;;) {
+					options.signal?.throwIfAborted();
+					const store = Boolean(session) || "agent" in fields;
+					// Background interactions outlive their connection, so a dropped stream
+					// can be re-attached instead of re-sending and re-generating the turn.
+					const request = { ...fields, store, ...(store && !("agent" in fields) && url.hostname === OFFICIAL_HOST && { background: true }),
+						input: previous ? fullSteps.slice(previous.prefixStepCount) : fullSteps,
+						...(previous && { previous_interaction_id: previous.interactionId }) };
+					let payload: unknown = request;
+					if (options.onPayload) {
+						// Hooks may mutate in place. A fallback must start from pristine full history.
+						const copy = structuredClone(request);
+						const replacement = await options.onPayload(copy, model);
+						payload = replacement === undefined ? copy : replacement;
 					}
-					previous = undefined;
-					delete output.responseId;
-					delete output.rawStopReason;
-					delete output.errorMessage;
-					output.usage = usageFor(model);
-					output.stopReason = "pending";
-					continue;
+					const background = isRecord(payload) && payload.background === true;
+					const continued = isRecord(payload) && Boolean(payload.previous_interaction_id);
+					let reader: InteractionStream | undefined;
+					try {
+						const response = await openResponse(model, url, headers, payload, options, !background);
+						reader = new InteractionStream(model, events, output, lifecycle, background);
+						stopReason = await readInteraction(model, url, headers, response, reader, output, background, options);
+					} catch (error) {
+						// Unless Google reported an outcome, the interaction is still running and billing.
+						if (background && output.responseId && reader && !reader.settled) cancelInteraction(url, output.responseId, headers, options);
+						if (continued && (reader?.rejectedContinuation || fallbackReason(error, output))) claimed = undefined;
+						if (!previous || output.content.length || options.signal?.aborted || !continued || !isRecord(payload)) throw error;
+						const reason = fallbackReason(error, output);
+						if (!reason) throw error;
+						appendAssistantMessageDiagnostic(output, { type: "google_interaction_fallback", timestamp: Date.now(),
+							error: { message: errorText(error) }, details: { reason, previousInteractionId: String(payload.previous_interaction_id) } });
+						if (reason === "unsupported_fields") {
+							if (session && sessions.get(session.id) === session.slot) sessions.set(session.id, "off");
+							session = undefined;
+						}
+						claimed = previous = undefined;
+						delete output.responseId;
+						delete output.rawStopReason;
+						delete output.errorMessage;
+						output.usage = usageFor(model);
+						output.stopReason = "pending";
+						continue;
+					}
+					if (continued && reader?.rejectedContinuation) claimed = undefined;
+					if (session && sessions.get(session.id) === session.slot && isRecord(payload) && payload.store === true
+						&& output.responseId && (stopReason === "stop" || stopReason === "toolUse")) {
+						// Only steps actually returned by Google belong to the saved prefix. The
+						// tool results for an assistant function_call are input to the next turn.
+						const prefix = [...fullSteps, ...assistantSteps(model, output, id => id)];
+						session.slot.previous = { interactionId: output.responseId, prefixStepCount: prefix.length, prefixHash: prefixHash(model, prefix) };
+						published = true;
+					}
+					break;
 				}
-				if (session && sessions.get(session.id) === session.slot && isRecord(payload) && payload.store === true
-					&& output.responseId && (stopReason === "stop" || stopReason === "toolUse")) {
-					// Only steps actually returned by Google belong to the saved prefix. The
-					// tool results for an assistant function_call are input to the next turn.
-					const prefix = [...fullSteps, ...assistantSteps(model, output, id => id)];
-					session.slot.previous = { interactionId: output.responseId, prefixStepCount: prefix.length, prefixHash: prefixHash(model, prefix) };
-				}
-				break;
+			} finally {
+				restore();
 			}
 			if (stopReason === "error" || stopReason === "aborted") events.push({ type: "error", reason: stopReason, error: output });
 			else events.push({ type: "done", reason: stopReason, message: output });

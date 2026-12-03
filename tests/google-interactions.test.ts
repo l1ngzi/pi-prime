@@ -801,6 +801,401 @@ test("abort interrupts retry backoff and active body reads; header deadlines exp
 	assert.ok(cancelled);
 });
 
+// Raw SSE bytes followed by a transport failure, as undici reports a reset socket.
+function dropped(...events: object[]): Response {
+	return new Response(new ReadableStream({
+		start(controller) {
+			controller.enqueue(new TextEncoder().encode(events.map(event => `data: ${JSON.stringify(event)}\n\n`).join("")));
+			setTimeout(() => controller.error(new TypeError("terminated", { cause: Object.assign(new Error("other side closed"), { code: "UND_ERR_SOCKET" }) })), 0);
+		},
+	}), { headers: { "content-type": "text/event-stream" } });
+}
+
+function wire(respond: (request: Captured, n: number) => Response | Promise<Response>) {
+	const requests: Captured[] = [];
+	const fetch: FetchFunction = async (url, init) => {
+		const request = new Request(url, init);
+		const raw = await request.text();
+		const captured = { url: request.url, headers: request.headers, body: raw ? JSON.parse(raw) : undefined, method: request.method };
+		requests.push(captured);
+		return respond(captured, requests.length);
+	};
+	return { requests, fetch };
+}
+
+const isCancel = (r: Captured) => r.method === "POST" && r.url.endsWith("/cancel");
+
+test("a dropped background stream re-attaches after its cursor without repeating content, then keeps the chain", async () => {
+	const mock = wire((r, n) => {
+		if (n === 1) return dropped({ ...created("bg-1"), event_id: "e0" }, start(0, output("")), delta(0, { type: "text", text: "Hel" }, { event_id: "e1" }));
+		if (r.method === "GET") {
+			// Google replays the non-delta lifecycle events after the cursor.
+			return sse(start(0, output("")), delta(0, { type: "text", text: "lo" }, { event_id: "e2" }), stop(0),
+				completed("bg-1", [output("Hello")], "completed", { total_input_tokens: 9000, total_cached_tokens: 8000, total_output_tokens: 2 }));
+		}
+		return reply("next");
+	});
+	const options = { apiKey: "offline", sessionId: "resume", fetch: mock.fetch };
+	const run = await collect(stream(model, hello, options));
+	assert.equal(run.result.stopReason, "stop", run.result.errorMessage);
+	assert.deepEqual(run.result.content, [text("Hello")]);
+	assert.equal(run.events.filter(e => e.type === "text_delta").map(e => (e as { delta: string }).delta).join(""), "Hello");
+	assert.deepEqual(run.types.filter(t => t === "start" || t === "text_start" || t === "text_end"), ["start", "text_start", "text_end"]);
+	assert.equal(run.result.usage.cacheRead, 8000);
+	const [post, resume] = mock.requests;
+	assert.equal(post.body.background, true);
+	assert.equal(post.body.store, true);
+	assert.equal(resume.method, "GET");
+	const url = new URL(resume.url);
+	assert.equal(url.pathname, "/v1beta/interactions/bg-1");
+	assert.equal(url.searchParams.get("stream"), "true");
+	assert.equal(url.searchParams.get("last_event_id"), "e1");
+	assert.equal(resume.headers.get("x-goog-api-key"), "offline");
+	assert.deepEqual(run.result.diagnostics?.map(d => [d.type, d.details?.lastEventId]), [["google_stream_resumed", "e1"]]);
+	assert.match(run.result.diagnostics![0].error!.message, /terminated: other side closed/);
+	await stream(model, context(user("hello"), run.result, user("next")), options).result();
+	assert.equal(mock.requests.at(-1)!.body.previous_interaction_id, "bg-1");
+	assert.ok(!mock.requests.some(isCancel));
+});
+
+test("unresumable drops surface the transport error and cancel the orphaned background interaction", async () => {
+	for (const [label, first, resume] of [
+		// A delta without a cursor would be replayed by a resumed stream.
+		["uncursored delta", () => dropped(created("bg"), start(0, output("")), delta(0, { type: "text", text: "partial" })), undefined],
+		["rejected re-attach", () => dropped({ ...created("bg"), event_id: "e0" }),
+			() => googleError(400, "Streaming retrieval of interactions is not supported for this model")],
+	] as const) {
+		const mock = wire((r, n) => n === 1 ? first() : isCancel(r) ? Response.json({ id: "bg", status: "cancelled" }) : resume!());
+		const result = await stream(model, hello, { apiKey: "offline", sessionId: label, fetch: mock.fetch }).result();
+		await sleep(5);
+		assert.equal(result.stopReason, "error", label);
+		assert.equal(result.errorMessage, "terminated: other side closed (UND_ERR_SOCKET)", label);
+		assert.equal(mock.requests.filter(r => r.method === "GET").length, resume ? 1 : 0, label);
+		const cancel = mock.requests.filter(isCancel);
+		assert.equal(cancel.length, 1, label);
+		assert.equal(new URL(cancel[0].url).pathname, "/v1beta/interactions/bg/cancel");
+	}
+	// Without storage or on a proxy, streams stay plain: nothing to re-attach or cancel.
+	for (const [label, target, options] of [["stateless", model, {}], ["proxy", { ...model, baseUrl: "https://proxy.example/v1beta" }, { sessionId: "proxy" }]] as const) {
+		const mock = wire(() => dropped({ ...created("plain"), event_id: "e0" }));
+		const result = await stream(target, hello, { apiKey: "offline", fetch: mock.fetch, ...options }).result();
+		await sleep(5);
+		assert.equal(result.errorMessage, "terminated: other side closed (UND_ERR_SOCKET)", label);
+		assert.equal(mock.requests.length, 1, label);
+		assert.equal(mock.requests[0].body.background, undefined, label);
+	}
+	// A clean end of stream without a terminal status is a drop too.
+	const eof = wire((r, n) => n === 1 ? sse({ ...created("eof"), event_id: "e0" }) : sse(completed("eof", [output("done")])));
+	const recovered = await stream(model, hello, { apiKey: "offline", sessionId: "eof", fetch: eof.fetch }).result();
+	assert.equal(recovered.stopReason, "stop", recovered.errorMessage);
+	assert.deepEqual(recovered.content, [text("done")]);
+	assert.equal(new URL(eof.requests[1].url).searchParams.get("last_event_id"), "e0");
+});
+
+test("aborting a background turn cancels it server-side; failed and aborted turns keep the continuation", async () => {
+	const live = new AbortController();
+	const mock = wire((r, n) => {
+		if (n === 1) return reply("one");
+		if (isCancel(r)) return Response.json({});
+		if (n === 2) return new Response(new ReadableStream({ start(c) {
+			c.enqueue(new TextEncoder().encode(`data: ${JSON.stringify({ ...created("two"), event_id: "e0" })}\n\ndata: ${JSON.stringify(start(0, output("par")))}\n\n`));
+		} }));
+		if (n === 4) return sse(start(0, output("half")), streamError("unavailable", "This model is currently experiencing high demand."));
+		return reply("after-" + n);
+	});
+	const options = { apiKey: "offline", sessionId: "keep", fetch: mock.fetch };
+	const first = await stream(model, hello, options).result();
+	const ctx = context(user("hello"), first, user("two"));
+	const response = stream(model, ctx, { ...options, signal: live.signal });
+	for await (const event of response) if (event.type === "text_delta") live.abort();
+	assert.equal((await response.result()).stopReason, "aborted");
+	await sleep(5);
+	assert.equal(new URL(mock.requests[2].url).pathname, "/v1beta/interactions/two/cancel");
+	const failed = await stream(model, ctx, options).result();
+	assert.match(failed.errorMessage!, /high demand/);
+	assert.equal(mock.requests[3].body.previous_interaction_id, "one");
+	assert.equal(mock.requests.filter(isCancel).length, 1);
+	await stream(model, ctx, options).result();
+	assert.equal(mock.requests[4].body.previous_interaction_id, "one");
+	assert.deepEqual(mock.requests[4].body.input, [input("two")]);
+});
+
+test("re-attach attempts stay bounded when replays only repeat lifecycle events, and background creation is never replayed blind", async () => {
+	const status = { event_type: "interaction.status_update", interaction_id: "loop", status: "in_progress" };
+	const loop = wire((r, n) => n === 1 ? dropped({ ...created("loop"), event_id: "e0" }) : isCancel(r) ? Response.json({}) : dropped(status));
+	const stuck = await stream(model, hello, { apiKey: "offline", sessionId: "loop", fetch: loop.fetch, maxRetryDelayMs: 1 }).result();
+	await sleep(5);
+	assert.equal(stuck.stopReason, "error");
+	assert.match(stuck.errorMessage!, /terminated/);
+	assert.equal(loop.requests.filter(r => r.method === "GET").length, 4);
+	assert.ok(loop.requests.filter(r => r.method === "GET").every(r => new URL(r.url).searchParams.get("last_event_id") === "e0"));
+	assert.equal(loop.requests.filter(isCancel).length, 1);
+
+	// Every re-attach that moves the cursor earns a fresh budget, however many drops it takes.
+	const flaky = wire((r, n) => {
+		if (n === 1) return dropped({ ...created("flaky"), event_id: "e0" }, start(0, output("")));
+		if (n < 8) return dropped(delta(0, { type: "text", text: String(n) }, { event_id: "e" + n }));
+		return sse(stop(0), completed("flaky", [output("234567")]));
+	});
+	const patient = await stream(model, hello, { apiKey: "offline", sessionId: "flaky", fetch: flaky.fetch, maxRetryDelayMs: 1 }).result();
+	assert.equal(patient.stopReason, "stop", patient.errorMessage);
+	assert.deepEqual(patient.content, [text("234567")]);
+	assert.equal(flaky.requests.filter(r => r.method === "GET").length, 7);
+
+	// Lost before headers: Google may already run the first POST, so a background creation is not re-sent.
+	const reset = () => { throw new TypeError("fetch failed", { cause: Object.assign(new Error("socket hang up"), { code: "ECONNRESET" }) }); };
+	const blind = wire((_r, n) => n === 1 ? reset() : reply());
+	const lost = await stream(model, hello, { apiKey: "offline", sessionId: "blind", fetch: blind.fetch, maxRetries: 3 }).result();
+	assert.equal(lost.errorMessage, "fetch failed: socket hang up (ECONNRESET)");
+	assert.equal(blind.requests.length, 1);
+	// An HTTP rejection proves nothing started; plain streams keep replaying transport failures.
+	for (const [label, options, first] of [["background 503", { sessionId: "rejected" }, () => googleError(503, "busy", { "retry-after-ms": "1" })],
+		["plain reset", {}, reset]] as const) {
+		const mock = wire((_r, n) => n === 1 ? first() : reply());
+		const result = await stream(model, hello, { apiKey: "offline", fetch: mock.fetch, maxRetries: 1, ...options }).result();
+		assert.equal(result.stopReason, "stop", label);
+		assert.equal(mock.requests.length, 2, label);
+	}
+});
+
+test("drops inside an event or after a terminal status, and throwing hooks, settle background turns correctly", async () => {
+	// A clean close in the middle of a frame drops the stream; the partial event was never applied.
+	const cut = wire((_r, n) => n === 1
+		? new Response(`data: ${JSON.stringify({ ...created("cut"), event_id: "e0" })}\n\ndata: {"event_type":"step.de`)
+		: sse(start(0, output("whole")), completed("cut", [output("whole")])));
+	const whole = await stream(model, hello, { apiKey: "offline", sessionId: "cut", fetch: cut.fetch, maxRetryDelayMs: 1 }).result();
+	assert.equal(whole.stopReason, "stop", whole.errorMessage);
+	assert.deepEqual(whole.content, [text("whole")]);
+	assert.equal(new URL(cut.requests[1].url).searchParams.get("last_event_id"), "e0");
+
+	// A server-reported failure or cancellation is final: keep that reason, do not re-attach or cancel.
+	for (const [status, reason] of [["failed", "error"], ["cancelled", "aborted"]] as const) {
+		const mock = wire(() => dropped({ ...created("done"), event_id: "e0" }, start(0, output("done")),
+			{ event_type: "interaction.status_update", interaction_id: "done", status }));
+		const result = await stream(model, hello, { apiKey: "offline", sessionId: "terminal-" + status, fetch: mock.fetch }).result();
+		await sleep(5);
+		assert.equal(result.stopReason, reason, result.errorMessage);
+		assert.deepEqual(result.content, [text("done")]);
+		assert.equal(mock.requests.length, 1, status);
+	}
+	// A non-error status_update before interaction.completed may still await the final snapshot
+	// for steps or usage: re-attach to fetch it, and fail closed (without cancelling) if it cannot.
+	const statusDone = { event_type: "interaction.status_update", interaction_id: "snap", status: "completed" };
+	const recoveredSnap = wire((_r, n) => n === 1
+		? dropped({ ...created("snap"), event_id: "e0" }, statusDone)
+		: sse(completed("snap", [output("from snapshot")], "completed")));
+	const snap = await stream(model, hello, { apiKey: "offline", sessionId: "snap-ok", fetch: recoveredSnap.fetch, maxRetryDelayMs: 1 }).result();
+	assert.equal(snap.stopReason, "stop", snap.errorMessage);
+	assert.deepEqual(snap.content, [text("from snapshot")]);
+	assert.equal(recoveredSnap.requests.filter(r => r.method === "GET").length, 1);
+	const lostSnap = wire((r, n) => n === 1
+		? dropped({ ...created("snap"), event_id: "e0" }, statusDone)
+		: isCancel(r) ? Response.json({}) : googleError(404, "Interaction not found"));
+	const incomplete = await stream(model, hello, { apiKey: "offline", sessionId: "snap-lost", fetch: lostSnap.fetch, maxRetryDelayMs: 1 }).result();
+	await sleep(5);
+	assert.equal(incomplete.stopReason, "error");
+	assert.equal(lostSnap.requests.filter(isCancel).length, 0);
+
+	// A hook that throws on the creation event still leaves a known ID to cancel; one that
+	// throws on a server error event must not cancel the already failed interaction.
+	for (const [label, events, throwOn, cancels] of [
+		["created", [{ ...created("hooked"), event_id: "e0" }], "interaction.created", 1],
+		["error", [{ ...created("hooked"), event_id: "e0" }, streamError("unavailable", "busy")], "error", 0],
+	] as const) {
+		const mock = wire((r, n) => n === 1 ? sse(...events) : Response.json({}));
+		const result = await stream(model, hello, { apiKey: "offline", sessionId: "hook-" + label, fetch: mock.fetch,
+			onProviderStreamEvent: event => { if ((event as { event_type: string }).event_type === throwOn) throw new Error("hook failed"); } }).result();
+		await sleep(5);
+		assert.equal(result.errorMessage, "hook failed", label);
+		assert.equal(mock.requests.filter(isCancel).length, cancels, label);
+	}
+
+	// A throwing response observer on the re-attach request is reported, not retried away.
+	let responses = 0;
+	const observed = wire((r, n) => n === 1 ? dropped({ ...created("observed"), event_id: "e0" }) : isCancel(r) ? Response.json({}) : reply("observed"));
+	const result = await stream(model, hello, { apiKey: "offline", sessionId: "observed", fetch: observed.fetch, maxRetryDelayMs: 1,
+		onResponse() { if (++responses === 2) throw new Error("observer failed"); } }).result();
+	await sleep(5);
+	assert.equal(result.errorMessage, "observer failed");
+	assert.equal(observed.requests.filter(r => r.method === "GET").length, 1);
+	assert.equal(observed.requests.filter(isCancel).length, 1);
+});
+
+test("overlapping failed turns keep the continuation, while cleanup and server rejections retire it", async () => {
+	const first = await stream(model, hello, { apiKey: "offline", sessionId: "overlap", fetch: async () => reply("one") }).result();
+	const ctx = context(user("hello"), first, user("two"));
+	const busy = () => sse(start(0, output("half")), streamError("unavailable", "This model is currently experiencing high demand."));
+	for (const cleanup of [false, true]) {
+		clearGoogleInteractionState();
+		await stream(model, hello, { apiKey: "offline", sessionId: "overlap", fetch: async () => reply("one") }).result();
+		const ready = gate(), release = gate();
+		const mock = wire(async (_r, n) => {
+			if (n === 1) { ready.resolve(); await release.promise; }
+			return n <= 2 ? busy() : reply("after");
+		});
+		const options = { apiKey: "offline", sessionId: "overlap", fetch: mock.fetch };
+		const a = stream(model, ctx, options).result();
+		await ready.promise;
+		const b = await stream(model, ctx, options).result();
+		if (cleanup) cleanupSessionResources("overlap");
+		release.resolve();
+		assert.match((await a).errorMessage!, /high demand/);
+		assert.match(b.errorMessage!, /high demand/);
+		assert.deepEqual(mock.requests.slice(0, 2).map(r => r.body.previous_interaction_id), ["one", undefined]);
+		await stream(model, ctx, options).result();
+		assert.equal(mock.requests[2].body.previous_interaction_id, cleanup ? undefined : "one", `cleanup=${cleanup}`);
+	}
+	for (const rejection of [
+		() => sse(start(0, output("x")), streamError("invalid_argument", "The previous interaction has expired")),
+		() => sse(start(0, output("x")), streamError("not_found", "gone")),
+		() => sse({ event_type: "interaction.completed", interaction: { id: "f", status: "failed", error: { message: "Previous interaction not found" } } }),
+	]) {
+		clearGoogleInteractionState();
+		const mock = wire((_r, n) => n === 1 ? reply("one") : n === 2 ? rejection() : reply("fresh"));
+		const options = { apiKey: "offline", sessionId: "rejected", fetch: mock.fetch };
+		const one = await stream(model, hello, options).result();
+		const next = context(user("hello"), one, user("two"));
+		assert.equal((await stream(model, next, options).result()).stopReason, "error");
+		assert.equal(mock.requests[1].body.previous_interaction_id, "one");
+		await stream(model, next, options).result();
+		assert.equal(mock.requests[2].body.previous_interaction_id, undefined);
+	}
+});
+
+test("replays of already applied cursors are skipped and never refill the budget; incomplete tool requests are re-read", async () => {
+	// Every re-attach replays the same old events: nothing new, so the budget runs out and nothing repeats.
+	const replay = wire((r, n) => n === 1
+		? dropped({ ...created("old"), event_id: "e0" }, start(0, output("")), delta(0, { type: "text", text: "a" }, { event_id: "e1" }))
+		: isCancel(r) ? Response.json({}) : dropped(delta(0, { type: "text", text: "a" }, { event_id: "e0" }), delta(0, { type: "text", text: "a" }, { event_id: "e1" })));
+	const events: string[] = [];
+	const stale = stream(model, hello, { apiKey: "offline", sessionId: "old", fetch: replay.fetch, maxRetryDelayMs: 1,
+		onProviderStreamEvent: event => { events.push((event as { event_id?: string }).event_id ?? "-"); } });
+	const staleRun = await collect(stale);
+	await sleep(5);
+	assert.equal(staleRun.result.stopReason, "error");
+	assert.equal(replay.requests.filter(r => r.method === "GET").length, 4);
+	assert.equal(staleRun.events.filter(e => e.type === "text_delta").length, 1);
+	assert.deepEqual(events, ["e0", "-", "e1"]);
+	assert.equal(replay.requests.filter(isCancel).length, 1);
+
+	// requires_action arrived but the call's arguments live only in the final snapshot: re-read it.
+	const callStart = start(0, { type: "function_call", id: "c1", name: "read" });
+	const action = { event_type: "interaction.status_update", interaction_id: "act", status: "requires_action" };
+	const tools = wire((r, n) => n === 1 ? dropped({ ...created("act"), event_id: "e0" }, callStart, action)
+		: sse(completed("act", [call("c1", "read", { id: "x" })], "requires_action")));
+	const resolved = await stream(model, hello, { apiKey: "offline", sessionId: "act", fetch: tools.fetch, maxRetryDelayMs: 1 }).result();
+	assert.equal(resolved.stopReason, "toolUse", resolved.errorMessage);
+	assert.deepEqual(resolved.content, [toolCall("c1")].map(c => ({ ...c, arguments: { id: "x" } })));
+	// If the snapshot cannot be re-read, fail rather than hand over a call without arguments.
+	const gone = wire((_r, n) => n === 1 ? dropped({ ...created("act"), event_id: "e0" }, callStart, action) : googleError(404, "Interaction not found"));
+	const broken = await stream(model, hello, { apiKey: "offline", sessionId: "gone", fetch: gone.fetch, maxRetryDelayMs: 1 }).result();
+	assert.equal(broken.stopReason, "error");
+	assert.equal(broken.diagnostics?.at(-1)?.type, "google_stream_resume_failed");
+	// A request for action without any call is not deliverable either.
+	const empty = wire((_r, n) => n === 1 ? dropped({ ...created("act"), event_id: "e0" }, action) : googleError(404, "Interaction not found"));
+	assert.equal((await stream(model, hello, { apiKey: "offline", sessionId: "empty", fetch: empty.fetch, maxRetryDelayMs: 1 }).result()).stopReason, "error");
+});
+
+test("background framing, completion hooks, gateway errors and observers that throw strings are handled conservatively", async () => {
+	// SSE discards an unterminated event at end of input; a background stream re-reads it after the cursor.
+	const unterminated = wire((_r, n) => n === 1
+		? new Response(`data: ${JSON.stringify({ ...created("frame"), event_id: "e0" })}\n\ndata: ${JSON.stringify(start(0, output("cut")))}`)
+		: sse(start(0, output("whole")), completed("frame", [output("whole")])));
+	const framed = await stream(model, hello, { apiKey: "offline", sessionId: "frame", fetch: unterminated.fetch, maxRetryDelayMs: 1 }).result();
+	assert.equal(framed.stopReason, "stop", framed.errorMessage);
+	assert.deepEqual(framed.content, [text("whole")]);
+
+	// A hook failing on the completion event must not cancel the finished interaction.
+	const finished = wire((r, n) => n === 1 ? sse({ ...created("fin"), event_id: "e0" }, completed("fin", [output("ok")])) : Response.json({}));
+	const hooked = await stream(model, hello, { apiKey: "offline", sessionId: "fin", fetch: finished.fetch,
+		onProviderStreamEvent: event => { if ((event as { event_type: string }).event_type === "interaction.completed") throw new Error("hook failed"); } }).result();
+	await sleep(5);
+	assert.equal(hooked.errorMessage, "hook failed");
+	assert.equal(finished.requests.filter(isCancel).length, 0);
+
+	// A gateway timeout does not prove the creation never started.
+	const gateway = wire((_r, n) => n === 1 ? googleError(504, "Deadline exceeded", { "retry-after-ms": "1" }) : reply());
+	const timedOut = await stream(model, hello, { apiKey: "offline", sessionId: "gateway", fetch: gateway.fetch, maxRetries: 2 }).result();
+	assert.match(timedOut.errorMessage!, /504/);
+	assert.equal(gateway.requests.length, 1);
+
+	// A re-attach rejection carrying x-should-retry: false stops immediately instead of retrying.
+	const stopRetry = wire((r, n) => n === 1 ? dropped({ ...created("stop"), event_id: "e0" })
+		: isCancel(r) ? Response.json({}) : googleError(503, "do not retry", { "x-should-retry": "false" }));
+	const stopped = await stream(model, hello, { apiKey: "offline", sessionId: "stop-retry", fetch: stopRetry.fetch, maxRetryDelayMs: 1, maxRetries: 3 }).result();
+	await sleep(5);
+	assert.equal(stopped.stopReason, "error");
+	assert.equal(stopRetry.requests.filter(r => r.method === "GET").length, 1);
+	assert.equal(stopRetry.requests.filter(isCancel).length, 1);
+
+	// Observers may throw any value, even when cancelling the rejected body also fails;
+	// the re-attach loop must report the observer's error instead of retrying past it.
+	let responses = 0;
+	const observed = wire((r, n) => {
+		if (n === 1) return dropped({ ...created("str"), event_id: "e0" });
+		if (isCancel(r)) return Response.json({});
+		return new Response(new ReadableStream({ cancel() { throw new Error("body already broken"); } }));
+	});
+	const result = await stream(model, hello, { apiKey: "offline", sessionId: "str", fetch: observed.fetch, maxRetryDelayMs: 1, maxRetries: 3,
+		onResponse() { if (++responses === 2) throw "observer said stop"; } }).result();
+	assert.equal(result.errorMessage, "observer said stop");
+	assert.equal(observed.requests.filter(r => r.method === "GET").length, 1);
+});
+
+test("continuation hand-back respects other sessions' cleanup, newer loans and non-continuation errors", async () => {
+	const busy = () => sse(start(0, output("half")), streamError("unavailable", "This model is currently experiencing high demand."));
+	// Cleaning up another session does not stop this one from keeping its link.
+	const mock = wire((_r, n) => n === 1 ? reply("one") : n === 2 ? busy() : reply("after"));
+	const options = { apiKey: "offline", sessionId: "mine", fetch: mock.fetch };
+	const one = await stream(model, hello, options).result();
+	const ctx = context(user("hello"), one, user("two"));
+	const failing = stream(model, ctx, options).result();
+	cleanupSessionResources("someone-else");
+	await failing;
+	await stream(model, ctx, options).result();
+	assert.equal(mock.requests[2].body.previous_interaction_id, "one");
+
+	// An older failed turn must not displace a newer link that another turn has on loan.
+	clearGoogleInteractionState();
+	const holdA = gate(), holdC = gate(), readyA = gate(), readyC = gate();
+	const chain = wire(async (r, n) => {
+		const id = r.body?.previous_interaction_id;
+		if (n === 1) return reply("one");
+		if (id === "one") { readyA.resolve(); await holdA.promise; return busy(); }
+		if (id === "m") {
+			if (chain.requests.filter(q => q.body?.previous_interaction_id === "m").length === 1) { readyC.resolve(); await holdC.promise; return busy(); }
+			return reply("d");
+		}
+		return reply("m");
+	});
+	const shared = { apiKey: "offline", sessionId: "loan", fetch: chain.fetch };
+	const first = await stream(model, hello, shared).result();
+	const base = context(user("hello"), first, user("two"));
+	const a = stream(model, base, shared).result();
+	await readyA.promise;
+	const middle = await stream(model, base, shared).result();
+	assert.equal(middle.responseId, "m");
+	const next = context(user("hello"), first, user("two"), middle, user("three"));
+	const c = stream(model, next, shared).result();
+	await readyC.promise;
+	holdA.resolve();
+	await a;
+	holdC.resolve();
+	await c;
+	await stream(model, next, shared).result();
+	assert.equal(chain.requests.at(-1)!.body.previous_interaction_id, "m");
+
+	// Expired credentials say nothing about the previous interaction.
+	clearGoogleInteractionState();
+	const auth = wire((_r, n) => n === 1 ? reply("one") : n === 2 ? googleError(401, "API key expired. Please renew the API key.") : reply("ok"));
+	const authOptions = { apiKey: "offline", sessionId: "auth", fetch: auth.fetch };
+	const seed = await stream(model, hello, authOptions).result();
+	const after = context(user("hello"), seed, user("two"));
+	assert.match((await stream(model, after, authOptions).result()).errorMessage!, /expired/);
+	await stream(model, after, authOptions).result();
+	assert.equal(auth.requests[2].body.previous_interaction_id, "one");
+});
+
 test("AgentSession discovers a deferred tool, continues with its result, and reopens the complete JSONL conversation", async t => {
 	const dir = await tempDir(t);
 	const credentials = new InMemoryCredentialStore();
