@@ -746,3 +746,37 @@ test("artifact reaper respects fresh child logs inside long-lived directories", 
   assert.equal(existsSync(staleDir), false, "fully expired artifact directory should be reaped");
   assert.equal(existsSync(join(activeLogDir, "recent.log")), true, "directory with a recent log file must survive");
 });
+
+test("codemode allows top-level const/let tools and console bindings and forwards sessionId to models APIs", async () => {
+  const seenSessions: Array<string | undefined> = [];
+  const ctx = {
+    tools: [],
+    executeTool: async () => { throw new Error("unexpected tool call"); },
+    sessionManager: { getSessionId: () => "sess-180-check", getBranch: () => [] },
+    modelRegistry: {
+      getAllModels: () => [{ type: "classifier", provider: "offline", id: "clf", name: "Clf", api: "pi-decision", input: ["text"], contextWindow: 8192, maxTokens: 64, reasoning: false, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 } }],
+      getModelOfType: () => ({ type: "classifier", provider: "offline", id: "clf", name: "Clf", api: "pi-decision", input: ["text"], contextWindow: 8192, maxTokens: 64, reasoning: false, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 } }),
+      classify: async (_model: unknown, _context: unknown, options?: { sessionId?: string }) => {
+        seenSessions.push(options?.sessionId);
+        return { answers: { ok: true }, usage: { input: 1, output: 1, cacheRead: 0, cacheWrite: 0, totalTokens: 2, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } } };
+      },
+    },
+  };
+  const res = await tool.execute("rebind", {
+    code: `
+      const tools = { custom: 42 };
+      const console = { tag: "local" };
+      const classified = await models.classify({ provider: "offline", id: "clf" }, {
+        state: {},
+        questions: { ok: { type: "bool", instructions: "Check", criteria: { true: "t", false: "f" } } },
+      });
+      return { custom: tools.custom, tag: console.tag, ok: classified.answers.ok };
+    `,
+  }, undefined, undefined, ctx as never);
+  assert.equal(res.isError, undefined, JSON.stringify(res.content));
+  assert.deepEqual(seenSessions, ["sess-180-check"]);
+  const text = res.content.filter(c => c.type === "text").map(c => c.text).join("\n");
+  assert.match(text, /"custom":\s*42/);
+  assert.match(text, /"tag":\s*"local"/);
+  assert.match(text, /"ok":\s*true/);
+});

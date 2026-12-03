@@ -426,10 +426,19 @@ function discoveryContext(ctx: ExtensionToolContext, receipt: Receipt): Extensio
 			if (!inFlight(receipt)) receipt.onSettled?.();
 		}
 	};
-	return Object.create(ctx, {
+	const base = withSessionManager(ctx);
+	return Object.create(base, {
 		executeTool: { value: executeTool },
 		tools: { value: ctx.tools.map(tool => ({ ...tool, description: searchDescription(tool) })) },
 	}) as ExtensionToolContext;
+}
+
+function withSessionManager(ctx: ExtensionToolContext): ExtensionToolContext {
+	if (ctx.sessionManager && typeof ctx.sessionManager.getSessionId === "function") return ctx;
+	const sessionManager = ctx.sessionManager
+		? Object.assign(Object.create(ctx.sessionManager), { getSessionId: () => undefined })
+		: { getBranch: () => [], getSessionId: () => undefined };
+	return Object.create(ctx, { sessionManager: { value: sessionManager } }) as ExtensionToolContext;
 }
 
 // Replaces Pi's built-in codemode automatically; disable "-builtin:codemode" to silence the startup notice.
@@ -476,7 +485,7 @@ export default function codemode(pi: ExtensionAPI): void {
 						&& (tool.exposure === "deferred" || (mode.mode === "on" && tool.exposure === "direct"))).map(tool => tool.name));
 					const receipt: Receipt = { direct, calls: [], completedSessions: new Set() };
 					const nested = ctx?.tools ? discoveryContext(ctx, receipt) : undefined;
-					const result = await tool.execute(id, { ...input, code: wrapScript(input.code, nested, pi) }, signal, onUpdate, nested ?? ctx);
+					const result = await tool.execute(id, { ...input, code: wrapScript(input.code, nested, pi) }, signal, onUpdate, nested ?? (ctx && withSessionManager(ctx)));
 					if (inFlight(receipt)) await awaitPendingCalls(receipt);
 					// A later poll or close supersedes running hints, even if another call
 					// returns an older partial result. Keep every call's output for recovery.

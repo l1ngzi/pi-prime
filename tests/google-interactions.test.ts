@@ -5,7 +5,7 @@ import { join } from "node:path";
 import test, { beforeEach, type TestContext } from "node:test";
 import { setTimeout as sleep } from "node:timers/promises";
 import {
-	cleanupSessionResources, InMemoryCredentialStore, InMemoryModelsStore, isContextOverflow, normalizeContext,
+	cleanupSessionResources, InMemoryCredentialStore, InMemoryModelsStore, isContextOverflow, isRetryableAssistantError, normalizeContext,
 	type Api, type AssistantMessage, type AssistantMessageEvent, type AssistantMessageEventStream, type Context,
 	type FetchFunction, type GoogleOptions, type Message, type Model, type Provider, type SimpleStreamOptions, type Tool,
 } from "@earendil-works/pi-ai";
@@ -1727,4 +1727,35 @@ test("AgentSession discovers a deferred tool, continues with its result, and reo
 	assert.equal(replies.at(-1)!.usage.cacheRead, 5);
 	assert.equal(replies.at(-1)!.usage.reasoning, 2);
 	assert.deepEqual(replies.at(-1)!.content, [text("Second answer")]);
+});
+
+test("transient MALFORMED_RESPONSE, internal_error wire codes, and empty completed turns classify as retryable in Pi 1.8.0", async () => {
+	for (const error of [
+		{ code: "MALFORMED_RESPONSE" },
+		{ code: "malformed_response", message: "The model produced a malformed response." },
+		{ code: "MALFORMED_RESPONSE", message: "Detail A17" },
+		{ message: "MALFORMED_RESPONSE" },
+		{ code: "internal_error", message: "Backend failed" },
+	]) {
+		for (const frame of [
+			{ event_type: "interaction.status_update", interaction_id: "err-1", status: "failed", error },
+			{ event_type: "error", error },
+		]) {
+			const res = await stream(model, hello, {
+				apiKey: "offline", store: false,
+				fetch: async () => sse(frame),
+			}).result();
+			assert.equal(res.stopReason, "error");
+			assert.equal(isRetryableAssistantError(res), true, `expected retryable error for ${frame.event_type} ${JSON.stringify(error)}, got: ${res.errorMessage}`);
+		}
+	}
+
+	const emptyWire = wire(r => r.method === "POST"
+		? sse({ ...created("empty-1"), event_id: "e0" }, { event_type: "interaction.completed", interaction: { id: "empty-1", status: "completed" } })
+		: Response.json({ id: "empty-1", status: "completed", steps: [input("hello")] }));
+	const emptyCompleted = await stream(model, hello, {
+		apiKey: "offline", sessionId: "empty-retry-180", maxRetryDelayMs: 1, fetch: emptyWire.fetch,
+	}).result();
+	assert.equal(emptyCompleted.stopReason, "error");
+	assert.equal(isRetryableAssistantError(emptyCompleted), true, emptyCompleted.errorMessage);
 });

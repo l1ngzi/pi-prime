@@ -53,7 +53,7 @@ pi install npm:pi-prime
 或固定到 GitHub Release 标签：
 
 ```bash
-pi install git:github.com/l1ngzi/pi-prime@v0.1.13
+pi install git:github.com/l1ngzi/pi-prime@v0.1.14
 ```
 
 临时试用（不写入配置）：
@@ -83,7 +83,7 @@ pi -e npm:pi-prime
 
 ## 环境要求
 
-- **Pi**：`@earendil-works/pi-coding-agent` `1.5.x–1.7.x`
+- **Pi**：`@earendil-works/pi-coding-agent` `1.5.x–1.8.x`
 - **Node.js**：`>=22.19.0`
 - **Shell**：Windows 需要 PowerShell 7（`pwsh.exe` 在 `PATH` 中，可用 `winget install Microsoft.PowerShell` 安装）；Linux/macOS 需要 `bash`
 - **Rust / Cargo**：可选，仅在从源码编译或平台无预编译产物时需要

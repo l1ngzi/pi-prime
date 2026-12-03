@@ -239,6 +239,9 @@ export class TerminalRuntime {
       lines.close();
     });
     this.child.stdin.on("error", fail);
+    this.child.stdout.on("error", fail);
+    this.child.stderr.on("error", fail);
+    lines.on("error", fail);
   }
 
   private notify(id: number): void {

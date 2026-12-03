@@ -130,6 +130,8 @@ export class FsRuntime {
     });
     child.once("error", (error) => this.fail(error.message));
     child.stdin.on("error", (error) => this.fail(error.message));
+    child.stdout.on("error", (error) => this.fail(error.message));
+    child.stderr.on("error", (error) => this.fail(error.message));
     lines.on("error", (error) => this.fail(error.message));
     this.closed = new Promise((resolve) =>
       child.once("close", (code, signal) => {

@@ -965,3 +965,71 @@ test("ModelRuntime sends Interactions structured output on the draft and preserv
 	assert.equal(requests[1].response_format, undefined);
 	assert.deepEqual(f.notices, []);
 });
+
+test("bound AgentSession records unused compaction usage through pi.appendUsage and emits entry_appended", async t => {
+	const cwd = process.env.PI_CODING_AGENT_DIR!;
+	const settingsManager = SettingsManager.inMemory({ cacheWarming: "off", compaction: settings });
+	const sessionManager = SessionManager.inMemory(cwd);
+	const modelRuntime = await ModelRuntime.create({ credentials: new InMemoryCredentialStore(), modelsPath: null, refreshOnCreate: false });
+	const model = modelRuntime.getModel("openai", "gpt-6.2-sol")!;
+	await modelRuntime.setRuntimeApiKey(model.provider, randomUUID());
+	const loader = new DefaultResourceLoader({ cwd, agentDir: cwd, settingsManager, extensionFactories: [compact],
+		noSkills: true, noPromptTemplates: true, noThemes: true, noContextFiles: true });
+	await loader.reload();
+	assert.deepEqual(loader.getExtensions().errors, []);
+	const { session } = await createAgentSession({ cwd, agentDir: cwd, model, modelRuntime, resourceLoader: loader, settingsManager, sessionManager });
+	t.after(() => session.dispose());
+	await session.bindExtensions({});
+	const appended: unknown[] = [];
+	session.subscribe(event => {
+		if (event.type === "entry_appended") appended.push(event.entry);
+	});
+	const billed = { ...usage, cost: { ...usage.cost, total: 0.25 } };
+	t.mock.method(modelRuntime, "streamSimple", () => {
+		const stream = createAssistantMessageEventStream();
+		stream.push({ type: "done", reason: "stop", message: assistant("not JSON", { model: model.id, provider: model.provider, usage: billed }) });
+		return stream;
+	});
+	session.agent.streamFunction = () => {
+		const stream = createAssistantMessageEventStream();
+		stream.push({ type: "done", reason: "stop", message: assistant("Native fallback.", { model: model.id, provider: model.provider, usage }) });
+		return stream;
+	};
+	sessionManager.appendMessage(user("Initial work."));
+	sessionManager.appendMessage(user("More work.", 1));
+	const fallbackResult = await session.compact();
+	assert.match(fallbackResult.summary, /Native fallback\./);
+	const usageEntries = appended.filter((entry: any) => entry?.type === "usage") as Array<{ kind: string; provider: string; model: string; note?: string; usage: Usage }>;
+	assert.equal(usageEntries.length, 1);
+	assert.equal(usageEntries[0].kind, "compaction");
+	assert.equal(usageEntries[0].provider, model.provider);
+	assert.equal(usageEntries[0].model, model.id);
+	assert.equal(usageEntries[0].note, "Compaction summary was not used");
+	assert.deepEqual(usageEntries[0].usage, billed);
+	assert.equal(session.getSessionStats().cost, 0.25);
+
+	// If pi.appendUsage throws and sessionManager has no fallback writer, compact warns without masking fallback.
+	const warnings: string[] = [];
+	const warnMock = t.mock.method(console, "warn", (msg: unknown) => warnings.push(String(msg)));
+	let throwingHandler!: ExtensionHandler<SessionBeforeCompactEvent, SessionBeforeCompactResult>;
+	compact({
+		on(_name: string, fn: typeof throwingHandler) { throwingHandler = fn; },
+		getAllTools: () => [],
+		appendUsage() { throw new Error("ledger write disk full"); },
+	} as unknown as ExtensionAPI);
+	const roSession = SessionManager.inMemory(cwd);
+	Object.defineProperty(roSession, "appendUsage", { value: undefined });
+	const fallbackOut = await throwingHandler(event(), {
+		hasUI: true,
+		model: active,
+		sessionManager: roSession,
+		ui: { notify() {} },
+		modelRegistry: {
+			find: () => active,
+			streamSimple: () => ({ result: async () => assistant("not JSON", { usage: billed }) }),
+		},
+	} as unknown as ExtensionContext);
+	warnMock.mock.restore();
+	assert.equal(fallbackOut, undefined);
+	assert.ok(warnings.some(w => w.includes("ledger write disk full")));
+});

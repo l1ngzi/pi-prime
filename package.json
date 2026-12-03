@@ -1,6 +1,6 @@
 {
   "name": "pi-prime",
-  "version": "0.1.13",
+  "version": "0.1.14",
   "description": "A sharpened, reliable core harness package for Pi: native PTY terminal, strict UTF-8 file tools, adaptive codemode & tool search, lean compaction & session recall, OpenRouter fixes, and TUI polish.",
   "type": "module",
   "license": "Apache-2.0",
@@ -53,7 +53,7 @@
     "typebox": "*"
   },
   "devDependencies": {
-    "@earendil-works/pi-coding-agent": "1.7.0",
+    "@earendil-works/pi-coding-agent": "1.8.0",
     "@types/node": "^24.0.0",
     "@types/ssh2": "^1.15.5",
     "ssh2": "^1.17.0",

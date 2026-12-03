@@ -453,3 +453,14 @@ test("compareClaudeRelease ranks minor versions above dated snapshots of earlier
 	assert.ok(compareClaudeRelease("claude-sonnet-5-5-20260601", "claude-sonnet-5-5") > 0);
 	assert.ok(compareClaudeRelease("claude-sonnet-5-20260201", "claude-sonnet-5") > 0);
 });
+
+test("OpenRouter provider preserves both openrouter-chat-images and openrouter-images models", async () => {
+	const provider = await captureOpenRouter();
+	const allModels = provider.getAllModels?.() ?? [];
+	const imageApis = new Set(allModels.filter(m => m.type === "image").map(m => m.api));
+	assert.ok(imageApis.has("openrouter-chat-images"), "expected openrouter-chat-images models");
+	assert.ok(imageApis.has("openrouter-images"), "expected openrouter-images models");
+	for (const img of allModels.filter(m => m.type === "image")) {
+		assert.equal("compat" in img, false);
+	}
+});

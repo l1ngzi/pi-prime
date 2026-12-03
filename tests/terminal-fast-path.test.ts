@@ -2362,3 +2362,29 @@ test("ensureMftService restarts same-version service when configured_strict_acl 
   assert.equal(outcome, "installed");
   assert.ok(notices.some((n) => n.includes("active")));
 });
+
+test("filterProcess terminates child process when an output pipe emits an error", async (t) => {
+  const { ChildProcess } = await import("node:child_process");
+  const { filterProcess } = await import("../src/terminal/shell-render.ts");
+  let spawnedChild: InstanceType<typeof ChildProcess> | undefined;
+  const proto = ChildProcess.prototype as unknown as { spawn(this: InstanceType<typeof ChildProcess>, ...args: unknown[]): unknown };
+  const origSpawn = proto.spawn;
+  t.mock.method(proto, "spawn", function (this: InstanceType<typeof ChildProcess>, ...args: unknown[]) {
+    const ret = origSpawn.apply(this, args);
+    spawnedChild = this;
+    setImmediate(() => {
+      this.stderr?.destroy(Object.assign(new Error("pipe EIO"), { code: "EIO" }));
+    });
+    return ret;
+  });
+  await assert.rejects(
+    filterProcess(process.execPath, ["-e", "setInterval(() => {}, 1000)"], process.cwd(), ""),
+    /pipe EIO/,
+  );
+  assert.ok(spawnedChild);
+  assert.equal(spawnedChild.killed, true);
+  for (let i = 0; i < 40 && spawnedChild.exitCode === null && spawnedChild.signalCode === null; i++) {
+    await new Promise((r) => setTimeout(r, 25));
+  }
+  assert.ok(spawnedChild.exitCode !== null || spawnedChild.signalCode !== null, "child process must exit after pipe error");
+});

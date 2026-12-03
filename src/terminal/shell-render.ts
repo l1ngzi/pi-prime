@@ -758,9 +758,15 @@ export async function filterProcess(
     child.stderr!.on("data", () => {
       stderr = true;
     });
-    child.on("error", reject);
+    const fail = (err: Error) => {
+      if (child.exitCode === null && child.signalCode === null) child.kill();
+      reject(err);
+    };
+    child.on("error", fail);
+    child.stdout!.on("error", fail);
+    child.stderr!.on("error", fail);
     child.stdin?.on("error", (err: NodeJS.ErrnoException) => {
-      if (err.code !== "EPIPE") reject(err);
+      if (err.code !== "EPIPE") fail(err);
     });
     child.on("close", (code) => {
       if (code === 0 && !stderr && bytes <= 32 * 1024 * 1024) resolve(Buffer.concat(stdout));

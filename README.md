@@ -53,7 +53,7 @@ pi install npm:pi-prime
 Or pin a GitHub release tag:
 
 ```bash
-pi install git:github.com/l1ngzi/pi-prime@v0.1.13
+pi install git:github.com/l1ngzi/pi-prime@v0.1.14
 ```
 
 Try once without modifying settings:
@@ -83,7 +83,7 @@ Installation downloads the prebuilt native terminal helper for your platform (`w
 
 ## Requirements
 
-- **Pi**: `@earendil-works/pi-coding-agent` `1.5.x–1.7.x`
+- **Pi**: `@earendil-works/pi-coding-agent` `1.5.x–1.8.x`
 - **Node.js**: `>=22.19.0`
 - **Shell**: PowerShell 7 (`pwsh.exe` on `PATH`, e.g. `winget install Microsoft.PowerShell`) on Windows; `bash` on Linux/macOS
 - **Rust / Cargo**: Optional—only needed when building from source or when no prebuilt release binary matches your platform

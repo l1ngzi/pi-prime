@@ -2,8 +2,8 @@ import { createHash, randomUUID } from "node:crypto";
 import { setTimeout as sleep } from "node:timers/promises";
 import {
 	appendAssistantMessageDiagnostic, calculateCost, clampThinkingLevel, collapseSystemMessages, createAssistantMessageEventStream,
-	getCurrentTools, getIdentityHeaders, getInitialSystemMessage, getSystemMessageText, isContextOverflow, registerSessionResourceCleanup,
-	ToolCallArgumentsStream, withoutInitialSystemMessage,
+	getCurrentTools, getIdentityHeaders, getInitialSystemMessage, getSystemMessageText, isContextOverflow, isRetryableAssistantError,
+	registerSessionResourceCleanup, ToolCallArgumentsStream, withoutInitialSystemMessage,
 	type Api, type AssistantMessage, type AssistantMessageEventStream, type GoogleCompat, type GoogleOptions, type ImageContent, type Message,
 	type Model, type ModelThinkingLevel, type SimpleStreamOptions, type StreamFunction, type StreamOptions,
 	type TextContent, type ThinkingContent, type Tool, type ToolCall, type TranscriptContext, type Usage,
@@ -624,6 +624,11 @@ interface HydrationSummary {
 	recoveredText: number;
 }
 
+interface WireError {
+	message?: string;
+	code?: string | number;
+}
+
 interface StreamEvent {
 	event_id?: string;
 	event_type?: string;
@@ -631,12 +636,34 @@ interface StreamEvent {
 	index?: number;
 	step?: Snapshot;
 	delta?: { type: string; content?: Subcontent; text?: string; signature?: string; arguments?: string; name?: string; id?: string };
-	interaction?: { id?: string; status?: string; usage?: TokenUsage; steps?: Snapshot[]; error?: { message?: string } };
+	interaction?: { id?: string; status?: string; usage?: TokenUsage; steps?: Snapshot[]; error?: WireError };
 	interaction_id?: string;
 	status?: string;
-	error?: { message?: string; code?: string | number };
+	error?: WireError;
 	usage?: TokenUsage;
 	metadata?: { total_usage?: TokenUsage };
+}
+
+const probeError = (errorMessage: string): AssistantMessage => ({
+	role: "assistant", api: GOOGLE_INTERACTIONS_API, provider: "google", model: "", content: [],
+	usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
+	stopReason: "error", errorMessage, timestamp: 0,
+});
+
+function formatWireError(error: unknown): string | undefined {
+	if (!isRecord(error)) return undefined;
+	const code = typeof error.code === "string" || typeof error.code === "number" ? String(error.code).trim() : "";
+	const message = typeof error.message === "string" ? error.message.trim() : "";
+	if (/^malformed[_ ]response$/i.test(code) || /\bmalformed[_ ]response\b/i.test(message)) {
+		return message && !/^provider stopped with:\s*malformed_response\b/i.test(message)
+			? `Provider stopped with: MALFORMED_RESPONSE (${message})`
+			: message || "Provider stopped with: MALFORMED_RESPONSE";
+	}
+	if (code && message && !message.toLowerCase().includes(code.toLowerCase())
+		&& isRetryableAssistantError(probeError(code)) && !isRetryableAssistantError(probeError(message))) {
+		return `${code}: ${message}`;
+	}
+	return message || code || undefined;
 }
 
 type OpenBlock = { index: number; closed?: boolean } & (
@@ -812,18 +839,18 @@ class InteractionStream {
 			if (type === "error") {
 				this.reported = true;
 				const code = String(event.error?.code ?? "");
-				const err = new InteractionError(event.error?.message || code || "Google stream error", undefined, code);
+				const err = new InteractionError(formatWireError(event.error) || "Google stream error", undefined, code);
 				if (fallbackReason(err, this.output)) this.rejectedContinuation = true;
 			} else if (status && TERMINAL_STATUSES.has(status)) {
 				this.reported = true;
-				const message = event.interaction?.error?.message ?? event.error?.message;
+				const message = formatWireError(event.interaction?.error ?? event.error);
 				if (message && rejectsContinuation(message)) this.rejectedContinuation = true;
 			}
 			await options.onProviderStreamEvent?.(event, this.model);
 			options.signal?.throwIfAborted();
 			if (type === "error") {
 				const code = String(event.error?.code ?? "");
-				throw new InteractionError(event.error?.message || code || "Google stream error", undefined, code);
+				throw new InteractionError(formatWireError(event.error) || "Google stream error", undefined, code);
 			}
 			if (!this.lifecycle.started) {
 				this.events.push({ type: "start", partial: this.output });
@@ -864,7 +891,7 @@ class InteractionStream {
 				return "snapshot omitted thought signature";
 			}
 			if (effectiveStatus === "completed" && !callSteps.length && !steps.some(step => step.type === "model_output" && stepText(step.content).length > 0)) {
-				return "completed without output";
+				return "completed without output (returned an empty response)";
 			}
 			return undefined;
 		}
@@ -891,11 +918,11 @@ class InteractionStream {
 		if (openEmptyText.length) {
 			const { byBlock: textByBlock } = this.planTextMatches(steps);
 			if (!callSteps.length && openEmptyText.some(block => !stepText(textByBlock.get(block)?.content))) {
-				return "completed without output";
+				return "completed without output (returned an empty response)";
 			}
 		} else if (effectiveStatus === "completed" && !this.hasVisibleOutput()) {
 			const snapshotHasOutput = callSteps.length > 0 || steps.some(step => step.type === "model_output" && stepText(step.content).length > 0);
-			if (!snapshotHasOutput) return "completed without output";
+			if (!snapshotHasOutput) return "completed without output (returned an empty response)";
 		}
 		if (needsSig) {
 			const { byStep: thoughtByStep, byBlock: thoughtByBlock } = this.planThoughtMatches(steps);
@@ -1334,12 +1361,12 @@ class InteractionStream {
 			}
 			case "interaction.status_update":
 				this.output.responseId ||= event.interaction_id;
-				this.status(event.status, event.error?.message);
+				this.status(event.status, formatWireError(event.error));
 				break;
 			case "interaction.completed":
 				this.output.responseId ||= event.interaction?.id;
 				this.completed(event.interaction?.steps ?? []);
-				this.status(event.interaction?.status ?? this.output.rawStopReason ?? "completed", event.interaction?.error?.message);
+				this.status(event.interaction?.status ?? this.output.rawStopReason ?? "completed", formatWireError(event.interaction?.error));
 				break;
 		}
 	}
@@ -1547,7 +1574,7 @@ async function hydrateInteraction(model: ChatModel, base: URL, headers: Headers,
 		}
 		options.signal?.throwIfAborted();
 		const usage = isRecord(data.usage) ? data.usage as TokenUsage : undefined;
-		const errorMessage = isRecord(data.error) && typeof data.error.message === "string" ? data.error.message : undefined;
+		const errorMessage = formatWireError(data.error);
 		const summary = stream.hydrateSnapshot(extracted.steps, status, usage, errorMessage);
 		if (summary.recoveredArguments || summary.recoveredCalls || summary.recoveredSignatures || summary.recoveredText) {
 			appendAssistantMessageDiagnostic(output, { type: "google_interaction_hydrated", timestamp: Date.now(), details: {

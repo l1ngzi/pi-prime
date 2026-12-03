@@ -1,5 +1,15 @@
 # Changelog
 
+## [0.1.14] - 2026-12-03
+
+- **Pi 1.8.0 runtime & SDK adaptation (`package.json`, `compact.ts`, `codemode.ts`, `google-interactions-api.ts`, `openrouter.ts`, `terminal/`)**:
+  - Upgraded target `@earendil-works/pi-coding-agent` SDK compatibility to `1.8.0` (`1.5.x–1.8.x`), preserving both `openrouter-chat-images` and `openrouter-images` image models on the OpenRouter provider wrapper and `sessionId` forwarding / top-level `tools` & `console` lexical bindings in `codemode` (with safe fallback shims for partial `sessionManager` contexts).
+  - Updated `compact.ts` to record unused compaction-draft usage through Pi 1.8.0's official `pi.appendUsage()` API so `AgentSession` emits `entry_appended` and live-updates TUI footer stats, while retaining fallback ledger recording on older hosts and surfacing unrecorded ledger errors without masking compaction fallback.
+  - Preserved structured wire error codes across Google Interactions SSE (`error`, `interaction.status_update`, `interaction.completed`) and `GET /interactions/{id}` snapshots, normalizing `MALFORMED_RESPONSE` and empty background completions so Pi 1.8.0's `isRetryableAssistantError` retries transient failures automatically.
+  - Attached explicit `error` handlers across native terminal, filesystem-bridge, and fast-path formatter child `stdout`/`stderr`/`readline` pipes (terminating orphaned `filterProcess` children on pipe failure) so broken child streams never trigger Pi 1.8.0's non-TTY uncaught `EPIPE`/`EIO` crash path.
+- **Release automation (`.github/workflows/release.yml`)**:
+  - Added automated npm publishing via GitHub Actions OIDC Trusted Publishing (`publish-npm` with provenance attestation) gated behind all 3 OS CI jobs and GitHub Release binary verification.
+
 ## [0.1.13] - 2026-12-03
 
 - **Google Interactions background snapshot hydration (`google-interactions-api.ts`)**:

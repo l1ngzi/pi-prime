@@ -462,9 +462,26 @@ ${event.customInstructions ? `Additional compaction instructions:\n${event.custo
 			return fallback(error);
 		} finally {
 			if (!usageInCompaction && usage && (usage.totalTokens || usage.input || usage.output || usage.cacheRead || usage.cacheWrite || usage.cost.total)) {
-				// Pi exposes a read-only session view to extensions.
-				const ledger = ctx.sessionManager as typeof ctx.sessionManager & Partial<Pick<SessionManager, "appendUsage">>;
-				ledger.appendUsage?.("compaction", requestModel.provider, requestModel.id, usage, "Compaction summary was not used");
+				let recorded = false;
+				let appendError: unknown;
+				if (typeof pi.appendUsage === "function") {
+					try {
+						pi.appendUsage({ kind: "compaction", provider: requestModel.provider, model: requestModel.id, usage, note: "Compaction summary was not used" });
+						recorded = true;
+					} catch (err) { appendError = err; }
+				}
+				if (!recorded) {
+					const ledger = ctx.sessionManager as typeof ctx.sessionManager & Partial<Pick<SessionManager, "appendUsage">>;
+					if (typeof ledger.appendUsage === "function") {
+						try {
+							ledger.appendUsage("compaction", requestModel.provider, requestModel.id, usage, "Compaction summary was not used");
+							recorded = true;
+						} catch (err) { appendError ??= err; }
+					}
+				}
+				if (!recorded && appendError) {
+					console.warn(`[compact] Could not record unused compaction usage: ${appendError instanceof Error ? appendError.message : String(appendError)}`);
+				}
 			}
 		}
 	});
