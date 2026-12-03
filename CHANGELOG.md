@@ -1,5 +1,16 @@
 # Changelog
 
+## [0.1.12] - 2026-12-03
+
+- **Resumable Google Interactions background streams (`google-interactions-api.ts`)**:
+  - Stored turns on the official `generativelanguage.googleapis.com` endpoint now run with `background: true`. When an SSE connection drops mid-turn or closes without a terminal status, the client re-attaches via `GET /interactions/{id}?stream=true&last_event_id=…` instead of resending the prompt and regenerating from scratch (plain streams carry no `event_id` cursor and are cancelled server-side on disconnect).
+  - Deduplicates replayed `event_id`s, refuses to resume after an uncursored delta so rendered output is never repeated, bounds consecutive zero-progress re-attach attempts (4 attempts, resetting only when a new cursor arrives, and honoring `x-should-retry` / `maxRetryDelayMs`), and under strict SSE framing re-reads events left unterminated at EOF instead of applying truncated frames.
+  - Re-attaches to fetch the `interaction.completed` snapshot when a stream drops after a non-error `status_update` (`completed` / `requires_action`) before completion arrives, failing closed (without cancelling the already-settled interaction) instead of delivering incomplete text, missing tool arguments, or a corrupted continuation prefix; preserves server-reported `failed` / `cancelled` outcomes immediately on drop.
+  - Prevents blind double-creation billing on background POSTs by retrying only `429` and `503` rejections (never transport drops before headers or `504` gateway timeouts), issues best-effort `POST /interactions/{id}/cancel` when abandoning an unsettled background interaction (abort, unrecoverable drop, or throwing hook), records `responseId` / terminal state before `onProviderStreamEvent` runs, and shields `onResponse` hook errors (including non-`Error` throws) from body-cancel rejections and resume retries.
+- **Continuation chain preservation across failed turns (`google-interactions-api.ts`)**:
+  - Returns a claimed `previous_interaction_id` back to the session slot when a turn fails, aborts, or truncates so retries continue from server-side state instead of re-uploading full history.
+  - Guards restoration with per-session cleanup epochs, active-loan tracking (so a stale failed turn cannot overwrite a newer link held by another turn), and rejection retirement (retiring server-rejected links including post-partial-output SSE `not_found` while keeping valid links across unrelated `401` expired-credential errors).
+
 ## [0.1.11] - 2026-12-03
 
 - **NVMe/SSD hot `$MFT` + USN engine & service hardening (`fs/win_service.rs`, `fs/ntfs_mft.rs`, `fs/tree.rs`, `fs/ops.rs`, `fs-runtime.ts`)**:
