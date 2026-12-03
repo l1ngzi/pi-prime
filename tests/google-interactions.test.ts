@@ -1196,6 +1196,480 @@ test("continuation hand-back respects other sessions' cleanup, newer loans and n
 	assert.equal(auth.requests[2].body.previous_interaction_id, "one");
 });
 
+test("background turns hydrate dropped tool arguments, calls, thought signatures and empty completions from GET /interactions/{id}", async () => {
+	// 1. Mixed parallel calls: c1 omits arguments_delta, c2 streams normally; GET includes input prefix.
+	const mixed = wire((r, n) => {
+		if (n === 1) return sse(
+			{ ...created("bg-mix"), event_id: "e0" },
+			start(0, { type: "thought" }), delta(0, { type: "thought_signature", signature: "YWJj" }, { event_id: "e1" }), stop(0),
+			start(1, call("c1", "write")), stop(1),
+			start(2, call("c2", "write")), delta(2, { type: "arguments_delta", arguments: '{"path":"b.py"}' }, { event_id: "e2" }), stop(2),
+			{ event_type: "interaction.completed", interaction: { id: "bg-mix", status: "requires_action" } },
+		);
+		if (r.method === "GET") {
+			return Response.json({
+				id: "bg-mix", status: "requires_action",
+				steps: [input("hello"), { type: "thought", signature: "YWJj" },
+					call("c1", "write", { path: "a.py", content: "print(1)" }), call("c2", "write", { path: "b.py" })],
+			});
+		}
+		return reply("after-mix");
+	});
+	const mixOpts = { apiKey: "offline", sessionId: "hydrate-mix", fetch: mixed.fetch };
+	const mixRun = await collect(stream(model, hello, mixOpts));
+	assert.equal(mixRun.result.stopReason, "toolUse", mixRun.result.errorMessage);
+	const mixCalls = mixRun.result.content.filter(b => b.type === "toolCall");
+	assert.deepEqual(mixCalls, [
+		{ type: "toolCall", id: "c1", name: "write", arguments: { path: "a.py", content: "print(1)" } },
+		{ type: "toolCall", id: "c2", name: "write", arguments: { path: "b.py" } },
+	]);
+	// c2 closed on step.stop and was not emitted twice; c1 hydrated and emitted once.
+	assert.deepEqual(mixRun.events.filter(e => e.type === "toolcall_end").map(e => [e.toolCall.id, e.toolCall.arguments]), [
+		["c2", { path: "b.py" }], ["c1", { path: "a.py", content: "print(1)" }],
+	]);
+	assert.deepEqual(mixRun.result.diagnostics?.map(d => [d.type, d.details]), [
+		["google_interaction_hydrated", { interactionId: "bg-mix", attempt: 1, recoveredArguments: 1 }],
+	]);
+	const getReq = mixed.requests[1];
+	assert.equal(getReq.method, "GET");
+	assert.equal(new URL(getReq.url).pathname, "/v1beta/interactions/bg-mix");
+	assert.equal(new URL(getReq.url).search, "");
+	assert.equal(getReq.headers.get("accept"), "application/json");
+	assert.equal(getReq.headers.has("content-type"), false);
+	// Continuation prefix hash matches the hydrated assistant turn.
+	await stream(model, context(user("hello"), mixRun.result, receipt("c1", [text("ok")]), receipt("c2", [text("ok")])), mixOpts).result();
+	assert.equal(mixed.requests[2].body.previous_interaction_id, "bg-mix");
+
+	// 2. Healthy turn where arguments_delta arrives makes zero GET calls.
+	const healthy = wire(() => sse(
+		{ ...created("bg-ok"), event_id: "e0" },
+		start(0, call("ok-1", "read")), delta(0, { type: "arguments_delta", arguments: '{"id":"1"}' }, { event_id: "e1" }), stop(0),
+		{ event_type: "interaction.completed", interaction: { id: "bg-ok", status: "requires_action" } },
+	));
+	const healthyRes = await stream(model, hello, { apiKey: "offline", sessionId: "hydrate-healthy", fetch: healthy.fetch }).result();
+	assert.equal(healthyRes.stopReason, "toolUse");
+	assert.equal(healthy.requests.length, 1);
+
+	// 3. Multi-turn input with historical function_call + genuine zero-argument tool call: old calls never leak and {} succeeds cleanly.
+	const zeroArg = wire((r, n) => n === 1
+		? sse({ ...created("bg-zero"), event_id: "e0" }, start(0, { type: "thought" }),
+			delta(0, { type: "thought_signature", signature: "YWJj" }, { event_id: "e1" }), stop(0),
+			start(1, call("ping-1", "ping")), stop(1),
+			{ event_type: "interaction.completed", interaction: { id: "bg-zero", status: "requires_action" } })
+		: Response.json({
+			id: "bg-zero", status: "requires_action",
+			steps: [input("first"), call("old-call", "read", { id: "stale" }),
+				{ type: "function_result", call_id: "old-call", name: "read", result: [text("old")] }, output("done"),
+				input("ping now"), { type: "thought", signature: "YWJj" }, call("ping-1", "ping", {})],
+		}));
+	const history = context(user("first"), assistant([toolCall("old-call")]), receipt("old-call", [text("old")]), assistant([text("done")]), user("ping now"));
+	const zeroRes = await stream(model, history, { apiKey: "offline", sessionId: "hydrate-zero", fetch: zeroArg.fetch }).result();
+	assert.equal(zeroRes.stopReason, "toolUse", zeroRes.errorMessage);
+	assert.deepEqual(zeroRes.content.filter(b => b.type === "toolCall"), [{ type: "toolCall", id: "ping-1", name: "ping", arguments: {} }]);
+	assert.equal(zeroRes.diagnostics, undefined);
+	assert.equal(zeroArg.requests.filter(r => r.method === "GET").length, 1);
+
+	// 4. Dropped function_call step, missing thought_signature, and empty completed response are all hydrated.
+	const missingAll = wire((r, n) => n === 1
+		? sse({ ...created("bg-miss"), event_id: "e0" }, start(0, { type: "thought", summary: [text("plan")] }), stop(0),
+			{ event_type: "interaction.completed", interaction: { id: "bg-miss", status: "requires_action" } })
+		: Response.json({
+			id: "bg-miss", status: "requires_action",
+			steps: [input("hello"), { type: "thought", signature: "c2ln", summary: [text("plan")] }, call("late-1", "write", { path: "z.py" })],
+		}));
+	const missRun = await collect(stream(model, hello, { apiKey: "offline", sessionId: "hydrate-miss", fetch: missingAll.fetch }));
+	assert.equal(missRun.result.stopReason, "toolUse", missRun.result.errorMessage);
+	assert.deepEqual(missRun.result.content, [
+		{ type: "thinking", thinking: "plan", thinkingSignature: "c2ln" },
+		{ type: "toolCall", id: "late-1", name: "write", arguments: { path: "z.py" } },
+	]);
+	assert.deepEqual(missRun.result.diagnostics?.[0].details, { interactionId: "bg-miss", attempt: 1, recoveredCalls: 1, recoveredSignatures: 1 });
+
+	const emptyText = wire((r, n) => n === 1
+		? sse({ ...created("bg-empty"), event_id: "e0" }, { event_type: "interaction.completed", interaction: { id: "bg-empty", status: "completed" } })
+		: Response.json({ id: "bg-empty", status: "completed", usage: { total_input_tokens: 10, total_output_tokens: 3 },
+			steps: [input("hello"), output("from get")] }));
+	const emptyRes = await stream(model, hello, { apiKey: "offline", sessionId: "hydrate-empty", fetch: emptyText.fetch }).result();
+	assert.equal(emptyRes.stopReason, "stop", emptyRes.errorMessage);
+	assert.deepEqual(emptyRes.content, [text("from get")]);
+	assert.equal(emptyRes.usage.output, 3);
+	assert.deepEqual(emptyRes.diagnostics?.[0].details, { interactionId: "bg-empty", attempt: 1, recoveredText: 1 });
+
+	// 5. Mid-stream drop + SSE resume + snapshot hydration compose seamlessly.
+	const dropAndHydrate = wire((r, n) => {
+		if (n === 1) return dropped({ ...created("bg-combo"), event_id: "e0" });
+		if (r.method === "GET" && new URL(r.url).searchParams.get("stream") === "true") {
+			return sse(start(0, call("combo-1", "write")), stop(0),
+				{ event_type: "interaction.completed", interaction: { id: "bg-combo", status: "requires_action" } });
+		}
+		return Response.json({ id: "bg-combo", status: "requires_action", steps: [input("hello"), call("combo-1", "write", { path: "combo.ts" })] });
+	});
+	const comboRes = await stream(model, hello, { apiKey: "offline", sessionId: "hydrate-combo", fetch: dropAndHydrate.fetch, maxRetryDelayMs: 1 }).result();
+	assert.equal(comboRes.stopReason, "toolUse", comboRes.errorMessage);
+	assert.deepEqual(comboRes.content, [{ type: "toolCall", id: "combo-1", name: "write", arguments: { path: "combo.ts" } }]);
+	assert.deepEqual(comboRes.diagnostics?.map(d => d.type), ["google_stream_resumed", "google_interaction_hydrated"]);
+});
+
+test("snapshot hydration retries transient errors and eventual consistency, and fails closed without breaking continuations", async () => {
+	// 1. Retries 503, in_progress lag, and partial replica missing a streamed call ID before succeeding on attempt 4.
+	const flaky = wire((r, n) => {
+		if (n === 1) return sse(
+			{ ...created("bg-lag"), event_id: "e0" },
+			start(0, call("c1", "write")), stop(0),
+			start(1, call("c2", "write")), delta(1, { type: "arguments_delta", arguments: '{"path":"b"}' }, { event_id: "e1" }), stop(1),
+			{ event_type: "interaction.completed", interaction: { id: "bg-lag", status: "requires_action" } },
+		);
+		if (n === 2) return googleError(503, "temporarily busy", { "retry-after-ms": "1" });
+		if (n === 3) return Response.json({ id: "bg-lag", status: "in_progress", steps: [input("hello")] });
+		if (n === 4) return Response.json({ id: "bg-lag", status: "requires_action", steps: [input("hello"), call("c2", "write", { path: "b" })] });
+		return Response.json({ id: "bg-lag", status: "requires_action",
+			steps: [input("hello"), call("c1", "write", { path: "a" }), call("c2", "write", { path: "b" })] });
+	});
+	const lagRes = await stream(model, hello, { apiKey: "offline", sessionId: "hydrate-lag", fetch: flaky.fetch, maxRetryDelayMs: 1 }).result();
+	assert.equal(lagRes.stopReason, "toolUse", lagRes.errorMessage);
+	assert.deepEqual(lagRes.content.map(b => b.type === "toolCall" ? b.arguments : null), [{ path: "a" }, { path: "b" }]);
+	assert.deepEqual(lagRes.diagnostics?.map(d => [d.type, d.details?.attempt]), [
+		["google_interaction_hydrate_failed", 1], ["google_interaction_hydrated", 4],
+	]);
+
+	// 2. Definitive 404 on hydration GET fails closed without cancelling, without fallback double-POST, and preserves previous_interaction_id.
+	for (const [label, turnTwoStream] of [
+		["missing tool args", () => sse({ ...created("turn-2"), event_id: "e0" }, start(0, call("c1", "read")), stop(0),
+			{ event_type: "interaction.completed", interaction: { id: "turn-2", status: "requires_action" } })],
+		["empty completed response", () => sse({ ...created("turn-2"), event_id: "e0" },
+			{ event_type: "interaction.completed", interaction: { id: "turn-2", status: "completed" } })],
+	] as const) {
+		clearGoogleInteractionState();
+		const mock = wire((r, n) => {
+			if (n === 1) return reply("prev-1");
+			if (n === 2) return turnTwoStream();
+			if (r.method === "GET") return googleError(404, "Interaction not found", {}, "NOT_FOUND");
+			if (isCancel(r)) return Response.json({});
+			return reply("turn-3");
+		});
+		const opts = { apiKey: "offline", sessionId: "hydrate-404", fetch: mock.fetch, maxRetryDelayMs: 1 };
+		const first = await stream(model, hello, opts).result();
+		const next = context(user("hello"), first, user("two"));
+		const failed = await stream(model, next, opts).result();
+		await sleep(5);
+		assert.equal(failed.stopReason, "error", label);
+		assert.match(failed.errorMessage!, /404/, label);
+		assert.equal(mock.requests.filter(r => r.method === "GET").length, 1, label);
+		assert.equal(mock.requests.filter(isCancel).length, 0, label);
+		assert.equal(mock.requests.filter(r => r.method === "POST").length, 2, label);
+		assert.equal(failed.diagnostics?.at(-1)?.type, "google_interaction_hydrate_failed", label);
+		// Next retry still continues from prev-1.
+		await stream(model, next, opts).result();
+		assert.equal(mock.requests.at(-1)!.body.previous_interaction_id, "prev-1", label);
+	}
+
+	// 3. Throwing onResponse observer on hydration GET propagates immediately without retrying.
+	let responses = 0;
+	const obs = wire((r, n) => n === 1
+		? sse({ ...created("bg-obs"), event_id: "e0" }, start(0, call("c1", "read")), stop(0),
+			{ event_type: "interaction.completed", interaction: { id: "bg-obs", status: "requires_action" } })
+		: Response.json({ id: "bg-obs", status: "requires_action", steps: [input("hello"), call("c1", "read", { id: "x" })] }));
+	const obsRes = await stream(model, hello, { apiKey: "offline", sessionId: "hydrate-obs", fetch: obs.fetch, maxRetryDelayMs: 1,
+		onResponse() { if (++responses === 2) throw new Error("hydrate observer boom"); } }).result();
+	assert.equal(obsRes.stopReason, "error");
+	assert.equal(obsRes.errorMessage, "hydrate observer boom");
+	assert.equal(obs.requests.filter(r => r.method === "GET").length, 1);
+});
+
+test("hydration recovers truncated args, empty text blocks, shifted anonymous calls, partial echoes, multi-thoughts and body aborts", async () => {
+	// 1. Truncated arguments_delta stays open on step.stop and is replaced by GET snapshot (both suffix and reordered keys).
+	for (const [label, partial, storedArgs] of [
+		["prefix-suffix", '{"path":"sto', { path: "stored.txt" }],
+		["reordered-keys", '{"path":"a.py","content":', { content: "print(1)", path: "a.py" }],
+	] as const) {
+		const mock = wire((r, n) => n === 1
+			? sse({ ...created("bg-trunc"), event_id: "e0" },
+				start(0, call("c1", "write")), delta(0, { type: "arguments_delta", arguments: partial }, { event_id: "e1" }), stop(0),
+				{ event_type: "interaction.completed", interaction: { id: "bg-trunc", status: "requires_action" } })
+			: Response.json({ id: "bg-trunc", status: "requires_action", steps: [input("hello"), call("c1", "write", storedArgs)] }));
+		const run = await collect(stream(model, hello, { apiKey: "offline", sessionId: "trunc-" + label, fetch: mock.fetch }));
+		assert.equal(run.result.stopReason, "toolUse", label);
+		const [tc] = run.result.content.filter(b => b.type === "toolCall");
+		assert.deepEqual(tc.arguments, storedArgs, label);
+		assert.equal(tc.argumentsError, undefined, label);
+		assert.equal(run.events.filter(e => e.type === "toolcall_end").length, 1, label);
+		assert.equal(mock.requests.filter(r => r.method === "GET").length, 1, label);
+		assert.deepEqual(run.result.diagnostics?.[0].details, { interactionId: "bg-trunc", attempt: 1, recoveredArguments: 1 }, label);
+	}
+
+	// 2. Empty model_output placeholder (start+stop with "") hydrates into the same text block once; lagging input-only GET retries or fails closed.
+	const emptyBlock = wire((r, n) => n === 1
+		? sse({ ...created("bg-empty-blk"), event_id: "e0" }, start(0, output("")), stop(0),
+			{ event_type: "interaction.completed", interaction: { id: "bg-empty-blk", status: "completed" } })
+		: n === 2 ? Response.json({ id: "bg-empty-blk", status: "completed", steps: [input("hello")] })
+		: Response.json({ id: "bg-empty-blk", status: "completed", steps: [input("hello"), output("ready")] }));
+	const emptyBlkRun = await collect(stream(model, hello, { apiKey: "offline", sessionId: "empty-blk", fetch: emptyBlock.fetch, maxRetryDelayMs: 1 }));
+	assert.equal(emptyBlkRun.result.stopReason, "stop", emptyBlkRun.result.errorMessage);
+	assert.deepEqual(emptyBlkRun.result.content, [text("ready")]);
+	assert.deepEqual(emptyBlkRun.types, ["start", "text_start", "text_delta", "text_end", "done"]);
+	assert.equal(emptyBlock.requests.filter(r => r.method === "GET").length, 2);
+
+	// Exhausted input-only GET fails closed and preserves previous_interaction_id.
+	clearGoogleInteractionState();
+	const stuckEmpty = wire((r, n) => n === 1 ? reply("seed-empty")
+		: n === 2 ? sse({ ...created("turn-empty"), event_id: "e0" },
+			{ event_type: "interaction.completed", interaction: { id: "turn-empty", status: "completed" } })
+		: r.method === "GET" ? Response.json({ id: "turn-empty", status: "completed", steps: [input("two")] })
+		: reply("retry-ok"));
+	const emptyOpts = { apiKey: "offline", sessionId: "stuck-empty", fetch: stuckEmpty.fetch, maxRetryDelayMs: 1 };
+	const seedEmpty = await stream(model, hello, emptyOpts).result();
+	const nextEmpty = context(user("hello"), seedEmpty, user("two"));
+	const failedEmpty = await stream(model, nextEmpty, emptyOpts).result();
+	assert.equal(failedEmpty.stopReason, "error");
+	assert.match(failedEmpty.errorMessage!, /completed without output/);
+	assert.equal(stuckEmpty.requests.filter(r => r.method === "GET").length, 4);
+	await stream(model, nextEmpty, emptyOpts).result();
+	assert.equal(stuckEmpty.requests.at(-1)!.body.previous_interaction_id, "seed-empty");
+
+	// 3. Anonymous SSE tool placeholder (no wireId) shifted in GET index resolves into ONE toolcall_end.
+	const shifted = wire((r, n) => n === 1
+		? sse({ ...created("bg-shift"), event_id: "e0" }, start(1, { type: "function_call", name: "lookup", arguments: {} }), stop(1),
+			{ event_type: "interaction.completed", interaction: { id: "bg-shift", status: "requires_action" } })
+		: Response.json({ id: "bg-shift", status: "requires_action", steps: [input("hello"), call("real-id", "lookup", { item: "x" })] }));
+	const shiftedRun = await collect(stream(model, hello, { apiKey: "offline", sessionId: "shifted-call", fetch: shifted.fetch }));
+	assert.equal(shiftedRun.result.stopReason, "toolUse", shiftedRun.result.errorMessage);
+	assert.deepEqual(shiftedRun.events.filter(e => e.type === "toolcall_end").map(e => e.toolCall), [
+		{ type: "toolCall", id: "real-id", name: "lookup", arguments: { item: "x" } },
+	]);
+
+	// 4. Partial input echo on GET never replays a historical function_call; retries until full history + new output appear.
+	const partialEcho = wire((r, n) => n === 1
+		? sse({ ...created("bg-echo"), event_id: "e0" },
+			{ event_type: "interaction.completed", interaction: { id: "bg-echo", status: "requires_action" } })
+		: n === 2 ? Response.json({ id: "bg-echo", status: "requires_action", steps: [input("first"), call("old-lookup", "read", { id: "old" })] })
+		: Response.json({ id: "bg-echo", status: "requires_action", steps: [input("first"), call("old-lookup", "read", { id: "old" }),
+			{ type: "function_result", call_id: "old-lookup", name: "read", result: [text("old")] }, input("now"),
+			call("new-lookup", "read", { id: "fresh" })] }));
+	const echoHistory = context(user("first"), assistant([toolCall("old-lookup")]), receipt("old-lookup", [text("old")]), user("now"));
+	const echoRun = await collect(stream(model, echoHistory, { apiKey: "offline", sessionId: "partial-echo", fetch: partialEcho.fetch, maxRetryDelayMs: 1 }));
+	assert.equal(echoRun.result.stopReason, "toolUse", echoRun.result.errorMessage);
+	assert.deepEqual(echoRun.result.content, [{ type: "toolCall", id: "new-lookup", name: "read", arguments: { id: "fresh" } }]);
+	assert.equal(partialEcho.requests.filter(r => r.method === "GET").length, 2);
+
+	// 5. GET returning call ID without arguments (or {} for tool with required params) retries until arguments populate.
+	const reqTool: Tool = { name: "lookup", description: "Lookup", parameters: { type: "object", properties: { item: { type: "string" } }, required: ["item"] } };
+	const omittedArgs = wire((r, n) => n === 1
+		? sse({ ...created("bg-noargs"), event_id: "e0" }, start(0, call("c1", "lookup")), stop(0),
+			{ event_type: "interaction.completed", interaction: { id: "bg-noargs", status: "requires_action" } })
+		: n === 2 ? Response.json({ id: "bg-noargs", status: "requires_action", steps: [input("hello"), { type: "function_call", id: "c1", name: "lookup" }] })
+		: n === 3 ? Response.json({ id: "bg-noargs", status: "requires_action", steps: [input("hello"), call("c1", "lookup", {})] })
+		: Response.json({ id: "bg-noargs", status: "requires_action", steps: [input("hello"), call("c1", "lookup", { item: "found" })] }));
+	const omittedRes = await stream(model, normalizeContext({ messages: [user("hello")], tools: [reqTool] }),
+		{ apiKey: "offline", sessionId: "omitted-args", fetch: omittedArgs.fetch, maxRetryDelayMs: 1 }).result();
+	assert.equal(omittedRes.stopReason, "toolUse", omittedRes.errorMessage);
+	assert.deepEqual(omittedRes.content, [{ type: "toolCall", id: "c1", name: "lookup", arguments: { item: "found" } }]);
+	assert.equal(omittedArgs.requests.filter(r => r.method === "GET").length, 3);
+
+	// 6. Multi-thought signature attribution preserves exact index and summary ownership (never assigns A's signature to B).
+	for (const [label, sseIndex] of [["exact-index", 1], ["shifted-index", 0]] as const) {
+		const multiThought = wire((r, n) => n === 1
+			? sse({ ...created("bg-sig"), event_id: "e0" }, start(sseIndex, { type: "thought", summary: [text("second")] }), stop(sseIndex),
+				start(2, output("answer")), stop(2),
+				{ event_type: "interaction.completed", interaction: { id: "bg-sig", status: "completed" } })
+			: Response.json({ id: "bg-sig", status: "completed", steps: [
+				input("hello"),
+				{ type: "thought", summary: [text("first")], signature: "QQ==" },
+				{ type: "thought", summary: [text("second")], signature: "Qg==" },
+				output("answer"),
+			] }));
+		const sigRes = await stream(model, hello, { apiKey: "offline", sessionId: "multi-sig-" + label, fetch: multiThought.fetch }).result();
+		assert.equal(sigRes.stopReason, "stop", label);
+		const thoughts = sigRes.content.filter(b => b.type === "thinking");
+		const secondBlock = thoughts.find(t => t.thinking === "second");
+		const firstBlock = thoughts.find(t => t.thinking === "first");
+		assert.equal(secondBlock?.thinkingSignature, "Qg==", label);
+		assert.equal(firstBlock?.thinkingSignature, "QQ==", label);
+	}
+
+	// 7. Abort during hydration GET onResponse or mid-body (custom fetch ignoring init.signal) cancels body, emits no toolcall_end, and keeps prior continuation.
+	for (const abortPoint of ["onResponse", "midBody"] as const) {
+		clearGoogleInteractionState();
+		let cancelled = 0;
+		const bodyStarted = gate();
+		let releaseChunk!: () => void;
+		const chunkGate = new Promise<void>(resolve => { releaseChunk = resolve; });
+		const controller = new AbortController();
+		const mock = wire((r, n) => {
+			if (n === 1) return reply("seed-abort");
+			if (n === 2) return sse({ ...created("turn-abort"), event_id: "e0" }, start(0, call("c1", "read")), stop(0),
+				{ event_type: "interaction.completed", interaction: { id: "turn-abort", status: "requires_action" } });
+			if (r.method === "GET") {
+				return new Response(new ReadableStream({
+					async pull(ctrl) {
+						bodyStarted.resolve();
+						await chunkGate;
+						ctrl.enqueue(new TextEncoder().encode(JSON.stringify({ id: "turn-abort", status: "requires_action", steps: [input("two"), call("c1", "read", { id: "late" })] })));
+						ctrl.close();
+					},
+					cancel() { cancelled++; },
+				}), { headers: { "content-type": "application/json" } });
+			}
+			return reply("turn-after-abort");
+		});
+		const opts = { apiKey: "offline", sessionId: "abort-" + abortPoint, fetch: mock.fetch };
+		const first = await stream(model, hello, opts).result();
+		const next = context(user("hello"), first, user("two"));
+		let responses = 0;
+		const runPromise = collect(stream(model, next, { ...opts, signal: controller.signal,
+			onResponse() { if (abortPoint === "onResponse" && ++responses === 2) controller.abort(); } }));
+		if (abortPoint === "midBody") {
+			await bodyStarted.promise;
+			controller.abort();
+		}
+		const abortedRun = await runPromise;
+		releaseChunk();
+		assert.equal(abortedRun.result.stopReason, "aborted", abortPoint);
+		assert.equal(abortedRun.events.filter(e => e.type === "toolcall_end").length, 0, abortPoint);
+		assert.equal(abortedRun.events.filter(e => e.type === "done").length, 0, abortPoint);
+		assert.ok(cancelled >= 1, abortPoint);
+		// Retry on original history still carries seed-abort.
+		await stream(model, next, opts).result();
+		assert.equal(mock.requests.at(-1)!.body.previous_interaction_id, "seed-abort", abortPoint);
+	}
+});
+
+test("hydration handles string {} starts, missing GET ids/sigs, multi-text blocks, swapped anonymous calls, continuation echoes, hung cancels/503s and zero-arg '{' prefixes", async () => {
+	const reqTool: Tool = { name: "lookup", description: "Lookup", parameters: { type: "object", properties: { item: { type: "string" } }, required: ["item"] } };
+	const reqCtx = normalizeContext({ messages: [user("hello")], tools: [reqTool] });
+
+	// 1. step.start with string "{}" + truncated delta does not close early or overwrite with {}.
+	const strEmptyStart = wire((r, n) => n === 1
+		? sse({ ...created("bg-str-empty"), event_id: "e0" },
+			start(0, { type: "function_call", id: "c1", name: "lookup", arguments: "{}" }),
+			delta(0, { type: "arguments_delta", arguments: '{"item":"sto' }, { event_id: "e1" }), stop(0),
+			{ event_type: "interaction.completed", interaction: { id: "bg-str-empty", status: "requires_action" } })
+		: Response.json({ id: "bg-str-empty", status: "requires_action", steps: [input("hello"), call("c1", "lookup", { item: "stored" })] }));
+	const strEmptyRes = await stream(model, reqCtx, { apiKey: "offline", sessionId: "r2-str-empty", fetch: strEmptyStart.fetch }).result();
+	assert.equal(strEmptyRes.stopReason, "toolUse", strEmptyRes.errorMessage);
+	assert.deepEqual(strEmptyRes.content, [{ type: "toolCall", id: "c1", name: "lookup", arguments: { item: "stored" } }]);
+	assert.equal(strEmptyStart.requests.filter(r => r.method === "GET").length, 1);
+
+	// 2. Zero SSE blocks + GET missing call.id or Gemini 3 thought.signature retries until complete.
+	const missingMeta = wire((r, n) => n === 1
+		? sse({ ...created("bg-meta"), event_id: "e0" }, { event_type: "interaction.completed", interaction: { id: "bg-meta", status: "requires_action" } })
+		: n === 2 ? Response.json({ id: "bg-meta", status: "requires_action", steps: [input("hello"), { type: "function_call", name: "lookup", arguments: { item: "x" } }] })
+		: n === 3 ? Response.json({ id: "bg-meta", status: "requires_action", steps: [input("hello"), { type: "thought", summary: [text("t")] }, call("real-c1", "lookup", { item: "x" })] })
+		: Response.json({ id: "bg-meta", status: "requires_action", steps: [input("hello"), { type: "thought", summary: [text("t")], signature: "c2ln" }, call("real-c1", "lookup", { item: "x" })] }));
+	const metaRes = await stream(model, reqCtx, { apiKey: "offline", sessionId: "r2-meta", fetch: missingMeta.fetch, maxRetryDelayMs: 1 }).result();
+	assert.equal(metaRes.stopReason, "toolUse", metaRes.errorMessage);
+	assert.deepEqual(metaRes.content, [
+		{ type: "thinking", thinking: "t", thinkingSignature: "c2ln" },
+		{ type: "toolCall", id: "real-c1", name: "lookup", arguments: { item: "x" } },
+	]);
+	assert.equal(missingMeta.requests.filter(r => r.method === "GET").length, 3);
+
+	// 3. Summary-less GET thought at index 0 never steals summary-matched SSE thought at index 0.
+	const noSummaryThought = wire((r, n) => n === 1
+		? sse({ ...created("bg-nosum"), event_id: "e0" }, start(0, { type: "thought", summary: [text("second")] }), stop(0),
+			start(1, output("ok")), stop(1),
+			{ event_type: "interaction.completed", interaction: { id: "bg-nosum", status: "completed" } })
+		: Response.json({ id: "bg-nosum", status: "completed", steps: [
+			input("hello"), { type: "thought", signature: "QQ==" }, { type: "thought", summary: [text("second")], signature: "Qg==" }, output("ok"),
+		] }));
+	const noSumRes = await stream(model, hello, { apiKey: "offline", sessionId: "r2-nosum", fetch: noSummaryThought.fetch }).result();
+	const secondT = noSumRes.content.find(b => b.type === "thinking" && b.thinking === "second");
+	const anonT = noSumRes.content.find(b => b.type === "thinking" && b.thinking === "");
+	assert.equal(secondT?.type === "thinking" ? secondT.thinkingSignature : undefined, "Qg==");
+	assert.equal(anonT?.type === "thinking" ? anonT.thinkingSignature : undefined, "QQ==");
+
+	// 4. Two same-named anonymous SSE calls match by arguments instead of swapping server IDs.
+	const swappedAnon = wire((r, n) => n === 1
+		? sse({ ...created("bg-swap"), event_id: "e0" },
+			start(0, { type: "function_call", name: "lookup", arguments: {} }), delta(0, { type: "arguments_delta", arguments: '{"item":"a"}' }, { event_id: "e1" }), stop(0),
+			start(1, { type: "function_call", name: "lookup", arguments: {} }), delta(1, { type: "arguments_delta", arguments: '{"item":"b"}' }, { event_id: "e2" }), stop(1),
+			{ event_type: "interaction.completed", interaction: { id: "bg-swap", status: "requires_action" } })
+		: Response.json({ id: "bg-swap", status: "requires_action", steps: [
+			input("hello"), call("server-B", "lookup", { item: "b" }), call("server-A", "lookup", { item: "a" }),
+		] }));
+	const swappedRun = await collect(stream(model, reqCtx, { apiKey: "offline", sessionId: "r2-swap", fetch: swappedAnon.fetch }));
+	assert.deepEqual(swappedRun.result.content, [
+		{ type: "toolCall", id: "server-A", name: "lookup", arguments: { item: "a" } },
+		{ type: "toolCall", id: "server-B", name: "lookup", arguments: { item: "b" } },
+	]);
+
+	// 5. Incomplete tool call appearing first inside interaction.completed.steps stays open and triggers GET.
+	const completedIncomplete = wire((r, n) => n === 1
+		? sse({ ...created("bg-comp-inc"), event_id: "e0" },
+			completed("bg-comp-inc", [{ type: "function_call", id: "c1", name: "lookup" }], "requires_action"))
+		: Response.json({ id: "bg-comp-inc", status: "requires_action", steps: [input("hello"), call("c1", "lookup", { item: "done" })] }));
+	const compIncRes = await stream(model, reqCtx, { apiKey: "offline", sessionId: "r2-comp-inc", fetch: completedIncomplete.fetch }).result();
+	assert.equal(compIncRes.stopReason, "toolUse", compIncRes.errorMessage);
+	assert.deepEqual(compIncRes.content, [{ type: "toolCall", id: "c1", name: "lookup", arguments: { item: "done" } }]);
+	assert.equal(completedIncomplete.requests.filter(r => r.method === "GET").length, 1);
+
+	// 6. Multi-text turn with non-empty head + empty tail hydrates tail into block 1.
+	const multiText = wire((r, n) => n === 1
+		? sse({ ...created("bg-mtext"), event_id: "e0" }, start(0, output("head")), stop(0), start(1, output("")), stop(1),
+			{ event_type: "interaction.completed", interaction: { id: "bg-mtext", status: "completed" } })
+		: Response.json({ id: "bg-mtext", status: "completed", steps: [input("hello"), output("head"), output("tail")] }));
+	const multiTextRun = await collect(stream(model, hello, { apiKey: "offline", sessionId: "r2-mtext", fetch: multiText.fetch }));
+	assert.deepEqual(multiTextRun.result.content, [text("head"), text("tail")]);
+	assert.deepEqual(multiTextRun.events.filter(e => e.type === "text_end").map(e => e.content), ["head", "tail"]);
+
+	// 7. Continued turn sending only new user_input rejects stale Turn-1 echo on GET and retries.
+	clearGoogleInteractionState();
+	const staleCont = wire((r, n) => {
+		if (n === 1) return reply("turn-1");
+		if (n === 2) return sse({ ...created("turn-2"), event_id: "e0" },
+			{ event_type: "interaction.completed", interaction: { id: "turn-2", status: "completed" } });
+		if (n === 3) return Response.json({ id: "turn-2", status: "completed", steps: [input("hello"), output("stale turn 1 answer")] });
+		return Response.json({ id: "turn-2", status: "completed", steps: [input("turn two"), output("fresh turn 2 answer")] });
+	});
+	const contOpts = { apiKey: "offline", sessionId: "r2-stale-cont", fetch: staleCont.fetch, maxRetryDelayMs: 1 };
+	const t1 = await stream(model, hello, contOpts).result();
+	const t2 = await stream(model, context(user("hello"), t1, user("turn two")), contOpts).result();
+	assert.deepEqual(t2.content, [text("fresh turn 2 answer")]);
+	assert.equal(staleCont.requests.filter(r => r.method === "GET").length, 2);
+
+	// 8. Abort during hung 503 error body AND hung 200 stream cancel() both unblock immediately and preserve continuation.
+	for (const kind of ["hung503", "hungCancel"] as const) {
+		clearGoogleInteractionState();
+		const controller = new AbortController();
+		const bodyStarted = gate();
+		const never = new Promise<void>(() => {});
+		const mock = wire((r, n) => {
+			if (n === 1) return reply("seed-hang");
+			if (n === 2) return sse({ ...created("turn-hang"), event_id: "e0" }, start(0, call("c1", "read")), stop(0),
+				{ event_type: "interaction.completed", interaction: { id: "turn-hang", status: "requires_action" } });
+			if (r.method === "GET") {
+				return new Response(new ReadableStream({
+					pull() { bodyStarted.resolve(); return never; },
+					cancel() { return kind === "hungCancel" ? never : undefined; },
+				}), { status: kind === "hung503" ? 503 : 200 });
+			}
+			return reply("after-hang");
+		});
+		const opts = { apiKey: "offline", sessionId: "r2-" + kind, fetch: mock.fetch };
+		const seed = await stream(model, hello, opts).result();
+		const next = context(user("hello"), seed, user("two"));
+		const pending = stream(model, next, { ...opts, signal: controller.signal }).result();
+		await bodyStarted.promise;
+		controller.abort();
+		const aborted = await Promise.race([pending, sleep(500).then(() => { throw new Error("abort hung: " + kind); })]);
+		assert.equal(aborted.stopReason, "aborted", kind);
+		await stream(model, next, opts).result();
+		assert.equal(mock.requests.at(-1)!.body.previous_interaction_id, "seed-hang", kind);
+	}
+
+	// 9. Zero-arg tool streaming partial "{" is cleanly completed by GET explicit {}.
+	const pingTool: Tool = { name: "ping", description: "Ping", parameters: { type: "object", properties: {}, required: [] } };
+	const braceZero = wire((r, n) => n === 1
+		? sse({ ...created("bg-brace"), event_id: "e0" },
+			start(0, call("p1", "ping")), delta(0, { type: "arguments_delta", arguments: "{" }, { event_id: "e1" }), stop(0),
+			{ event_type: "interaction.completed", interaction: { id: "bg-brace", status: "requires_action" } })
+		: Response.json({ id: "bg-brace", status: "requires_action", steps: [input("hello"), call("p1", "ping", {})] }));
+	const braceRun = await collect(stream(model, normalizeContext({ messages: [user("hello")], tools: [pingTool] }),
+		{ apiKey: "offline", sessionId: "r2-brace", fetch: braceZero.fetch }));
+	assert.equal(braceRun.result.stopReason, "toolUse", braceRun.result.errorMessage);
+	assert.deepEqual(braceRun.result.content, [{ type: "toolCall", id: "p1", name: "ping", arguments: {} }]);
+	assert.deepEqual(braceRun.events.filter(e => e.type === "toolcall_delta").map(e => e.delta), ["{", "}"]);
+});
+
 test("AgentSession discovers a deferred tool, continues with its result, and reopens the complete JSONL conversation", async t => {
 	const dir = await tempDir(t);
 	const credentials = new InMemoryCredentialStore();

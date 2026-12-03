@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.1.13] - 2026-12-03
+
+- **Google Interactions background snapshot hydration (`google-interactions-api.ts`)**:
+  - Added automatic `GET /v1beta/interactions/{id}` snapshot hydration for settled `background: true` turns whose live SSE stream omitted or truncated `arguments_delta`, omitted `function_call` steps, left empty `model_output` blocks, omitted Gemini 3+ `thought` signatures, or ended with empty output when `interaction.completed` omits `steps`—healing Google's `background: true` live-stream argument-drop bug with zero extra requests on healthy turns while preserving resumable background streams and `previous_interaction_id` caching.
+  - Deferred premature closing of incomplete tool calls (missing ID/name, truncated JSON, string `"{}"` starts, or empty `{}` on tools with `required` schema parameters) and empty text blocks under strict/background streams, replacing partial buffers cleanly via `ToolCallArgumentsStream.replace()` while accepting legitimate zero-argument calls (`arguments: {}`, including truncated `"{"` prefixes) without spurious retries.
+  - Stripped echoed turn inputs from `GET /interactions/{id}` `steps` with partial-history detection (including continued turns sending only a new `user_input`) so historical `function_call` or prior-turn output steps are never replayed, and paired snapshot steps with streamed blocks using multi-pass exact-identity, argument-compatible, and summary-preserving matchers (`planToolMatches`, `planThoughtMatches`, `planTextMatches`).
+  - Added bounded transient/eventual-consistency retries (`google_interaction_hydrated` / `google_interaction_hydrate_failed` diagnostics), fail-closed handling that never cancels already-settled interactions or falsely retires valid `previous_interaction_id` continuations, and abort-aware response body reads (`readTextBody`) across both 200 JSON snapshots and non-2xx error bodies (without hanging on stalled `body.cancel()`).
+
 ## [0.1.12] - 2026-12-03
 
 - **Resumable Google Interactions background streams (`google-interactions-api.ts`)**:

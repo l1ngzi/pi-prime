@@ -363,8 +363,53 @@ function truncateText(text: string, maxChars: number): string {
 	return text.length <= maxChars ? text : `${text.slice(0, maxChars)}... [truncated ${text.length - maxChars} chars]`;
 }
 
-async function responseError(response: Response): Promise<InteractionError> {
-	const text = await response.text();
+/** Read a text response body while honoring caller cancellation even for custom fetches. */
+async function readTextBody(response: Response, signal?: AbortSignal): Promise<string> {
+	if (signal?.aborted) {
+		void response.body?.cancel(signal.reason).catch(() => {});
+		signal.throwIfAborted();
+	}
+	if (!response.body) {
+		const text = await response.text();
+		signal?.throwIfAborted();
+		return text;
+	}
+	const reader = response.body.getReader(), utf8 = new TextDecoder();
+	let text = "";
+	let rejectAbort: ((reason?: unknown) => void) | undefined;
+	const aborted = signal ? new Promise<never>((_resolve, reject) => { rejectAbort = reject; }) : undefined;
+	aborted?.catch(() => {});
+	const onAbort = () => {
+		void reader.cancel(signal?.reason).catch(() => {});
+		rejectAbort?.(signal?.reason);
+	};
+	signal?.addEventListener("abort", onAbort, { once: true });
+	try {
+		for (;;) {
+			signal?.throwIfAborted();
+			const next = reader.read();
+			if (aborted) next.catch(() => {});
+			const { done, value } = aborted ? await Promise.race([next, aborted]) : await next;
+			signal?.throwIfAborted();
+			if (done) break;
+			text += utf8.decode(value, { stream: true });
+		}
+		text += utf8.decode();
+		signal?.throwIfAborted();
+		return text;
+	} finally {
+		signal?.removeEventListener("abort", onAbort);
+		if (signal?.aborted) {
+			void reader.cancel(signal.reason).catch(() => {});
+		} else {
+			try { await reader.cancel(); } catch { /* Ignore cleanup cancellation errors. */ }
+			try { reader.releaseLock(); } catch { /* Ignore lock release errors. */ }
+		}
+	}
+}
+
+async function responseError(response: Response, signal?: AbortSignal): Promise<InteractionError> {
+	const text = await readTextBody(response, signal);
 	let detail: unknown;
 	try { detail = JSON.parse(text); } catch { /* Proxies also return plain text. */ }
 	const error = isRecord(detail) ? detail.error ?? detail : undefined;
@@ -435,11 +480,16 @@ async function openResponse(model: ChatModel, url: URL, headers: Headers, payloa
 			try {
 				await options.onResponse?.({ status: response.status, headers: Object.fromEntries(response.headers) }, model);
 			} catch (error) {
-				try { await response.body?.cancel(); } catch { /* Preserve the observer error. */ }
+				if (options.signal?.aborted) void response.body?.cancel(options.signal.reason).catch(() => {});
+				else try { await response.body?.cancel(); } catch { /* Preserve the observer error. */ }
 				throw error;
 			}
+			if (options.signal?.aborted) {
+				void response.body?.cancel(options.signal.reason).catch(() => {});
+				options.signal.throwIfAborted();
+			}
 			if (response.ok) return response;
-			failure = await responseError(response);
+			failure = await responseError(response, options.signal);
 		}
 		options.signal?.throwIfAborted();
 		if (attempt >= (options.maxRetries ?? 0) || (!replayable && response?.status !== 429 && response?.status !== 503)) throw failure;
@@ -559,11 +609,19 @@ function usageFor(model: ChatModel, usage: TokenUsage = {}): Usage {
 interface Snapshot {
 	type: string;
 	id?: string;
+	call_id?: string;
 	name?: string;
 	arguments?: unknown;
 	signature?: string;
 	summary?: Subcontent[];
 	content?: Subcontent[];
+}
+
+interface HydrationSummary {
+	recoveredArguments: number;
+	recoveredCalls: number;
+	recoveredSignatures: number;
+	recoveredText: number;
 }
 
 interface StreamEvent {
@@ -586,9 +644,57 @@ type OpenBlock = { index: number; closed?: boolean } & (
 	| { kind: "text"; block: TextContent }
 	| { kind: "tool"; block: ToolCall; args: ToolCallArgumentsStream; initial?: string; wireId?: string });
 
+function parseArgumentRecord(value: unknown): Record<string, unknown> | undefined {
+	if (isRecord(value)) return value;
+	if (typeof value !== "string" || !value.trim()) return undefined;
+	const probe = new ToolCallArgumentsStream();
+	probe.append(value);
+	const res = probe.finish();
+	return res.argumentsError ? undefined : res.arguments;
+}
+
+function canonicalJson(value: unknown): string {
+	if (Array.isArray(value)) return `[${value.map(canonicalJson).join(",")}]`;
+	if (isRecord(value)) {
+		return `{${Object.keys(value).sort().map(key => `${JSON.stringify(key)}:${canonicalJson(value[key])}`).join(",")}}`;
+	}
+	return JSON.stringify(value);
+}
+
+function isEmptyArgumentObject(value: unknown): boolean {
+	const parsed = parseArgumentRecord(value);
+	return Boolean(parsed && Object.keys(parsed).length === 0);
+}
+
 function argumentText(value: unknown): string | undefined {
-	if (typeof value === "string") return value || undefined;
+	if (typeof value === "string") return value.trim() && !isEmptyArgumentObject(value) ? value : undefined;
 	return isRecord(value) && Object.keys(value).length ? JSON.stringify(value) : undefined;
+}
+
+function isCompleteArgumentJson(text: string | undefined): boolean {
+	if (!text?.trim()) return false;
+	const probe = new ToolCallArgumentsStream();
+	probe.append(text);
+	return !probe.finish().argumentsError;
+}
+
+function toolArgumentsStatus(step: Snapshot, name: string, requiredToolParams: ReadonlyMap<string, string[]>,
+	partialStreamedText = ""): string | undefined {
+	if (!Object.hasOwn(step, "arguments") || step.arguments === undefined || step.arguments === null) {
+		return "snapshot omitted function call arguments";
+	}
+	const parsed = parseArgumentRecord(step.arguments);
+	if (!parsed) {
+		return typeof step.arguments === "string"
+			? "snapshot carried incomplete function call arguments"
+			: "snapshot carried invalid function call arguments";
+	}
+	if (Object.keys(parsed).length === 0) {
+		const trimmed = partialStreamedText.trim();
+		if (trimmed && !"{}".startsWith(trimmed)) return "snapshot carried incomplete function call arguments";
+		if ((requiredToolParams.get(name)?.length ?? 0) > 0) return "snapshot carried empty arguments for tool with required parameters";
+	}
+	return undefined;
 }
 
 // Statuses after which the interaction produces nothing more (see InteractionStream.status).
@@ -609,13 +715,16 @@ class InteractionStream {
 	private reported = false;
 	/** The server said the referenced previous interaction cannot be continued. */
 	rejectedContinuation = false;
+	/** Currently fetching the authoritative snapshot after the stream already settled. */
+	hydrating = false;
 
 	/**
 	 * @param strict Discard an event left unterminated at end of input, as SSE requires,
 	 * so a resumable stream re-reads it instead of applying a possibly cut event.
 	 */
 	constructor(private model: ChatModel, private events: AssistantMessageEventStream, private output: AssistantMessage,
-		private lifecycle: { started: boolean }, private strict = false) {}
+		private lifecycle: { started: boolean }, private strict = false,
+		private requiredToolParams: ReadonlyMap<string, string[]> = new Map()) {}
 
 	/** Whether re-attaching after `lastEventId` replays only events this stream handles idempotently. */
 	get resumable(): boolean {
@@ -635,7 +744,53 @@ class InteractionStream {
 		return this.output.stopReason === "error" || this.output.stopReason === "aborted";
 	}
 
-	async read(response: Response, options: StreamOptions): Promise<Exclude<AssistantMessage["stopReason"], "pending">> {
+	private hasCompleteArgs(state: Extract<OpenBlock, { kind: "tool" }>): boolean {
+		const streamed = state.args.text.trim();
+		if (streamed) {
+			const finished = state.args.finish();
+			if (!finished.argumentsError) {
+				if (this.strict && Object.keys(finished.arguments).length === 0 && (this.requiredToolParams.get(state.block.name)?.length ?? 0) > 0) {
+					return false;
+				}
+				return true;
+			}
+			// Streamed JSON is truncated/invalid: only a hydrated replacement (initial) makes it complete.
+			if (!state.initial || !isCompleteArgumentJson(state.initial)) return false;
+			if (isEmptyArgumentObject(state.initial)) {
+				return "{}".startsWith(streamed) && (this.requiredToolParams.get(state.block.name)?.length ?? 0) === 0;
+			}
+			return true;
+		}
+		if (!isCompleteArgumentJson(state.initial)) return false;
+		if (this.strict && isEmptyArgumentObject(state.initial) && (this.requiredToolParams.get(state.block.name)?.length ?? 0) > 0) {
+			return false;
+		}
+		return true;
+	}
+
+	private hasVisibleOutput(): boolean {
+		return this.output.content.some(block => block.type === "toolCall" || (block.type === "text" && block.text.length > 0));
+	}
+
+	/**
+	 * Whether the live stream ended with unresolved content that a stored server snapshot
+	 * (`GET /interactions/{id}`) can complete — notably `background: true` live SSE turns
+	 * where Google occasionally omits or truncates `arguments_delta` and leaves
+	 * `interaction.completed` without `steps`.
+	 */
+	get needsHydration(): boolean {
+		if (this.terminated || this.output.stopReason === "pending") return false;
+		for (const state of this.blocks.values()) {
+			if (state.kind === "tool" && !state.closed && (!state.wireId || !state.block.name || !this.hasCompleteArgs(state))) return true;
+			if (state.kind === "text" && !state.closed && !state.block.text) return true;
+			if (state.kind === "thinking" && !state.block.thinkingSignature && (geminiMajorVersion(this.model) ?? 0) >= 3) return true;
+		}
+		if (this.output.rawStopReason === "requires_action" && !this.output.content.some(block => block.type === "toolCall")) return true;
+		if (this.output.rawStopReason === "completed" && !this.hasVisibleOutput()) return true;
+		return false;
+	}
+
+	async read(response: Response, options: StreamOptions): Promise<void> {
 		for await (const frame of sseFrames(response, options.signal)) {
 			if (frame.partial && this.strict) throw new StreamDropped(new Error("Google Interactions stream ended inside an event"));
 			if (frame.data.trim() === "[DONE]") break;
@@ -685,7 +840,88 @@ class InteractionStream {
 		}
 		options.signal?.throwIfAborted();
 		if (this.output.stopReason === "pending") throw new StreamDropped(new Error("Google Interactions stream ended without a terminal status"));
-		return this.finish();
+	}
+
+	/**
+	 * Verify that a `GET /interactions/{id}` snapshot resolves every gap that triggered
+	 * hydration before committing it. Returns a human-readable reason when the snapshot
+	 * is still incomplete (eventual consistency lag) so the caller can retry or fail closed.
+	 */
+	snapshotReadinessError(steps: Snapshot[], effectiveStatus?: string): string | undefined {
+		if (effectiveStatus === "failed" || effectiveStatus === "cancelled" || effectiveStatus === "budget_exceeded") return undefined;
+		const callSteps = steps.filter(step => step.type === "function_call");
+		if (effectiveStatus === "requires_action" && !callSteps.length) {
+			return "reported requires_action without any function call";
+		}
+		const needsSig = (geminiMajorVersion(this.model) ?? 0) >= 3;
+		if (!this.blocks.size) {
+			for (const step of callSteps) {
+				if (!step.id || !step.name) return "snapshot omitted function call identity";
+				const argErr = toolArgumentsStatus(step, step.name, this.requiredToolParams);
+				if (argErr) return argErr;
+			}
+			if (needsSig && steps.some(step => step.type === "thought" && !step.signature)) {
+				return "snapshot omitted thought signature";
+			}
+			if (effectiveStatus === "completed" && !callSteps.length && !steps.some(step => step.type === "model_output" && stepText(step.content).length > 0)) {
+				return "completed without output";
+			}
+			return undefined;
+		}
+		const { byStep: toolByStep, byBlock: toolByBlock } = this.planToolMatches(steps);
+		for (const state of this.blocks.values()) {
+			if (state.kind !== "tool" || state.closed) continue;
+			const step = toolByBlock.get(state);
+			if (!step) return "snapshot omitted streamed function call(s)";
+			const resolvedName = state.block.name || step.name || "";
+			if (!(state.wireId || step.id) || !resolvedName) return "snapshot omitted function call identity";
+			if (!this.hasCompleteArgs(state)) {
+				const argErr = toolArgumentsStatus(step, resolvedName, this.requiredToolParams, state.args.text);
+				if (argErr) return argErr;
+			}
+		}
+		for (const [stepIdx, step] of steps.entries()) {
+			if (step.type !== "function_call" || toolByStep.has(stepIdx)) continue;
+			if (!step.id || !step.name) return "snapshot omitted function call identity";
+			const argErr = toolArgumentsStatus(step, step.name, this.requiredToolParams);
+			if (argErr) return argErr;
+		}
+		const openEmptyText = [...this.blocks.values()].filter((state): state is Extract<OpenBlock, { kind: "text" }> =>
+			state.kind === "text" && !state.closed && !state.block.text);
+		if (openEmptyText.length) {
+			const { byBlock: textByBlock } = this.planTextMatches(steps);
+			if (!callSteps.length && openEmptyText.some(block => !stepText(textByBlock.get(block)?.content))) {
+				return "completed without output";
+			}
+		} else if (effectiveStatus === "completed" && !this.hasVisibleOutput()) {
+			const snapshotHasOutput = callSteps.length > 0 || steps.some(step => step.type === "model_output" && stepText(step.content).length > 0);
+			if (!snapshotHasOutput) return "completed without output";
+		}
+		if (needsSig) {
+			const { byStep: thoughtByStep, byBlock: thoughtByBlock } = this.planThoughtMatches(steps);
+			for (const state of this.blocks.values()) {
+				if (state.kind !== "thinking" || state.block.thinkingSignature) continue;
+				const step = thoughtByBlock.get(state);
+				if (!step?.signature) return "snapshot omitted thought signature";
+			}
+			for (const [stepIdx, step] of steps.entries()) {
+				if (step.type === "thought" && !thoughtByStep.has(stepIdx) && !step.signature) {
+					return "snapshot omitted thought signature";
+				}
+			}
+		}
+		return undefined;
+	}
+
+	/** Apply an authoritative stored snapshot fetched via `GET /interactions/{id}`. */
+	hydrateSnapshot(steps: Snapshot[], status?: string, usage?: TokenUsage, errorMessage?: string): HydrationSummary {
+		if (usage && (usage.total_tokens || usage.total_input_tokens || usage.total_output_tokens || !this.output.usage.totalTokens)) {
+			this.output.usage = usageFor(this.model, usage);
+		}
+		const summary = this.completed(steps);
+		if (errorMessage && rejectsContinuation(errorMessage)) this.rejectedContinuation = true;
+		this.status(status ?? this.output.rawStopReason, errorMessage);
+		return summary;
 	}
 
 	/** Close open blocks once the server reported a terminal status. */
@@ -774,7 +1010,11 @@ class InteractionStream {
 			case "thinking": this.events.push({ type: "thinking_end", content: state.block.thinking, ...event }); break;
 			case "text": this.events.push({ type: "text_end", content: state.block.text, ...event }); break;
 			case "tool":
-				if (!state.args.text) this.append(state, state.initial);
+				if (state.initial && (!state.args.text || Boolean(state.args.finish().argumentsError))) {
+					const replaced = state.args.replace(state.initial);
+					state.block.arguments = replaced.arguments;
+					if (replaced.delta) this.events.push({ type: "toolcall_delta", contentIndex: state.index, delta: replaced.delta, partial: this.output });
+				}
 				Object.assign(state.block, state.args.finish());
 				this.events.push({ type: "toolcall_end", toolCall: state.block, ...event });
 				break;
@@ -793,32 +1033,268 @@ class InteractionStream {
 			state.wireId = step.id;
 		}
 		state.block.name ||= step.name ?? "";
-		state.initial = argumentText(step.arguments) ?? state.initial;
+		const nextArgs = argumentText(step.arguments);
+		if (nextArgs !== undefined) {
+			state.initial = nextArgs;
+		} else if (isEmptyArgumentObject(step.arguments)) {
+			const streamed = state.args.text.trim();
+			if (streamed && "{}".startsWith(streamed) && Boolean(state.args.finish().argumentsError)) {
+				state.initial = "{}";
+			}
+		}
 	}
 
-	private completed(steps: Snapshot[]): void {
+	private planThoughtMatches(steps: Snapshot[]) {
+		const thoughts = [...this.blocks.values()].filter((state): state is Extract<OpenBlock, { kind: "thinking" }> => state.kind === "thinking");
+		const entries = steps.map((step, index) => [index, step] as const).filter(([, step]) => step.type === "thought");
+		const byStep = new Map<number, Extract<OpenBlock, { kind: "thinking" }>>();
+		const byBlock = new Map<Extract<OpenBlock, { kind: "thinking" }>, Snapshot>();
+		const bind = (index: number, step: Snapshot, block: Extract<OpenBlock, { kind: "thinking" }>) => {
+			byStep.set(index, block);
+			byBlock.set(block, step);
+		};
+		const compatibleSummary = (block: Extract<OpenBlock, { kind: "thinking" }>, step: Snapshot) => {
+			const summary = stepText(step.summary);
+			return !block.block.thinking || !summary || block.block.thinking === summary;
+		};
+		// Pass 1a: exact signature match.
+		for (const [index, step] of entries) {
+			if (!step.signature) continue;
+			const indexed = this.blocks.get(index);
+			if (indexed?.kind === "thinking" && !byBlock.has(indexed) && indexed.block.thinkingSignature === step.signature) {
+				bind(index, step, indexed);
+				continue;
+			}
+			const found = thoughts.find(block => !byBlock.has(block) && block.block.thinkingSignature === step.signature);
+			if (found) bind(index, step, found);
+		}
+		// Pass 1b: unique exact non-empty summary match before any summary-less index match can steal it.
+		for (const [index, step] of entries) {
+			if (byStep.has(index)) continue;
+			const summary = stepText(step.summary);
+			if (!summary) continue;
+			const indexed = this.blocks.get(index);
+			if (indexed?.kind === "thinking" && !byBlock.has(indexed) && indexed.block.thinking === summary) {
+				bind(index, step, indexed);
+				continue;
+			}
+			const candidates = thoughts.filter(block => !byBlock.has(block) && block.block.thinking === summary);
+			const competingSteps = entries.filter(([i, s]) => !byStep.has(i) && stepText(s.summary) === summary);
+			if (candidates.length === 1 && competingSteps.length === 1) bind(index, step, candidates[0]);
+		}
+		// Pass 1c: exact index match when summaries do not conflict.
+		for (const [index, step] of entries) {
+			if (byStep.has(index)) continue;
+			const indexed = this.blocks.get(index);
+			if (indexed?.kind === "thinking" && !byBlock.has(indexed) && compatibleSummary(indexed, step)) {
+				bind(index, step, indexed);
+			}
+		}
+		// Pass 1d: remaining exact index match (e.g., non-strict completion snapshots with rewritten summary text).
+		for (const [index, step] of entries) {
+			if (byStep.has(index)) continue;
+			const indexed = this.blocks.get(index);
+			if (indexed?.kind === "thinking" && !byBlock.has(indexed)) bind(index, step, indexed);
+		}
+		// Pass 2: 1:1 non-conflicting fallback only.
+		const remSteps = entries.filter(([index]) => !byStep.has(index));
+		const remBlocks = thoughts.filter(block => !byBlock.has(block));
+		if (remSteps.length === 1 && remBlocks.length === 1 && compatibleSummary(remBlocks[0], remSteps[0][1])) {
+			bind(remSteps[0][0], remSteps[0][1], remBlocks[0]);
+		}
+		return { byStep, byBlock };
+	}
+
+	private planTextMatches(steps: Snapshot[]) {
+		const textBlocks = [...this.blocks.values()].filter((state): state is Extract<OpenBlock, { kind: "text" }> => state.kind === "text");
+		const entries = steps.map((step, index) => [index, step] as const).filter(([, step]) => step.type === "model_output");
+		const byStep = new Map<number, Extract<OpenBlock, { kind: "text" }>>();
+		const byBlock = new Map<Extract<OpenBlock, { kind: "text" }>, Snapshot>();
+		const bind = (index: number, step: Snapshot, block: Extract<OpenBlock, { kind: "text" }>) => {
+			byStep.set(index, block);
+			byBlock.set(block, step);
+		};
+		// Pass 1a: match already-populated text blocks by exact index + text, then by exact text.
+		for (const [index, step] of entries) {
+			const indexed = this.blocks.get(index);
+			if (indexed?.kind === "text" && indexed.block.text && !byBlock.has(indexed) && indexed.block.text === stepText(step.content)) {
+				bind(index, step, indexed);
+			}
+		}
+		for (const [index, step] of entries) {
+			if (byStep.has(index)) continue;
+			const text = stepText(step.content);
+			if (!text) continue;
+			const found = textBlocks.find(block => !byBlock.has(block) && block.block.text === text);
+			if (found) bind(index, step, found);
+		}
+		// Pass 1b: remaining already-populated text blocks at exact index.
+		for (const [index, step] of entries) {
+			if (byStep.has(index)) continue;
+			const indexed = this.blocks.get(index);
+			if (indexed?.kind === "text" && indexed.block.text && !byBlock.has(indexed)) bind(index, step, indexed);
+		}
+		// Pass 2: match open empty text blocks by exact index first, then remaining non-empty model_output steps.
+		for (const [index, step] of entries) {
+			if (byStep.has(index) || !stepText(step.content)) continue;
+			const indexed = this.blocks.get(index);
+			if (indexed?.kind === "text" && !indexed.closed && !indexed.block.text && !byBlock.has(indexed)) bind(index, step, indexed);
+		}
+		for (const [index, step] of entries) {
+			if (byStep.has(index) || !stepText(step.content)) continue;
+			const empty = textBlocks.find(block => !block.closed && !block.block.text && !byBlock.has(block));
+			if (empty) bind(index, step, empty);
+		}
+		return { byStep, byBlock };
+	}
+
+	private planToolMatches(steps: Snapshot[]) {
+		const tools = [...this.blocks.values()].filter((state): state is Extract<OpenBlock, { kind: "tool" }> => state.kind === "tool");
+		const entries = steps.map((step, index) => [index, step] as const).filter(([, step]) => step.type === "function_call");
+		const byStep = new Map<number, Extract<OpenBlock, { kind: "tool" }>>();
+		const byBlock = new Map<Extract<OpenBlock, { kind: "tool" }>, Snapshot>();
+		const bind = (index: number, step: Snapshot, block: Extract<OpenBlock, { kind: "tool" }>) => {
+			byStep.set(index, block);
+			byBlock.set(block, step);
+		};
+		// Pass 1a: exact index + exact wireId.
+		for (const [index, step] of entries) {
+			const indexed = this.blocks.get(index);
+			if (indexed?.kind === "tool" && !byBlock.has(indexed) && step.id && indexed.wireId === step.id) bind(index, step, indexed);
+		}
+		// Pass 1b: cross-index exact wireId / block.id.
+		for (const [index, step] of entries) {
+			if (byStep.has(index) || !step.id) continue;
+			const found = tools.find(tool => !byBlock.has(tool) && (tool.wireId === step.id || tool.block.id === step.id));
+			if (found) bind(index, step, found);
+		}
+		const argsCompatible = (tool: Extract<OpenBlock, { kind: "tool" }>, step: Snapshot) => {
+			const streamed = tool.args.text.trim();
+			if (!streamed) return true;
+			const stepObj = parseArgumentRecord(step.arguments);
+			if (!stepObj) return step.arguments === undefined;
+			if (Object.keys(stepObj).length === 0) return !tool.args.finish().argumentsError || "{}".startsWith(streamed);
+			const finished = tool.args.finish();
+			if (!finished.argumentsError) return canonicalJson(finished.arguments) === canonicalJson(stepObj);
+			const partialEntries = Object.entries(tool.block.arguments);
+			if (!partialEntries.length) return true;
+			return partialEntries.every(([key, value]) => {
+				if (!Object.hasOwn(stepObj, key)) return false;
+				const target = stepObj[key];
+				if (typeof value === "string" && typeof target === "string") return target.startsWith(value);
+				return canonicalJson(value) === canonicalJson(target);
+			});
+		};
+		const compatibleAnon = (tool: Extract<OpenBlock, { kind: "tool" }>, step: Snapshot) =>
+			(!tool.block.name || !step.name || tool.block.name === step.name) && argsCompatible(tool, step);
+		// Pass 2a: unique compatible match (including exact arguments matching across shifted indices).
+		let progressed = true;
+		while (progressed) {
+			progressed = false;
+			const remAnon = tools.filter(tool => !byBlock.has(tool) && !tool.wireId);
+			const remSteps = entries.filter(([index]) => !byStep.has(index));
+			if (!remAnon.length || !remSteps.length) break;
+			for (const tool of remAnon) {
+				if (byBlock.has(tool)) continue;
+				const compat = remSteps.filter(([index, step]) => !byStep.has(index) && compatibleAnon(tool, step));
+				if (compat.length !== 1) continue;
+				const [stepIndex, step] = compat[0];
+				const competing = remAnon.filter(other => !byBlock.has(other) && compatibleAnon(other, step));
+				if (competing.length === 1) {
+					bind(stepIndex, step, tool);
+					progressed = true;
+				}
+			}
+		}
+		// Pass 2b: exact index for remaining compatible anonymous placeholders.
+		for (const [index, step] of entries) {
+			if (byStep.has(index)) continue;
+			const indexed = this.blocks.get(index);
+			if (indexed?.kind === "tool" && !byBlock.has(indexed) && !indexed.wireId && compatibleAnon(indexed, step)) bind(index, step, indexed);
+		}
+		// Pass 2c: same-order fallback when equal counts remain and every pair is compatible.
+		const remAnon = tools.filter(tool => !byBlock.has(tool) && !tool.wireId);
+		const remSteps = entries.filter(([index]) => !byStep.has(index));
+		if (remAnon.length > 0 && remAnon.length === remSteps.length && remAnon.every((tool, i) => compatibleAnon(tool, remSteps[i][1]))) {
+			remAnon.forEach((tool, i) => bind(remSteps[i][0], remSteps[i][1], tool));
+		}
+		return { byStep, byBlock };
+	}
+
+	private completed(steps: Snapshot[]): HydrationSummary {
+		const summary: HydrationSummary = { recoveredArguments: 0, recoveredCalls: 0, recoveredSignatures: 0, recoveredText: 0 };
 		if (!this.blocks.size) {
 			steps.forEach((step, index) => {
 				const state = this.open(index, step);
-				if (state) this.close(state);
+				if (!state) return;
+				if (state.kind === "tool") summary.recoveredCalls++;
+				else if (state.kind === "text" && state.block.text) summary.recoveredText++;
+				else if (state.kind === "thinking" && state.block.thinkingSignature) summary.recoveredSignatures++;
+				// Under strict/background mode, leave incomplete blocks open so GET hydration can still run.
+				const keepOpen = this.strict && (
+					(state.kind === "tool" && (!state.wireId || !state.block.name || !this.hasCompleteArgs(state)))
+					|| (state.kind === "text" && !state.block.text)
+				);
+				if (!keepOpen) this.close(state);
 			});
-		} else {
-			// A step.stop can precede the only copy of the arguments. Keep that call open
-			// until its final snapshot so toolcall_end always carries executable arguments.
-			const byId = new Map([...this.blocks.values()].filter(state => state.kind === "tool").map(state => [state.block.id, state]));
-			steps.forEach((step, index) => {
-				const indexed = this.blocks.get(index);
-				if (step.type === "thought") {
-					if (indexed?.kind === "thinking" && !indexed.block.thinkingSignature && step.signature) {
-						indexed.block.thinkingSignature = step.signature;
+			return summary;
+		}
+		// A step.stop can precede the only copy of the arguments. Keep that call open
+		// until its final snapshot so toolcall_end always carries executable arguments.
+		const thoughtMatches = this.planThoughtMatches(steps);
+		const textMatches = this.planTextMatches(steps);
+		const toolMatches = this.planToolMatches(steps);
+		const hasAnyNonEmptyText = [...this.blocks.values()].some(state => state.kind === "text" && state.block.text.length > 0);
+		let nextFreeIndex = Math.max(-1, ...this.blocks.keys()) + 1;
+		const allocateSlot = (preferred: number) => {
+			const slot = this.blocks.has(preferred) ? nextFreeIndex++ : preferred;
+			if (slot >= nextFreeIndex) nextFreeIndex = slot + 1;
+			return slot;
+		};
+		steps.forEach((step, index) => {
+			if (step.type === "thought") {
+				const target = thoughtMatches.byStep.get(index);
+				if (target) {
+					if (!target.block.thinkingSignature && step.signature) {
+						target.block.thinkingSignature = step.signature;
+						summary.recoveredSignatures++;
+					}
+				} else if (step.signature) {
+					// Append missed thoughts at a new contentIndex so already-emitted event indices stay immutable.
+					const opened = this.open(allocateSlot(index), step);
+					if (opened?.kind === "thinking") summary.recoveredSignatures++;
+				}
+				return;
+			}
+			if (step.type === "model_output") {
+				if (!stepText(step.content)) return;
+				const target = textMatches.byStep.get(index);
+				if (target) {
+					if (!target.closed && !target.block.text) {
+						for (const part of step.content ?? []) if (part.type === "text") this.append(target, part.text);
+						if (target.block.text) summary.recoveredText++;
 					}
 					return;
 				}
-				if (step.type !== "function_call") return;
-				const state = indexed?.kind === "tool" && indexed.wireId === step.id ? indexed : byId.get(step.id ?? "") ?? indexed;
-				if (state?.kind === "tool") this.hydrateCall(state, step);
-			});
-		}
+				if (!hasAnyNonEmptyText) {
+					const opened = this.open(allocateSlot(index), step);
+					if (opened?.kind === "text" && opened.block.text) summary.recoveredText++;
+				}
+				return;
+			}
+			if (step.type !== "function_call") return;
+			const state = toolMatches.byStep.get(index);
+			if (state) {
+				const hadComplete = this.hasCompleteArgs(state);
+				const hadIdentity = Boolean(state.wireId && state.block.name);
+				this.hydrateCall(state, step);
+				if (!hadComplete && this.hasCompleteArgs(state)) summary.recoveredArguments++;
+				if (!hadIdentity && Boolean(state.wireId && state.block.name)) summary.recoveredCalls++;
+				return;
+			}
+			if (this.open(allocateSlot(index), step)) summary.recoveredCalls++;
+		});
+		return summary;
 	}
 
 	private status(status?: string, message?: string): void {
@@ -845,7 +1321,15 @@ class InteractionStream {
 			case "step.delta": if (validIndex && event.delta) this.delta(index, event.delta); break;
 			case "step.stop": {
 				const state = validIndex && this.blocks.get(index);
-				if (state && (state.kind !== "tool" || (state.wireId && state.block.name && (state.args.text || state.initial)))) this.close(state);
+				if (!state) break;
+				if (state.kind === "tool") {
+					const ready = state.wireId && state.block.name && (this.strict ? this.hasCompleteArgs(state) : Boolean(state.args.text || state.initial));
+					if (ready) this.close(state);
+				} else if (state.kind === "text") {
+					if (!this.strict || state.block.text) this.close(state);
+				} else {
+					this.close(state);
+				}
 				break;
 			}
 			case "interaction.status_update":
@@ -932,11 +1416,150 @@ function fallbackReason(error: unknown, output: AssistantMessage): "unsupported_
 const OFFICIAL_HOST = "generativelanguage.googleapis.com";
 // Consecutive re-attach attempts that deliver no new event before the turn fails.
 const MAX_RESUME_ATTEMPTS = 4;
+// Bounded attempts to fetch an authoritative stored snapshot via GET /interactions/{id}.
+const MAX_HYDRATE_ATTEMPTS = 4;
 
 function interactionUrl(base: URL, id: string, suffix = ""): URL {
 	const url = new URL(base);
 	url.pathname = `${base.pathname}/${encodeURIComponent(id)}${suffix}`;
 	return url;
+}
+
+function jsonHeaders(headers: Headers): Headers {
+	const next = new Headers(headers);
+	next.set("accept", "application/json");
+	next.delete("content-type");
+	return next;
+}
+
+function stepText(parts?: Subcontent[]): string {
+	return (parts ?? []).map(part => part.type === "text" ? part.text : "").join("");
+}
+
+function sameInputStep(sent: Record<string, unknown>, wire: Snapshot | undefined): boolean {
+	if (!wire || wire.type !== sent.type) return false;
+	switch (wire.type) {
+		case "user_input":
+		case "model_output": return stepText(wire.content) === stepText(Array.isArray(sent.content) ? sent.content as Subcontent[] : undefined);
+		case "function_call": return wire.id === sent.id;
+		case "function_result": return wire.call_id === sent.call_id;
+		case "thought": return wire.signature === sent.signature;
+		default: return true;
+	}
+}
+
+interface ExtractedOutputSteps {
+	steps: Snapshot[];
+	incompleteInputEcho: boolean;
+}
+
+/**
+ * `GET /interactions/{id}` stores the turn's input steps ahead of its generated output steps
+ * inside `steps`. Strip the sent input prefix so output steps align with SSE indices and
+ * historical `function_call` inputs can never be confused with this turn's tool calls.
+ */
+function outputStepsFromInteraction(steps: Snapshot[], sentInput: unknown): ExtractedOutputSteps {
+	const sent = Array.isArray(sentInput) ? sentInput.filter(isRecord)
+		: typeof sentInput === "string" && sentInput ? [{ type: "user_input", content: [{ type: "text", text: sentInput }] }] : [];
+	if (sent.length > 0) {
+		if (steps.length >= sent.length && sent.every((step, i) => sameInputStep(step, steps[i]))) {
+			return { steps: steps.slice(sent.length), incompleteInputEcho: false };
+		}
+		if (steps.length > 0 && steps.length < sent.length && steps.every((step, i) => sameInputStep(sent[i], step))) {
+			return { steps: [], incompleteInputEcho: true };
+		}
+	}
+	const sentCallIds = new Set(sent.filter(s => s.type === "function_call" && typeof s.id === "string").map(s => s.id as string));
+	let start = 0;
+	for (let i = 0; i < steps.length; i++) {
+		const step = steps[i];
+		if (step.type === "user_input" || step.type === "function_result"
+			|| (step.type === "function_call" && step.id && sentCallIds.has(step.id))) {
+			start = i + 1;
+		}
+	}
+	if (start > 0 && sent.length > 0) {
+		const lastSent = sent.at(-1)!;
+		if ((lastSent.type === "user_input" || lastSent.type === "function_result")
+			&& !sameInputStep(lastSent, steps[start - 1])) {
+			const sawLastSent = steps.slice(0, start).some(step => sameInputStep(lastSent, step));
+			if (!sawLastSent) return { steps: [], incompleteInputEcho: true };
+		}
+	}
+	return { steps: steps.slice(start), incompleteInputEcho: false };
+}
+
+/**
+ * Fetch the authoritative interaction record when a background SSE stream completes with
+ * missing tool arguments, missing tool calls, missing thought signatures, or empty output.
+ */
+async function hydrateInteraction(model: ChatModel, base: URL, headers: Headers, id: string, sentInput: unknown,
+	stream: InteractionStream, output: AssistantMessage, options: StreamOptions): Promise<void> {
+	let observerFailed = false;
+	const onResponse = options.onResponse;
+	const hydrateOptions: StreamOptions = { ...options, maxRetries: 0, ...(onResponse && { onResponse: async (...args: Parameters<typeof onResponse>) => {
+		try { await onResponse(...args); } catch (error) { observerFailed = true; throw error; }
+	} }) };
+	const url = interactionUrl(base, id);
+	const requestHeaders = jsonHeaders(headers);
+	for (let attempt = 1; ; attempt++) {
+		options.signal?.throwIfAborted();
+		let data: unknown;
+		try {
+			const response = await openResponse(model, url, requestHeaders, undefined, hydrateOptions);
+			data = JSON.parse(await readTextBody(response, options.signal));
+		} catch (error) {
+			options.signal?.throwIfAborted();
+			if (observerFailed) throw error;
+			const definitive = error instanceof InteractionError && error.status !== undefined && !shouldRetry(error.status, error.headers);
+			appendAssistantMessageDiagnostic(output, { type: "google_interaction_hydrate_failed", timestamp: Date.now(),
+				error: { message: errorText(error) }, details: { interactionId: id, attempt } });
+			if (definitive || attempt >= MAX_HYDRATE_ATTEMPTS) throw error;
+			const retryHeaders = error instanceof InteractionError ? error.headers : undefined;
+			const hasServerDelay = Boolean(retryHeaders?.get("retry-after-ms") || retryHeaders?.get("retry-after"));
+			const delay = retryDelay(retryHeaders, attempt - 1, options.maxRetryDelayMs ?? 60_000, errorText(error));
+			const waitMs = !hasServerDelay && options.maxRetryDelayMs && options.maxRetryDelayMs > 0 ? Math.min(delay, options.maxRetryDelayMs) : delay;
+			await sleep(waitMs, undefined, { signal: options.signal });
+			continue;
+		}
+		options.signal?.throwIfAborted();
+		if (!isRecord(data)) throw new Error(`Google interaction ${id} snapshot was not a JSON object`);
+		const status = typeof data.status === "string" ? data.status : undefined;
+		const rawSteps = (Array.isArray(data.steps) ? data.steps : Array.isArray(data.outputs) ? data.outputs : [])
+			.filter((step): step is Record<string, unknown> & { type: string } => isRecord(step) && typeof step.type === "string") as Snapshot[];
+		const extracted = outputStepsFromInteraction(rawSteps, sentInput);
+		const effectiveStatus = status ?? output.rawStopReason;
+		const pendingReason = status && !TERMINAL_STATUSES.has(status)
+			? `remained ${status} while hydrating snapshot`
+			: extracted.incompleteInputEcho ? "snapshot echoed incomplete input history"
+			: stream.snapshotReadinessError(extracted.steps, effectiveStatus);
+		if (pendingReason) {
+			if (attempt >= MAX_HYDRATE_ATTEMPTS) {
+				const error = new Error(`Google interaction ${id} ${pendingReason}`);
+				appendAssistantMessageDiagnostic(output, { type: "google_interaction_hydrate_failed", timestamp: Date.now(),
+					error: { message: error.message }, details: { interactionId: id, attempt } });
+				throw error;
+			}
+			const backoff = retryDelay(undefined, attempt - 1, 0, "");
+			const waitMs = options.maxRetryDelayMs && options.maxRetryDelayMs > 0 ? Math.min(backoff, options.maxRetryDelayMs) : backoff;
+			await sleep(waitMs, undefined, { signal: options.signal });
+			continue;
+		}
+		options.signal?.throwIfAborted();
+		const usage = isRecord(data.usage) ? data.usage as TokenUsage : undefined;
+		const errorMessage = isRecord(data.error) && typeof data.error.message === "string" ? data.error.message : undefined;
+		const summary = stream.hydrateSnapshot(extracted.steps, status, usage, errorMessage);
+		if (summary.recoveredArguments || summary.recoveredCalls || summary.recoveredSignatures || summary.recoveredText) {
+			appendAssistantMessageDiagnostic(output, { type: "google_interaction_hydrated", timestamp: Date.now(), details: {
+				interactionId: id, attempt,
+				...(summary.recoveredArguments && { recoveredArguments: summary.recoveredArguments }),
+				...(summary.recoveredCalls && { recoveredCalls: summary.recoveredCalls }),
+				...(summary.recoveredSignatures && { recoveredSignatures: summary.recoveredSignatures }),
+				...(summary.recoveredText && { recoveredText: summary.recoveredText }),
+			} });
+		}
+		return;
+	}
 }
 
 /** Ask Google to stop a background interaction this client no longer reads. Best effort. */
@@ -954,7 +1577,7 @@ function cancelInteraction(base: URL, id: string, headers: Headers, options: Str
  * replays only events after the cursor, so already-rendered content is not repeated.
  */
 async function readInteraction(model: ChatModel, base: URL, headers: Headers, first: Response, stream: InteractionStream,
-	output: AssistantMessage, background: boolean, options: StreamOptions): Promise<Exclude<AssistantMessage["stopReason"], "pending">> {
+	output: AssistantMessage, background: boolean, sentInput: unknown, options: StreamOptions): Promise<Exclude<AssistantMessage["stopReason"], "pending">> {
 	let response: Response | undefined = first, dropped: unknown, failures = 0;
 	// This loop is the only retry policy for re-attaching; it must see observer failures, whatever they throw.
 	let observerFailed = false;
@@ -966,7 +1589,8 @@ async function readInteraction(model: ChatModel, base: URL, headers: Headers, fi
 		const progress = stream.advances;
 		if (response) {
 			try {
-				return await stream.read(response, options);
+				await stream.read(response, options);
+				break;
 			} catch (error) {
 				if (!(error instanceof StreamDropped)) throw error;
 				dropped = error.reason;
@@ -1000,6 +1624,13 @@ async function readInteraction(model: ChatModel, base: URL, headers: Headers, fi
 			response = undefined;
 		}
 	}
+	if (background && output.responseId && stream.needsHydration) {
+		stream.hydrating = true;
+		await hydrateInteraction(model, base, headers, output.responseId, sentInput, stream, output, options);
+		stream.hydrating = false;
+	}
+	options.signal?.throwIfAborted();
+	return stream.finish();
 }
 
 function streamInteraction(model: ChatModel, context: TranscriptContext, options: RequestOptions,
@@ -1015,6 +1646,12 @@ function streamInteraction(model: ChatModel, context: TranscriptContext, options
 				message.content == null ? { ...message, content: [] } : message) }).messages;
 			const fullSteps = transcriptSteps(model, withoutInitialSystemMessage(messages));
 			const fields = requestFields(model, messages, options, simpleLevel);
+			const requiredToolParams = new Map<string, string[]>();
+			for (const tool of getCurrentTools(messages)) {
+				const required = isRecord(tool.parameters) && Array.isArray(tool.parameters.required)
+					? tool.parameters.required.filter((key): key is string => typeof key === "string") : [];
+				if (required.length) requiredToolParams.set(tool.name, required);
+			}
 			const lifecycle = { started: false };
 			let session = beginContinuation(model, fullSteps, options);
 			let previous = session?.previous;
@@ -1048,16 +1685,17 @@ function streamInteraction(model: ChatModel, context: TranscriptContext, options
 					}
 					const background = isRecord(payload) && payload.background === true;
 					const continued = isRecord(payload) && Boolean(payload.previous_interaction_id);
+					const sentInput = isRecord(payload) ? payload.input : undefined;
 					let reader: InteractionStream | undefined;
 					try {
 						const response = await openResponse(model, url, headers, payload, options, !background);
-						reader = new InteractionStream(model, events, output, lifecycle, background);
-						stopReason = await readInteraction(model, url, headers, response, reader, output, background, options);
+						reader = new InteractionStream(model, events, output, lifecycle, background, requiredToolParams);
+						stopReason = await readInteraction(model, url, headers, response, reader, output, background, sentInput, options);
 					} catch (error) {
 						// Unless Google reported an outcome, the interaction is still running and billing.
 						if (background && output.responseId && reader && !reader.settled) cancelInteraction(url, output.responseId, headers, options);
-						if (continued && (reader?.rejectedContinuation || fallbackReason(error, output))) claimed = undefined;
-						if (!previous || output.content.length || options.signal?.aborted || !continued || !isRecord(payload)) throw error;
+						if (continued && !reader?.hydrating && (reader?.rejectedContinuation || fallbackReason(error, output))) claimed = undefined;
+						if (!previous || output.content.length || options.signal?.aborted || !continued || reader?.hydrating || !isRecord(payload)) throw error;
 						const reason = fallbackReason(error, output);
 						if (!reason) throw error;
 						appendAssistantMessageDiagnostic(output, { type: "google_interaction_fallback", timestamp: Date.now(),
