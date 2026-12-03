@@ -196,3 +196,22 @@ jobs:
             LICENSE
             NOTICE
             THIRD-PARTY-NOTICES.txt
+
+  publish-npm:
+    needs: [publish]
+    permissions:
+      contents: read
+      id-token: write
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+
+      - name: Publish to npm via Trusted Publishing (OIDC)
+        run: |
+          node -v
+          npm -v
+          npm publish --provenance --access public
