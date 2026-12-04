@@ -37,6 +37,7 @@ export function resolveBinaryPath(): string {
 const DEFAULT_WAIT_MS = 10_000;
 export const MAX_WAIT_MS = 300_000;
 const DEFAULT_COLLECT_MS = 30_000;
+const LIVE_HEARTBEAT_MS = 500;
 const MAX_SESSIONS = 64;
 
 function validateUnicode(text: string, field: string): void {
@@ -187,7 +188,9 @@ export class TerminalRuntime {
     // WSL ps sees one row on pipe stdio. Supply height only, keeping command widths unbounded.
     this.child = spawn(binary, [shell, this.outputDirectory], {
       stdio: "pipe", windowsHide: true,
-      env: { ...process.env, LINES: "30", ...(WINDOWS ? {
+      env: { ...process.env, LINES: "30",
+        PYTHONUNBUFFERED: process.env.PYTHONUNBUFFERED ?? "1",
+        ...(WINDOWS ? {
         WSLENV: [process.env.WSLENV, "LINES/u"].filter(Boolean).join(":"),
         // Python 3.13's Windows pyrepl loses non-BMP input. Limit this workaround
         // to terminal children and respect an explicitly selected REPL.
@@ -324,9 +327,13 @@ export class TerminalRuntime {
     const deadline = performance.now() + yieldMs;
     let quietDeadline: number | undefined;
     let pendingStdinBytes = 0;
-    let lastUpdate = -Infinity;
+    let lastOutputUpdate = -Infinity;
+    let lastHeartbeat = performance.now();
     let updatePending = false;
     let logAvailable = false;
+    const nextUpdateDeadline = () => (!update || yieldMs <= 0
+      ? Infinity
+      : updatePending ? lastOutputUpdate + 100 : Math.max(lastOutputUpdate, lastHeartbeat) + LIVE_HEARTBEAT_MS);
     const result = ({ exitCode, cancelled, final = true }: { exitCode?: number; cancelled?: boolean; final?: boolean } = {}): TerminalOutput => {
       // A cancelled codemode wait may have already drained the native buffer.
       // Retain that session's log on final return, without letting transient streaming updates pin logs for short commands.
@@ -356,8 +363,15 @@ export class TerminalRuntime {
       if (this.sessions.get(session.id) !== session) return this.completedResult(session.id, started);
       // Subscribe before polling so an output notification cannot be lost
       // between draining the native buffer and starting the wait.
-      const waitUntil = Math.min(deadline, session.exitDeadline ?? Infinity, quietDeadline ?? Infinity, update && updatePending ? lastUpdate + 100 : Infinity);
-      const wait = this.wait(session, waitUntil - performance.now(), signal);
+      const before = performance.now();
+      const rawUpdateAt = nextUpdateDeadline();
+      const waitUntil = Math.min(
+        deadline,
+        session.exitDeadline ?? Infinity,
+        quietDeadline ?? Infinity,
+        rawUpdateAt <= before ? before + (updatePending ? 100 : LIVE_HEARTBEAT_MS) : rawUpdateAt,
+      );
+      const wait = this.wait(session, waitUntil - before, signal);
       try {
         const poll = await this.request<Poll>({ op: "poll", session_id: session.id });
         const inputDrained = pendingStdinBytes > 0 && !poll.pending_stdin_bytes;
@@ -393,14 +407,19 @@ export class TerminalRuntime {
         if (pendingStdinBytes > 0) quietDeadline = undefined;
         else if (settleOutput && (poll.original_bytes > 0 || inputDrained) && output.text.trim()) quietDeadline = now + 100;
         updatePending ||= poll.original_bytes > 0;
-        if (update && updatePending && now - lastUpdate >= 100) {
-          lastUpdate = now;
-          updatePending = false;
-          update(result({ final: false }));
+        if (update) {
+          if (updatePending && now - lastOutputUpdate >= 100) {
+            lastOutputUpdate = lastHeartbeat = now;
+            updatePending = false;
+            update(result({ final: false }));
+          } else if (!updatePending && yieldMs > 0 && now < deadline && now - Math.max(lastOutputUpdate, lastHeartbeat) >= LIVE_HEARTBEAT_MS) {
+            lastHeartbeat = now;
+            update(result({ final: false }));
+          }
         }
         if (now >= deadline || now >= (quietDeadline ?? Infinity) || session.pendingInterrupts > 0 || (polling && session.pendingInputs > 0) || signal?.aborted) return result({ cancelled: signal?.aborted });
         // Re-arm when the poll introduces an earlier exit, quiet or update deadline.
-        if (waitUntil > Math.min(session.exitDeadline ?? Infinity, quietDeadline ?? Infinity, update && updatePending ? lastUpdate + 100 : Infinity)) continue;
+        if (waitUntil > Math.min(session.exitDeadline ?? Infinity, quietDeadline ?? Infinity, nextUpdateDeadline())) continue;
         await wait.promise;
       } finally { wait.stop(); }
     }
@@ -484,6 +503,15 @@ export class TerminalRuntime {
             if (interruptSent && !session.tty) session.terminationReason = "ctrl_c";
           }
           const yieldMs = Math.min(MAX_WAIT_MS, Math.max(0, options.yield_time_ms ?? (chars ? 250 : session.tty ? 1000 : DEFAULT_COLLECT_MS)));
+          if (yieldMs > 0) {
+            options.update?.({
+              wall_time_seconds: Math.round((performance.now() - started) / 100) / 10,
+              output: "",
+              session_id: session.id,
+              original_token_count: 0,
+              ...(interruptSent ? { interrupt_sent: true } : {}),
+            });
+          }
           return await this.collect(session, started, yieldMs, options.max_output_tokens, options.signal, { settleOutput: session.tty && options.yield_time_ms === undefined, polling: !chars, interruptSent, update: options.update });
         } finally { session.busy = false; session.lastUsed = performance.now(); }
       });

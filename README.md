@@ -53,7 +53,7 @@ pi install npm:pi-prime
 Or pin a GitHub release tag:
 
 ```bash
-pi install git:github.com/l1ngzi/pi-prime@v0.1.15
+pi install git:github.com/l1ngzi/pi-prime@v0.1.16
 ```
 
 Try once without modifying settings:

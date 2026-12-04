@@ -496,8 +496,10 @@ function propertyLines(
   format: Format | undefined,
   out: boolean,
   culture?: ShellCulture,
+  outWidth?: number,
 ): string[] | undefined {
-  const width = out ? 120 : 119; // Redirected ConsoleHost reserves its final screen cell.
+  if (outWidth !== undefined && (list || outWidth < 16)) return undefined;
+  const width = outWidth ?? (out ? 120 : 119); // Redirected ConsoleHost reserves its final screen cell.
   if (list) {
     const lines: string[] = [];
     for (const [index, row] of rows.entries()) {
@@ -612,8 +614,10 @@ function entryLines(
   format: Format | undefined,
   out: boolean,
   culture?: ShellCulture,
-): string[] {
-  const width = out ? 120 : 119;
+  outWidth?: number,
+): string[] | undefined {
+  if (outWidth !== undefined && outWidth < 51) return undefined;
+  const width = outWidth ?? (out ? 120 : 119);
   const locale = new Intl.Locale(culture?.uiLocale ?? defaultLocale);
   const title =
     directoryLabels[locale.baseName] ??
@@ -630,7 +634,9 @@ function entryLines(
   for (let start = 0; start < rows.length; ) {
     const parent = rows[start].parent;
     if (start) lines.push("");
-    lines.push(...wrap("    " + title + parent, out ? Infinity : width), "");
+    const heading = "    " + title + parent;
+    if (outWidth !== undefined && cells(heading) >= outWidth) return undefined;
+    lines.push(...wrap(heading, out ? Infinity : width), "");
     const data: string[][] = [];
     do {
       const r = rows[start++];
@@ -659,9 +665,17 @@ export function renderFastObjects(
 ): string | undefined {
   let format: Format | undefined;
   let outStrings = 0;
+  let outWidth: number | undefined;
   for (const s of stages) {
-    if (s.op === "out") outStrings += Number(s.string);
-    else if (s.op === "format" && !format && !outStrings && !(s.list && (s.auto || s.hide || s.wrap)))
+    if (s.op === "out") {
+      if (s.string) {
+        if (s.width !== undefined) {
+          if (outStrings > 0) return undefined;
+          outWidth = s.width;
+        }
+        outStrings++;
+      }
+    } else if (s.op === "format" && !format && !outStrings && !(s.list && (s.auto || s.hide || s.wrap)))
       format = s;
     else return undefined;
   }
@@ -686,14 +700,14 @@ export function renderFastObjects(
       if (!obj) return undefined;
       objects.push(obj);
     }
-    lines = propertyLines(objects, format.list, format, out, culture);
+    lines = propertyLines(objects, format.list, format, out, culture, outWidth);
   } else if (rows.every((r) => r.kind === "object")) {
-    lines = propertyLines(rows, format?.list ?? Object.keys(rows[0].props).length > 4, format, out, culture);
+    lines = propertyLines(rows, format?.list ?? Object.keys(rows[0].props).length > 4, format, out, culture, outWidth);
   } else if (rows.every((r) => r.kind === "measure")) {
     const objects = rows.map(
       (r): ObjectRow => ({ kind: "object", props: measureProps(r), doubles: r.fields }),
     );
-    lines = propertyLines(objects, format?.list ?? !rows[0].line, format, out, culture);
+    lines = propertyLines(objects, format?.list ?? !rows[0].line, format, out, culture, outWidth);
   } else if (rows.every((r) => r.kind === "group")) {
     if (format?.list) {
       const objects = rows.map(
@@ -702,8 +716,9 @@ export function renderFastObjects(
           props: { Name: r.name, Count: r.count, Values: "{" + (r.value === null ? "$null" : r.name) + "}" },
         }),
       );
-      lines = propertyLines(objects, true, format, out, culture);
+      lines = propertyLines(objects, true, format, out, culture, outWidth);
     } else {
+      if (outWidth !== undefined && outWidth < 31) return undefined;
       const cols = [
         { label: "Count", right: true, width: format?.auto ? undefined : 5 },
         { label: "Name", right: false, width: format?.auto ? undefined : 25 },
@@ -711,20 +726,23 @@ export function renderFastObjects(
       lines = tableLines(
         cols,
         rows.map((r) => [String(r.count), r.name]),
-        out ? 120 : 119,
+        outWidth ?? (out ? 120 : 119),
         format?.hide,
         Boolean(format?.wrap),
       );
     }
   } else if (rows.every((r) => r.kind === "match") && !format) {
+    if (outWidth !== undefined && rows.some((r) => matchLines(r, cwd).some((s) => cells(s) >= outWidth!)))
+      return undefined;
     lines = rows.flatMap((r) => matchLines(r, cwd).flatMap((s) => wrap(s, out ? Infinity : 119)));
   } else if (rows.every((r) => r.kind === "entry") && !format?.list) {
     // The Unix filesystem view has different columns (UnixMode, User, Group and Size).
     if (process.platform !== "win32" && rows[0].attributes === undefined) return undefined;
-    lines = entryLines(rows, format, out, culture);
+    lines = entryLines(rows, format, out, culture, outWidth);
   } else if (rows.every((r) => r.kind === "text") && !format) {
     const rendered = rows.map((r) => valueText(r.value, r.double ?? false, false, culture));
     if (rendered.some((s) => s === undefined)) return undefined;
+    if (outWidth !== undefined && rendered.some((s) => cells(s!) > outWidth!)) return undefined;
     return rendered.map((s) => s! + EOL).join("") + suffix;
   } else return undefined;
   if (!lines) return undefined;
@@ -931,7 +949,9 @@ export async function renderObjects(
         }
         break;
       case "out":
-        cmd += s.string ? " | Out-String" : " | Write-Output";
+        cmd += s.string
+          ? " | Out-String" + (s.width !== undefined ? " -Width " + s.width : "")
+          : " | Write-Output";
         break;
       default:
         supported(false);

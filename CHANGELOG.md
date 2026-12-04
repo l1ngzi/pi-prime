@@ -1,5 +1,18 @@
 # Changelog
 
+## [0.1.16] - 2026-12-05
+
+- **Fast ordered Windows traversal & `$MFT` early-stop (`fs/tree.rs`, `fs/ntfs_mft.rs`, `fs/platform.rs`, `fs-types.ts`)**:
+  - Added `walk_windows_ordered` for `powershell_order` tree queries using relative `NtOpenFile` handles, streaming directory scans with atomic per-directory commits, filter-before-sort (avoiding `ps_sort_key` ICU calls for non-matching or singleton entries), exact GCI-order inline early-stop (`early_stop: true` for `Select-Object -First N`), and parallel branch-and-bound pruning under `-ErrorAction SilentlyContinue`, marking `early_stopped: true` on `TreeQueryResult` whenever traversal stops before scanning the full tree.
+  - Added an equivalent single-threaded (caller-ACL-preserving) filter-before-sort and exact early-stop DFS branch to `$MFT` `query_tree`, wired cancellation checks across sorting, committing, and subdir-push loops, and restricted `Query::finish` to `#[cfg(test)]` so all production paths propagate caller `cancel` flags through `finish_with_cancel`.
+- **Expanded PowerShell fast-path syntax & strict `.NET` parity guards (`shell-lexer.ts`, `shell-plan.ts`, `shell-predicates.ts`, `shell-stages.ts`, `shell-render.ts`, `fast-path.ts`)**:
+  - Added support for multiline pipeline/scriptblock continuations, token-boundary PowerShell backtick continuations (`` `\r?\n ``), full PowerShell 7 cmdlet parameter prefix and alias disambiguation (`resolvePsParam`), `Where-Object` `-FilterScript`/`-Property`/`-Value`, `BaseName` predicate pushdown, `Out-String -Width N` (deferring narrow tables and wrapped headings/matches cleanly), and lazy multi-target `-First N` budgets.
+  - Hardened fail-closed `.NET` parity across Rust and TypeScript: preserved UTF-8 regex compilation for `.`, `.*`, and `[^...]` while deferring `İ`/`ſ`/`K` case-folding, non-BMP surrogates, `\r`/`U+2028`/`U+2029` line terminators, `.NET` character-class subtraction (`[a-z-[aeiou]]`), Rust class set operators (`&&`/`--`/`~~`), nested/possessive quantifiers (`a++`), non-standard ASCII case locales (`tr`/`az`/`cu`/`POSIX`), non-ASCII `-eq`/`-like` candidates (such as soft hyphen `U+00AD`), `globset` `**/`, Win32 DOS `-Filter` quirks (`*.*`, `?`, trailing `.`), unquoted switches/Unicode dashes/`-?`, and unquoted numeric literals in string comparisons.
+- **Live terminal / PTY display feedback (`terminal/runtime.ts`, `terminal/render.ts`)**:
+  - Added 500 ms live heartbeat updates during quiet `exec_command` and `write_stdin` waits (plus immediate initial live cards on `write_stdin` when `yieldMs > 0`), keeping zero-yield and fast-path overhead unchanged without pinning temporary logs.
+  - Defaulted `PYTHONUNBUFFERED=1` for managed terminal children (honoring explicit overrides) so piped Python scripts stream progress immediately instead of block-buffering stdout.
+  - Upgraded live TUI terminal cards with an animated 4-frame spinner (`◐ ◓ ◑ ◒`), explicit wait-budget progress (`elapsed / budget`), a `waiting for output…` hint (ignoring invisible ConPTY setup escape sequences), live token counts, and per-line trailing-space trimming in `styleOutput` so ConPTY 120-column padded rows do not wrap into blank lines in narrow panes.
+
 ## [0.1.15] - 2026-12-04
 
 - **Cross-model Google Interactions continuations (`google-interactions-api.ts`)**:

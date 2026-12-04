@@ -5,7 +5,11 @@ import {
   expandPsHome,
   numberArg,
   type Platform,
+  PS_COMMON_ALIASES,
+  PS_COMMON_PARAMS,
+  type PsParamSpec,
   psSwitchValue,
+  resolvePsParam,
   splitPsParam,
   supported,
   tokenize,
@@ -62,7 +66,7 @@ export type Stage =
   | { op: "rollup"; spec: Rollup }
   | { op: "sls"; search: Search }
   | { op: "format"; list: boolean; hide: boolean; auto: boolean; wrap?: boolean; force?: boolean; columns: Column[] }
-  | { op: "out"; string: boolean }
+  | { op: "out"; string: boolean; width?: number }
   | { op: "wc" }
   | { op: "linegrep"; pattern: string; insensitive: boolean; invert: boolean; literal: boolean };
 const fields =
@@ -344,14 +348,118 @@ export function selectString(raw: string[], p: Platform, inPipe: boolean): Searc
     ...(pathMode === "literal" ? { literal: true } : {}),
   };
 }
+const SELECT_PARAMS: PsParamSpec = {
+  all: [
+    ...PS_COMMON_PARAMS,
+    "caseinsensitive",
+    "excludeproperty",
+    "expandproperty",
+    "first",
+    "index",
+    "inputobject",
+    "last",
+    "property",
+    "skip",
+    "skipindex",
+    "skiplast",
+    "unique",
+    "wait",
+  ],
+  aliases: PS_COMMON_ALIASES,
+};
+const SORT_PARAMS: PsParamSpec = {
+  all: [
+    ...PS_COMMON_PARAMS,
+    "bottom",
+    "casesensitive",
+    "culture",
+    "descending",
+    "inputobject",
+    "property",
+    "stable",
+    "top",
+    "unique",
+  ],
+  aliases: PS_COMMON_ALIASES,
+};
+const MEASURE_PARAMS: PsParamSpec = {
+  all: [
+    ...PS_COMMON_PARAMS,
+    "allstats",
+    "average",
+    "character",
+    "ignorewhitespace",
+    "inputobject",
+    "line",
+    "maximum",
+    "minimum",
+    "property",
+    "standarddeviation",
+    "sum",
+    "word",
+  ],
+  aliases: PS_COMMON_ALIASES,
+};
+const GROUP_PARAMS: PsParamSpec = {
+  all: [
+    ...PS_COMMON_PARAMS,
+    "ashashtable",
+    "asstring",
+    "casesensitive",
+    "culture",
+    "inputobject",
+    "noelement",
+    "property",
+  ],
+  aliases: { ...PS_COMMON_ALIASES, aht: "ashashtable" },
+};
+const FT_PARAMS: PsParamSpec = {
+  all: [
+    ...PS_COMMON_PARAMS,
+    "autosize",
+    "displayerror",
+    "expand",
+    "force",
+    "groupby",
+    "hidetableheaders",
+    "inputobject",
+    "property",
+    "repeatheader",
+    "showerror",
+    "view",
+    "wrap",
+  ],
+  aliases: PS_COMMON_ALIASES,
+};
+const FL_PARAMS: PsParamSpec = {
+  all: [
+    ...PS_COMMON_PARAMS,
+    "displayerror",
+    "expand",
+    "force",
+    "groupby",
+    "inputobject",
+    "property",
+    "showerror",
+    "view",
+  ],
+  aliases: PS_COMMON_ALIASES,
+};
+const OUT_STRING_PARAMS: PsParamSpec = {
+  all: [...PS_COMMON_PARAMS, "inputobject", "nonewline", "stream", "width"],
+  aliases: PS_COMMON_ALIASES,
+};
 export function parseStage(words: string[], p: Platform, ps: boolean, projected: string[] = []): Stage {
   const cmd = words[0].toLowerCase(),
     a = words.slice(1),
     literal = (i: number) => word(a[i], p);
   if (!["grep", "head", "tail", "wc", "select-string", "sls"].includes(cmd) && (ps || cmd.includes("-"))) {
+    let seenEa = false;
     for (let i = a.length - 1; i >= 0; i--) {
       const param = splitPsParam(a[i]);
-      if (param.name === "-ea" || param.name === "-erroraction") {
+      if (/^-(?:ea|errora(?:c(?:t(?:i(?:o(?:n)?)?)?)?)?)$/.test(param.name)) {
+        supported(!seenEa);
+        seenEa = true;
         if (param.value !== undefined) {
           supported(/^(?:silentlycontinue|ignore|0)$/i.test(word(param.value, p)));
           a.splice(i, 1);
@@ -438,25 +546,26 @@ export function parseStage(words: string[], p: Platform, ps: boolean, projected:
     };
     for (let i = 0; i < a.length; i++) {
       const param = splitPsParam(a[i]);
+      const name = resolvePsParam(param.name, SORT_PARAMS);
       const val = () => (param.value !== undefined ? word(param.value, p) : literal(++i));
-      if (param.name === "-descending" || param.name === "-desc") {
+      if (name === "-descending") {
         mark("desc");
         desc = psSwitchValue(param.value);
-      } else if (param.name === "-unique") {
+      } else if (name === "-unique") {
         mark("unique");
         unique = psSwitchValue(param.value);
-      } else if (param.name === "-casesensitive") {
+      } else if (name === "-casesensitive") {
         mark("cs");
         caseSensitive = psSwitchValue(param.value);
-      } else if (param.name === "-top") {
+      } else if (name === "-top") {
         mark("top");
         top = numberArg(val());
         supported(top >= 1 && top <= 2_147_483_647);
-      } else if (param.name === "-bottom") {
+      } else if (name === "-bottom") {
         mark("bottom");
         bottom = numberArg(val());
         supported(bottom >= 1 && bottom <= 2_147_483_647);
-      } else if (param.name === "-property") {
+      } else if (name === "-property") {
         mark("property");
         const col = collectCommaTokens(a, param.value !== undefined ? i : ++i, p, param.value);
         i = col.end;
@@ -488,25 +597,26 @@ export function parseStage(words: string[], p: Platform, ps: boolean, projected:
     let colTokens: string[] | undefined;
     for (let i = 0; i < a.length; i++) {
       const param = splitPsParam(a[i]);
+      const name = resolvePsParam(param.name, SELECT_PARAMS);
       const val = () => (param.value !== undefined ? word(param.value, p) : literal(++i));
-      if (param.name === "-first" || param.name === "-last" || param.name === "-skip") {
-        const k = param.name.slice(1) as "first" | "last" | "skip";
+      if (name === "-first" || name === "-last" || name === "-skip") {
+        const k = name.slice(1) as "first" | "last" | "skip";
         mark(k);
         const n = numberArg(val());
         supported(n <= 2_147_483_647);
         stage[k] = n;
-      } else if (param.name === "-skiplast") {
+      } else if (name === "-skiplast") {
         mark("skipLast");
         const n = numberArg(val());
         supported(n <= 2_147_483_647);
         stage.skipLast = n;
-      } else if (param.name === "-unique") {
+      } else if (name === "-unique") {
         mark("unique");
         if (psSwitchValue(param.value)) stage.unique = true;
-      } else if (param.name === "-expandproperty") {
+      } else if (name === "-expandproperty") {
         mark("expand");
         stage.expand = property(val(), projected);
-      } else if (param.name === "-property") {
+      } else if (name === "-property") {
         mark("property");
         const col = collectPropertyTokens(a, param.value !== undefined ? i : ++i, param.value);
         i = col.end;
@@ -535,7 +645,7 @@ export function parseStage(words: string[], p: Platform, ps: boolean, projected:
     };
     for (let i = 0; i < a.length; i++) {
       const param = splitPsParam(a[i]);
-      const v = param.name;
+      const v = resolvePsParam(param.name, MEASURE_PARAMS);
       if (v === "-line") {
         mark("line");
         // Explicitly passing -Line:$false still selects TextMeasureInfo in PowerShell; defer to pwsh.
@@ -544,13 +654,13 @@ export function parseStage(words: string[], p: Platform, ps: boolean, projected:
       } else if (v === "-sum") {
         mark("sum");
         if (psSwitchValue(param.value)) stats.push("Sum");
-      } else if (/^-max(?:i(?:m(?:u(?:m)?)?)?)?$/.test(v)) {
+      } else if (v === "-maximum") {
         mark("max");
         if (psSwitchValue(param.value)) stats.push("Maximum");
-      } else if (/^-min(?:i(?:m(?:u(?:m)?)?)?)?$/.test(v)) {
+      } else if (v === "-minimum") {
         mark("min");
         if (psSwitchValue(param.value)) stats.push("Minimum");
-      } else if (/^-av(?:e(?:r(?:a(?:g(?:e)?)?)?)?)?$/.test(v)) {
+      } else if (v === "-average") {
         mark("avg");
         if (psSwitchValue(param.value)) stats.push("Average");
       } else if (v === "-property") {
@@ -575,10 +685,11 @@ export function parseStage(words: string[], p: Platform, ps: boolean, projected:
     };
     for (let i = 0; i < a.length; i++) {
       const param = splitPsParam(a[i]);
-      if (param.name === "-noelement") {
+      const name = resolvePsParam(param.name, GROUP_PARAMS);
+      if (name === "-noelement") {
         mark("noelement");
         noElement = psSwitchValue(param.value);
-      } else if (param.name === "-property") {
+      } else if (name === "-property") {
         mark("property");
         field = property(param.value !== undefined ? word(param.value, p) : literal(++i), projected);
       } else {
@@ -608,24 +719,26 @@ export function parseStage(words: string[], p: Platform, ps: boolean, projected:
       supported(!seen.has(k));
       seen.add(k);
     };
+    const spec = list ? FL_PARAMS : FT_PARAMS;
     for (let i = 0; i < a.length; i++) {
       const param = splitPsParam(a[i]);
-      if (param.name === "-autosize") {
+      const name = resolvePsParam(param.name, spec);
+      if (name === "-autosize") {
         supported(!list);
         mark("auto");
         auto = psSwitchValue(param.value);
-      } else if (param.name === "-hidetableheaders") {
+      } else if (name === "-hidetableheaders") {
         supported(!list);
         mark("hide");
         hide = psSwitchValue(param.value);
-      } else if (param.name === "-wrap") {
+      } else if (name === "-wrap") {
         supported(!list);
         mark("wrap");
         wrap = psSwitchValue(param.value);
-      } else if (param.name === "-force") {
+      } else if (name === "-force") {
         mark("force");
         force = psSwitchValue(param.value);
-      } else if (param.name === "-property") {
+      } else if (name === "-property") {
         mark("property");
         const col = collectPropertyTokens(a, param.value !== undefined ? i : ++i, param.value);
         i = col.end;
@@ -649,6 +762,22 @@ export function parseStage(words: string[], p: Platform, ps: boolean, projected:
     if (force) stage.force = true;
     return stage;
   }
-  supported(["out-string", "write-output"].includes(cmd) && !a.length);
-  return { op: "out", string: cmd === "out-string" };
+  if (cmd === "out-string") {
+    let width: number | undefined;
+    const seen = new Set<string>();
+    for (let i = 0; i < a.length; i++) {
+      const param = splitPsParam(a[i]);
+      const name = resolvePsParam(param.name, OUT_STRING_PARAMS);
+      if (name === "-width") {
+        supported(!seen.has("width"));
+        seen.add("width");
+        const n = numberArg(param.value !== undefined ? word(param.value, p) : literal(++i));
+        supported(n >= 2 && n <= 2_147_483_647);
+        width = n;
+      } else supported(false);
+    }
+    return width !== undefined ? { op: "out", string: true, width } : { op: "out", string: true };
+  }
+  supported(cmd === "write-output" && !a.length);
+  return { op: "out", string: false };
 }

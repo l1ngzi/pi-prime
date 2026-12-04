@@ -58,6 +58,8 @@ pub enum Predicate {
         field: String,
         filter: GlobFilter,
         regex: bool,
+        #[serde(default)]
+        exact: Option<String>,
     },
     Range {
         field: String,
@@ -114,6 +116,8 @@ pub struct TreeQueryOptions {
     pub path_prefix: Option<String>,
     pub reject_links: bool,
     #[serde(default)]
+    pub early_stop: bool,
+    #[serde(default)]
     pub spill: Option<SpillOptions>,
 }
 impl Default for TreeQueryOptions {
@@ -156,6 +160,7 @@ impl Default for TreeQueryOptions {
             ignore_errors: false,
             path_prefix: None,
             reject_links: false,
+            early_stop: false,
             spill: None,
         }
     }
@@ -197,27 +202,219 @@ pub struct TreeQueryResult {
     pub measure: Option<MeasureStats>,
     pub groups: Vec<GroupRow>,
     pub truncated: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub early_stopped: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub spill: Option<SpillResult>,
+}
+
+fn is_ps_regex_portable(pat: &str) -> bool {
+    if !pat.is_ascii() {
+        return false;
+    }
+    let bytes = pat.as_bytes();
+    let mut i = 0;
+    let mut class_start: Option<usize> = None;
+    let mut can_quantify = false;
+    let mut prev_quant: u8 = 0; // 0 = none, 1 = greedy (*,+,?,{m,n}), 2 = lazy (*?,+?,??,{m,n}?)
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'\\' {
+            i += 1;
+            let Some(&next) = bytes.get(i) else {
+                return false;
+            };
+            if !matches!(
+                next,
+                b'.' | b'*'
+                    | b'+'
+                    | b'?'
+                    | b'^'
+                    | b'$'
+                    | b'{'
+                    | b'}'
+                    | b'('
+                    | b')'
+                    | b'|'
+                    | b'['
+                    | b']'
+                    | b'\\'
+                    | b'/'
+                    | b'-'
+            ) {
+                return false;
+            }
+            if class_start.is_none() {
+                can_quantify = true;
+                prev_quant = 0;
+            }
+            i += 1;
+            continue;
+        }
+        if let Some(start) = class_start {
+            if b == b']' {
+                if i == start {
+                    return false;
+                }
+                class_start = None;
+                can_quantify = true;
+                prev_quant = 0;
+                i += 1;
+                continue;
+            }
+            if b == b'[' {
+                return false;
+            }
+            if matches!(b, b'&' | b'-' | b'~') && bytes.get(i + 1) == Some(&b) {
+                return false;
+            }
+        } else {
+            if b == b'(' && bytes.get(i + 1) == Some(&b'?') {
+                return false;
+            }
+            if b == b'[' {
+                let mut start = i + 1;
+                if bytes.get(start) == Some(&b'^') {
+                    start += 1;
+                }
+                class_start = Some(start);
+                can_quantify = false;
+                prev_quant = 0;
+            } else if matches!(b, b'*' | b'+') {
+                if !can_quantify || prev_quant != 0 {
+                    return false;
+                }
+                prev_quant = 1;
+            } else if b == b'?' {
+                if !can_quantify || prev_quant == 2 {
+                    return false;
+                }
+                prev_quant = if prev_quant == 1 { 2 } else { 1 };
+            } else if b == b'{' {
+                if !can_quantify || prev_quant != 0 {
+                    return false;
+                }
+                let mut j = i + 1;
+                let d1_start = j;
+                while bytes.get(j).is_some_and(u8::is_ascii_digit) {
+                    j += 1;
+                }
+                if j == d1_start {
+                    return false;
+                }
+                if bytes.get(j) == Some(&b',') {
+                    j += 1;
+                    while bytes.get(j).is_some_and(u8::is_ascii_digit) {
+                        j += 1;
+                    }
+                }
+                if bytes.get(j) != Some(&b'}') {
+                    return false;
+                }
+                i = j + 1;
+                prev_quant = 1;
+                continue;
+            } else if matches!(b, b'(' | b'|' | b'^' | b'$') {
+                can_quantify = false;
+                prev_quant = 0;
+            } else {
+                can_quantify = true;
+                prev_quant = 0;
+            }
+        }
+        i += 1;
+    }
+    class_start.is_none()
+}
+
+fn pattern_has_dot_or_neg_class(pat: &str) -> bool {
+    let bytes = pat.as_bytes();
+    let mut i = 0;
+    let mut class_start: Option<usize> = None;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\\' => i += 2,
+            b'[' if class_start.is_none() => {
+                if bytes.get(i + 1) == Some(&b'^') {
+                    return true;
+                }
+                class_start = Some(i + 1);
+                i += 1;
+            }
+            b']' if class_start.is_some_and(|start| i > start) => {
+                class_start = None;
+                i += 1;
+            }
+            b'.' if class_start.is_none() => return true,
+            _ => i += 1,
+        }
+    }
+    false
 }
 
 enum Test {
     Glob(GlobMatcher),
     Regex(Regex),
+    Exact { value: String, case_sensitive: bool },
 }
 struct Filter {
     test: Test,
     negate: bool,
+    ps_ascii_only: bool,
+    ps_ci_ascii: bool,
+    ps_dot_or_neg_class: bool,
 }
 impl Filter {
-    fn build(f: &GlobFilter, regex: bool) -> Result<Self> {
-        let test = if regex {
-            Test::Regex(
-                RegexBuilder::new(&f.pattern)
-                    .case_insensitive(!f.case_sensitive)
-                    .build()?,
-            )
+    fn build(
+        f: &GlobFilter,
+        regex: bool,
+        exact: Option<&str>,
+        ps_compat: bool,
+        ps_glob_compat: bool,
+    ) -> Result<Self> {
+        let mut ps_ascii_only = false;
+        let mut ps_ci_ascii = false;
+        let mut ps_dot_or_neg_class = false;
+        if ps_compat && !f.case_sensitive {
+            ensure!(
+                !platform::ps_has_nonstandard_ascii_case(),
+                "Non-standard ASCII case-folding locale requires pwsh"
+            );
+        }
+        let test = if let Some(val) = exact {
+            if ps_compat {
+                ensure!(val.is_ascii(), "Non-ASCII exact comparison requires pwsh");
+                ps_ascii_only = true;
+            }
+            Test::Exact {
+                value: val.to_owned(),
+                case_sensitive: f.case_sensitive,
+            }
+        } else if regex {
+            if ps_compat {
+                ensure!(
+                    is_ps_regex_portable(&f.pattern),
+                    "PowerShell regex syntax requires pwsh"
+                );
+                ps_ci_ascii = !f.case_sensitive;
+                ps_dot_or_neg_class = pattern_has_dot_or_neg_class(&f.pattern);
+            }
+            let mut builder = RegexBuilder::new(&f.pattern);
+            builder.case_insensitive(!f.case_sensitive);
+            Test::Regex(builder.build()?)
         } else {
+            if ps_glob_compat {
+                ensure!(
+                    f.pattern.is_ascii()
+                        && !f.pattern.contains("**")
+                        && !f
+                            .pattern
+                            .bytes()
+                            .any(|b| matches!(b, b'`' | b'[' | b']' | b'{' | b'}')),
+                    "PowerShell wildcard syntax requires pwsh"
+                );
+                ps_ascii_only = true;
+            }
             Test::Glob(
                 GlobBuilder::new(&f.pattern)
                     .case_insensitive(!f.case_sensitive)
@@ -229,19 +426,53 @@ impl Filter {
         Ok(Self {
             test,
             negate: f.negate,
+            ps_ascii_only,
+            ps_ci_ascii,
+            ps_dot_or_neg_class,
         })
+    }
+    fn check_ps_compat(&self, s: &str) -> Result<()> {
+        if s.is_ascii() {
+            return Ok(());
+        }
+        if self.ps_ascii_only {
+            anyhow::bail!("PowerShell Unicode string comparison requires pwsh");
+        }
+        if self.ps_ci_ascii
+            && s.chars()
+                .any(|c| matches!(c, '\u{0130}' | '\u{017F}' | '\u{212A}'))
+        {
+            anyhow::bail!("Regex Unicode case-folding parity requires pwsh");
+        }
+        if self.ps_dot_or_neg_class && s.chars().any(|c| (c as u32) > 0xFFFF) {
+            anyhow::bail!("Regex UTF-16 surrogate parity requires pwsh");
+        }
+        Ok(())
     }
     fn raw(&self, s: &str) -> bool {
         match &self.test {
             Test::Glob(g) => g.is_match(s),
             Test::Regex(r) => r.is_match(s),
+            Test::Exact {
+                value,
+                case_sensitive,
+            } => {
+                if *case_sensitive {
+                    s == value
+                } else {
+                    s.eq_ignore_ascii_case(value)
+                }
+            }
         }
     }
-    fn matches(&self, s: &str) -> bool {
-        self.raw(s) != self.negate
+    fn matches(&self, s: &str) -> Result<bool> {
+        self.check_ps_compat(s)?;
+        Ok(self.raw(s) != self.negate)
     }
-    fn matches_either(&self, a: &str, b: &str) -> bool {
-        (self.raw(a) || self.raw(b)) != self.negate
+    fn matches_either(&self, a: &str, b: &str) -> Result<bool> {
+        self.check_ps_compat(a)?;
+        self.check_ps_compat(b)?;
+        Ok((self.raw(a) || self.raw(b)) != self.negate)
     }
 }
 fn entry_mtime(info: &DirEntryInfo) -> i64 {
@@ -307,20 +538,36 @@ enum Expr {
     Empty,
 }
 impl Expr {
-    fn compile(p: &Predicate) -> Result<Self> {
+    fn compile(p: &Predicate, ps_regex_compat: bool) -> Result<Self> {
         Ok(match p {
-            Predicate::All { terms } => {
-                Self::All(terms.iter().map(Self::compile).collect::<Result<_>>()?)
-            }
-            Predicate::Any { terms } => {
-                Self::Any(terms.iter().map(Self::compile).collect::<Result<_>>()?)
-            }
-            Predicate::Not { term } => Self::Not(Box::new(Self::compile(term)?)),
+            Predicate::All { terms } => Self::All(
+                terms
+                    .iter()
+                    .map(|t| Self::compile(t, ps_regex_compat))
+                    .collect::<Result<_>>()?,
+            ),
+            Predicate::Any { terms } => Self::Any(
+                terms
+                    .iter()
+                    .map(|t| Self::compile(t, ps_regex_compat))
+                    .collect::<Result<_>>()?,
+            ),
+            Predicate::Not { term } => Self::Not(Box::new(Self::compile(term, ps_regex_compat)?)),
             Predicate::Text {
                 field,
                 filter,
                 regex,
-            } => Self::Text(field.clone(), Filter::build(filter, *regex)?),
+                exact,
+            } => Self::Text(
+                field.clone(),
+                Filter::build(
+                    filter,
+                    *regex,
+                    exact.as_deref(),
+                    ps_regex_compat,
+                    ps_regex_compat,
+                )?,
+            ),
             Predicate::Range { field, min, max } => Self::Range(field.clone(), *min, *max),
             Predicate::Kind { value } => Self::Kind(value.clone()),
             Predicate::Empty => Self::Empty,
@@ -342,37 +589,71 @@ impl Expr {
             _ => false,
         }
     }
-    fn matches(&self, s: &Subject) -> bool {
+    #[cfg(windows)]
+    fn needs_path(&self) -> bool {
         match self {
-            Self::All(v) => v.iter().all(|e| e.matches(s)),
-            Self::Any(v) => v.iter().any(|e| e.matches(s)),
-            Self::Not(e) => !e.matches(s),
+            Self::Text(field, _) => !matches!(field.as_str(), "name" | "extension" | "basename"),
+            Self::Not(e) => e.needs_path(),
+            Self::All(v) | Self::Any(v) => v.iter().any(Self::needs_path),
+            _ => false,
+        }
+    }
+    fn matches(&self, s: &Subject) -> Result<bool> {
+        Ok(match self {
+            Self::All(v) => {
+                for e in v {
+                    if !e.matches(s)? {
+                        return Ok(false);
+                    }
+                }
+                true
+            }
+            Self::Any(v) => {
+                for e in v {
+                    if e.matches(s)? {
+                        return Ok(true);
+                    }
+                }
+                false
+            }
+            Self::Not(e) => !e.matches(s)?,
             Self::Kind(k) => s.kind(k),
             Self::Empty => s.empty,
             Self::Range(field, min, max) => {
                 let n = match field.as_str() {
                     "mtime" => s.mtime(),
-                    "length" if s.info.is_dir => return false,
+                    "length" if s.info.is_dir => return Ok(false),
                     _ => s.info.logical_size as i64,
                 };
                 min.is_none_or(|v| n >= v) && max.is_none_or(|v| n <= v)
             }
             Self::Text(field, f) => match field.as_str() {
-                "name" => f.matches(s.name),
-                "extension" => f.matches(s.extension()),
-                "path" => f.matches(s.rel),
-                "shell_path" => f.matches(&s.shell_path()),
-                "fullname" => f.matches(&s.root.join(s.native_rel).to_string_lossy()),
+                "name" => f.matches(s.name)?,
+                "extension" => f.matches(s.extension())?,
+                "basename" => {
+                    let base = if s.info.is_dir {
+                        s.name
+                    } else {
+                        let ext = s.extension();
+                        &s.name[..s.name.len() - ext.len()]
+                    };
+                    f.matches(base)?
+                }
+                "path" => f.matches(s.rel)?,
+                "shell_path" => f.matches(&s.shell_path())?,
+                "fullname" => f.matches(&s.root.join(s.native_rel).to_string_lossy())?,
                 "directoryname" => {
-                    !s.info.is_dir
-                        && s.root
-                            .join(s.native_rel)
-                            .parent()
-                            .is_some_and(|p| f.matches(&p.to_string_lossy()))
+                    if s.info.is_dir {
+                        false
+                    } else if let Some(p) = s.root.join(s.native_rel).parent() {
+                        f.matches(&p.to_string_lossy())?
+                    } else {
+                        false
+                    }
                 }
                 _ => false,
             },
-        }
+        })
     }
 }
 
@@ -475,6 +756,12 @@ pub(super) struct Accumulator {
     rows: Rows,
     spill_buf: Vec<u8>,
     sink: Option<SpillSink>,
+}
+impl Accumulator {
+    #[cfg(windows)]
+    pub(super) fn count(&self) -> u64 {
+        self.count
+    }
 }
 #[cfg(windows)]
 pub(super) struct RawEntryView<'a> {
@@ -609,6 +896,47 @@ fn record_group_ext_utf16(groups: &mut BTreeMap<String, GroupRow>, name_utf16: &
     row.count += 1;
     row.total_size += size;
 }
+#[cfg(windows)]
+pub(super) struct MatchedRaw {
+    pub rel_path: String,
+    pub name: String,
+    pub name_utf16: Vec<u16>,
+    pub is_dir: bool,
+    pub is_symlink: bool,
+    pub is_hidden: bool,
+    pub attributes: u32,
+    pub size: u64,
+    pub allocated_bytes: u64,
+    pub mtime_ns: i128,
+    pub mtime_ms: i64,
+    pub non_unicode: bool,
+}
+
+#[cfg(windows)]
+fn decode_utf16_into(units: &[u16], buf: &mut String) -> bool {
+    buf.clear();
+    if units.iter().all(|&u| u < 128) {
+        buf.reserve(units.len());
+        // SAFETY: every code unit is < 128 (valid single-byte ASCII/UTF-8).
+        let vec = unsafe { buf.as_mut_vec() };
+        for &u in units {
+            vec.push(u as u8);
+        }
+        return false;
+    }
+    let mut non_unicode = false;
+    for r in char::decode_utf16(units.iter().copied()) {
+        match r {
+            Ok(c) => buf.push(c),
+            Err(_) => {
+                non_unicode = true;
+                buf.push(char::REPLACEMENT_CHARACTER);
+            }
+        }
+    }
+    non_unicode
+}
+
 struct Directory {
     rel: PathBuf,
     depth: usize,
@@ -628,12 +956,15 @@ pub(super) struct Query {
     excluded: Vec<Filter>,
     needs_empty: bool,
     needs_text: bool,
+    #[cfg(windows)]
+    needs_path_for_filter: bool,
     cap: usize,
     tail_only: bool,
     pub(super) ordered: bool,
     spill: Option<SpillFormatter>,
     streaming_spill: bool,
     inline_dirs: AtomicUsize,
+    early_stopped: AtomicBool,
     result: Mutex<Accumulator>,
 }
 
@@ -673,12 +1004,17 @@ impl Query {
             ),
             "Unknown sort"
         );
+        let ps_regex_compat = opts.powershell_order;
         let list = |v: &[GlobFilter], regex| {
             v.iter()
-                .map(|f| Filter::build(f, regex))
+                .map(|f| Filter::build(f, regex, None, ps_regex_compat, false))
                 .collect::<Result<Vec<_>>>()
         };
-        let predicate = opts.predicate.as_ref().map(Expr::compile).transpose()?;
+        let predicate = opts
+            .predicate
+            .as_ref()
+            .map(|p| Expr::compile(p, ps_regex_compat))
+            .transpose()?;
         let names = list(&opts.name_globs, false)?;
         let all = list(&opts.all_name_globs, false)?;
         let paths = list(&opts.path_globs, false)?;
@@ -687,12 +1023,12 @@ impl Query {
         let name_regex = opts
             .name_regex
             .as_ref()
-            .map(|f| Filter::build(f, true))
+            .map(|f| Filter::build(f, true, None, ps_regex_compat, false))
             .transpose()?;
         let path_regex = opts
             .path_regex
             .as_ref()
-            .map(|f| Filter::build(f, true))
+            .map(|f| Filter::build(f, true, None, ps_regex_compat, false))
             .transpose()?;
         let needs_text = !opts.extensions.is_empty()
             || !opts.exclude_extensions.is_empty()
@@ -703,6 +1039,11 @@ impl Query {
             || name_regex.is_some()
             || path_regex.is_some()
             || predicate.as_ref().is_some_and(Expr::needs_text);
+        #[cfg(windows)]
+        let needs_path_for_filter = !paths.is_empty()
+            || !excluded.is_empty()
+            || path_regex.is_some()
+            || predicate.as_ref().is_some_and(Expr::needs_path);
         let spill = (opts.mode == "entries")
             .then(|| opts.spill.as_ref().map(|s| SpillFormatter::new(root, s)))
             .flatten();
@@ -748,8 +1089,11 @@ impl Query {
             spill,
             streaming_spill,
             inline_dirs: AtomicUsize::new(0),
+            early_stopped: AtomicBool::new(false),
             needs_empty: opts.empty_only || predicate.as_ref().is_some_and(Expr::needs_empty),
             needs_text,
+            #[cfg(windows)]
+            needs_path_for_filter,
             predicate,
             names,
             all,
@@ -775,22 +1119,53 @@ impl Query {
     }
     pub fn prune(&self, rel: &Path, info: &DirEntryInfo) -> Result<bool> {
         let apply_hidden = !self.opts.glob_overrides_hidden_files || info.traversable();
-        Ok(apply_hidden
-            && self.opts.skip_dotfiles
-            && info.name.as_encoded_bytes().starts_with(b".")
+        if apply_hidden && self.opts.skip_dotfiles && info.name.as_encoded_bytes().starts_with(b".")
             || apply_hidden && self.opts.skip_win_hidden && info.is_hidden
             || self.opts.skip_win_system && info.is_system()
-            || info.traversable() && !self.dir_excludes.is_empty() && {
-                let name = info.name.to_string_lossy();
-                let path = lossy_normalized(rel);
-                self.dir_excludes
-                    .iter()
-                    .any(|f| f.matches_either(&name, &path))
-            })
+        {
+            return Ok(true);
+        }
+        if info.traversable() && !self.dir_excludes.is_empty() {
+            let name = info.name.to_string_lossy();
+            let path = lossy_normalized(rel);
+            for f in &self.dir_excludes {
+                if f.matches_either(&name, &path)? {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
     }
     #[cfg(windows)]
     pub(super) fn needs_rel_path(&self) -> bool {
         self.needs_text || !self.dir_excludes.is_empty() || self.opts.mode == "entries"
+    }
+    #[cfg(windows)]
+    pub(super) fn needs_empty(&self) -> bool {
+        self.needs_empty
+    }
+    #[cfg(windows)]
+    pub(super) fn matched_count(&self) -> usize {
+        self.result.lock().unwrap().count as usize
+    }
+    #[cfg(windows)]
+    pub(super) fn early_stop_limit(&self) -> Option<usize> {
+        let o = &self.opts;
+        if !o.early_stop
+            || o.mode != "entries"
+            || !o.powershell_order
+            || o.sort_by != "none"
+            || o.tail.is_some()
+            || self.needs_empty
+        {
+            return None;
+        }
+        let limit = o.limit.filter(|&n| n > 0)?;
+        let k = o.skip.checked_add(limit)?;
+        if o.max_collect.is_some_and(|mc| mc < k) {
+            return None;
+        }
+        Some(k)
     }
     #[cfg(windows)]
     pub(super) fn prune_raw(
@@ -819,7 +1194,7 @@ impl Query {
             return self
                 .dir_excludes
                 .iter()
-                .any(|f| f.matches_either(&name, &path));
+                .any(|f| f.matches_either(&name, &path).unwrap_or(false));
         }
         false
     }
@@ -888,7 +1263,7 @@ impl Query {
                     empty,
                     prefix: o.path_prefix.as_deref(),
                 };
-                if !predicate.matches(&s) {
+                if !predicate.matches(&s)? {
                     return Ok(());
                 }
             }
@@ -953,6 +1328,246 @@ impl Query {
         }
         self.record_into_checked(a, rel, info, order, size, mtime, empty)
     }
+    fn matches_text_filters(&self, s: &Subject<'_>) -> Result<bool> {
+        let o = &self.opts;
+        let ext = s.extension().trim_start_matches('.');
+        let has_ext = |v: &[String]| {
+            v.iter()
+                .any(|e| ext.eq_ignore_ascii_case(e.trim_start_matches('.')))
+        };
+        if !o.extensions.is_empty() && !has_ext(&o.extensions) || has_ext(&o.exclude_extensions) {
+            return Ok(false);
+        }
+        if !self.names.is_empty() {
+            let mut hit = false;
+            for f in &self.names {
+                if f.matches(s.name)? {
+                    hit = true;
+                    break;
+                }
+            }
+            if !hit {
+                return Ok(false);
+            }
+        }
+        for f in &self.all {
+            if !f.matches(s.name)? {
+                return Ok(false);
+            }
+        }
+        for f in &self.paths {
+            if !f.matches(s.rel)? {
+                return Ok(false);
+            }
+        }
+        if let Some(f) = &self.name_regex
+            && !f.matches(s.name)?
+        {
+            return Ok(false);
+        }
+        if let Some(f) = &self.path_regex
+            && !f.matches(s.rel)?
+        {
+            return Ok(false);
+        }
+        if !self.excluded.is_empty() {
+            let full = self.root.join(s.native_rel);
+            let full_lossy = full.to_string_lossy();
+            for f in &self.excluded {
+                if f.matches_either(s.rel, &full_lossy)? {
+                    return Ok(false);
+                }
+            }
+        }
+        if let Some(p) = &self.predicate
+            && !p.matches(s)?
+        {
+            return Ok(false);
+        }
+        Ok(true)
+    }
+    #[cfg(windows)]
+    pub(super) fn match_raw_pure(
+        &self,
+        parent_rel: &Path,
+        scratch_rel: &mut PathBuf,
+        scratch_name: &mut String,
+        raw: &RawEntryView<'_>,
+        depth: usize,
+    ) -> Result<Option<MatchedRaw>> {
+        let o = &self.opts;
+        ensure!(
+            !o.reject_links || !raw.is_reparse_point && !raw.is_symlink,
+            "Link requires shell traversal"
+        );
+        if depth < o.min_depth || !raw.kind_matches(&o.entry_kind) {
+            return Ok(None);
+        }
+        let size = raw.logical_size;
+        if o.min_size.is_some_and(|v| size < v) || o.max_size.is_some_and(|v| size > v) {
+            return Ok(None);
+        }
+        let mtime = raw.mtime_ns.div_euclid(1_000_000) as i64;
+        if o.min_mtime_ms.is_some_and(|v| mtime < v) || o.max_mtime_ms.is_some_and(|v| mtime > v) {
+            return Ok(None);
+        }
+        let info = raw.to_entry_info_without_name();
+        let name_non_unicode = decode_utf16_into(raw.name_utf16, scratch_name);
+        let mut built_rel = false;
+        if self.needs_text {
+            if self.needs_path_for_filter {
+                use std::os::windows::ffi::OsStringExt;
+                scratch_rel.clear();
+                if !parent_rel.as_os_str().is_empty() {
+                    scratch_rel.push(parent_rel);
+                }
+                scratch_rel.push(std::ffi::OsString::from_wide(raw.name_utf16));
+                built_rel = true;
+                let rel_norm = lossy_normalized(scratch_rel);
+                let s = Subject {
+                    info: &info,
+                    root: &self.root,
+                    rel: &rel_norm,
+                    native_rel: scratch_rel,
+                    name: scratch_name.as_str(),
+                    empty: false,
+                    prefix: o.path_prefix.as_deref(),
+                };
+                if !self.matches_text_filters(&s)? {
+                    return Ok(None);
+                }
+            } else {
+                let s = Subject {
+                    info: &info,
+                    root: &self.root,
+                    rel: "",
+                    native_rel: Path::new(""),
+                    name: scratch_name.as_str(),
+                    empty: false,
+                    prefix: o.path_prefix.as_deref(),
+                };
+                if !self.matches_text_filters(&s)? {
+                    return Ok(None);
+                }
+            }
+        } else if let Some(predicate) = &self.predicate {
+            let s = Subject {
+                info: &info,
+                root: &self.root,
+                rel: "",
+                native_rel: Path::new(""),
+                name: "",
+                empty: false,
+                prefix: o.path_prefix.as_deref(),
+            };
+            if !predicate.matches(&s)? {
+                return Ok(None);
+            }
+        }
+        let parent_non_unicode = parent_rel.to_str().is_none();
+        let non_unicode = parent_non_unicode || name_non_unicode;
+        let rel_path = if parent_rel.as_os_str().is_empty() {
+            scratch_name.clone()
+        } else if built_rel {
+            lossy_normalized(scratch_rel).into_owned()
+        } else if !non_unicode {
+            let parent_norm = lossy_normalized(parent_rel);
+            let mut out = String::with_capacity(parent_norm.len() + 1 + scratch_name.len());
+            out.push_str(&parent_norm);
+            out.push('/');
+            out.push_str(scratch_name);
+            out
+        } else {
+            use std::os::windows::ffi::OsStringExt;
+            scratch_rel.clear();
+            scratch_rel.push(parent_rel);
+            scratch_rel.push(std::ffi::OsString::from_wide(raw.name_utf16));
+            lossy_normalized(scratch_rel).into_owned()
+        };
+        Ok(Some(MatchedRaw {
+            rel_path,
+            name: scratch_name.clone(),
+            name_utf16: raw.name_utf16.to_vec(),
+            is_dir: raw.is_dir,
+            is_symlink: raw.is_symlink,
+            is_hidden: raw.is_hidden,
+            attributes: raw.attributes,
+            size,
+            allocated_bytes: raw.allocated_size,
+            mtime_ns: raw.mtime_ns,
+            mtime_ms: mtime,
+            non_unicode,
+        }))
+    }
+    #[cfg(windows)]
+    pub(super) fn record_matched_into(
+        &self,
+        a: &mut Accumulator,
+        m: MatchedRaw,
+        order: &[usize],
+    ) -> Result<()> {
+        let o = &self.opts;
+        a.count += 1;
+        if self.cap == 0 {
+            return Ok(());
+        }
+        let text_key = |s: &str| {
+            SortKey::Text(if o.powershell_order {
+                platform::ps_sort_key(s)
+            } else {
+                s.as_bytes().to_vec()
+            })
+        };
+        let key = match o.sort_by.as_str() {
+            "name" => text_key(&m.name),
+            "path" => text_key(&m.rel_path),
+            "size" => SortKey::Number(if o.powershell_order && m.is_dir {
+                -1
+            } else {
+                m.size.into()
+            }),
+            "allocated" => SortKey::Number(m.allocated_bytes.into()),
+            "mtime" => SortKey::Number(m.mtime_ns),
+            _ => SortKey::Order,
+        };
+        match &a.rows {
+            Rows::Top(h)
+                if h.len() == self.cap
+                    && h.peek().is_some_and(|last| {
+                        Ranked::cmp_parts(&key, order, o.descending, last).is_ge()
+                    }) =>
+            {
+                return Ok(());
+            }
+            Rows::Bottom(h)
+                if h.len() == self.cap
+                    && h.peek().is_some_and(|Reverse(first)| {
+                        Ranked::cmp_parts(&key, order, o.descending, first).is_le()
+                    }) =>
+            {
+                return Ok(());
+            }
+            _ => {}
+        }
+        let row = Ranked {
+            key,
+            order: order.to_vec(),
+            descending: o.descending,
+            non_unicode: m.non_unicode,
+            entry: TreeQueryEntry {
+                mtime_ms: m.mtime_ms,
+                rel_path: m.rel_path,
+                is_dir: m.is_dir,
+                is_symlink: m.is_symlink,
+                is_hidden: m.is_hidden,
+                attributes: Some(m.attributes),
+                size: m.size,
+                allocated_bytes: m.allocated_bytes,
+            },
+        };
+        a.rows.push(row, self.cap, self.ordered);
+        Ok(())
+    }
     #[allow(clippy::too_many_arguments)]
     fn record_into_checked(
         &self,
@@ -977,24 +1592,7 @@ impl Query {
                 empty,
                 prefix: o.path_prefix.as_deref(),
             };
-            let ext = s.extension().trim_start_matches('.');
-            let has_ext = |v: &[String]| {
-                v.iter()
-                    .any(|e| ext.eq_ignore_ascii_case(e.trim_start_matches('.')))
-            };
-            if !o.extensions.is_empty() && !has_ext(&o.extensions)
-                || has_ext(&o.exclude_extensions)
-                || !self.names.is_empty() && !self.names.iter().any(|f| f.matches(&name))
-                || !self.all.iter().all(|f| f.matches(&name))
-                || !self.paths.iter().all(|f| f.matches(&path))
-                || self.name_regex.as_ref().is_some_and(|f| !f.matches(&name))
-                || self.path_regex.as_ref().is_some_and(|f| !f.matches(&path))
-                || self
-                    .excluded
-                    .iter()
-                    .any(|f| f.matches_either(&path, &self.root.join(rel).to_string_lossy()))
-                || self.predicate.as_ref().is_some_and(|p| !p.matches(&s))
-            {
+            if !self.matches_text_filters(&s)? {
                 return Ok(());
             }
         } else if let Some(predicate) = &self.predicate {
@@ -1007,7 +1605,7 @@ impl Query {
                 empty,
                 prefix: o.path_prefix.as_deref(),
             };
-            if !predicate.matches(&s) {
+            if !predicate.matches(&s)? {
                 return Ok(());
             }
         }
@@ -1205,17 +1803,25 @@ impl Query {
         let mut a = self.result.lock().unwrap();
         self.merge_into(&mut a, batch)
     }
-    #[cfg_attr(not(any(windows, test)), allow(dead_code))]
+    pub(super) fn mark_early_stopped(&self) {
+        self.early_stopped.store(true, Relaxed);
+    }
+    #[cfg(test)]
     pub fn finish(self, backend: &str) -> Result<TreeQueryResult> {
         self.finish_with_cancel(backend, &AtomicBool::new(false))
     }
-    fn finish_with_cancel(self, backend: &str, cancel: &AtomicBool) -> Result<TreeQueryResult> {
+    pub(super) fn finish_with_cancel(
+        self,
+        backend: &str,
+        cancel: &AtomicBool,
+    ) -> Result<TreeQueryResult> {
         self.finish_locked(backend, cancel)
     }
     fn finish_locked(&self, backend: &str, cancel: &AtomicBool) -> Result<TreeQueryResult> {
         check_cancel(cancel)?;
         let a = std::mem::take(&mut *self.result.lock().unwrap());
         let o = &self.opts;
+        let early_stopped = self.early_stopped.load(Relaxed);
         if let Some(sink) = a.sink {
             return Ok(TreeQueryResult {
                 backend: backend.into(),
@@ -1225,6 +1831,7 @@ impl Query {
                 measure: None,
                 groups: Vec::new(),
                 truncated: false,
+                early_stopped,
                 spill: Some(sink.finish()?),
             });
         }
@@ -1242,6 +1849,7 @@ impl Query {
         if self.ordered {
             check_cancel(cancel)?;
             ranked.sort_unstable();
+            check_cancel(cancel)?;
         }
         let end = ranked
             .len()
@@ -1269,6 +1877,7 @@ impl Query {
                 formatter.push_entry(&row.entry.rel_path, row.entry.is_dir, &mut line);
                 sink.write_bytes(&line)?;
             }
+            check_cancel(cancel)?;
             return Ok(TreeQueryResult {
                 backend: backend.into(),
                 root: self.root.to_string_lossy().into_owned(),
@@ -1277,16 +1886,19 @@ impl Query {
                 measure: None,
                 groups: Vec::new(),
                 truncated,
+                early_stopped,
                 spill: Some(sink.finish()?),
             });
         }
-        let entries = ranked
-            .drain(start..end)
-            .map(|row| {
-                ensure!(!row.non_unicode, "Non-Unicode filename");
-                Ok(row.entry)
-            })
-            .collect::<Result<_>>()?;
+        let mut entries = Vec::with_capacity(end.saturating_sub(start));
+        for (idx, row) in ranked.drain(start..end).enumerate() {
+            if idx & 1023 == 0 {
+                check_cancel(cancel)?;
+            }
+            ensure!(!row.non_unicode, "Non-Unicode filename");
+            entries.push(row.entry);
+        }
+        check_cancel(cancel)?;
         let mut stats = a.stats;
         stats.avg = (stats.count > 0).then(|| stats.sum as f64 / stats.count as f64);
         Ok(TreeQueryResult {
@@ -1297,6 +1909,7 @@ impl Query {
             measure: (o.mode == "measure").then_some(stats),
             groups: a.groups.into_values().collect(),
             truncated,
+            early_stopped,
             spill: None,
         })
     }
@@ -1955,6 +2568,922 @@ impl Query {
         self.finish_with_cancel(platform::DIRECTORY_BACKEND, cancel)
     }
 
+    #[cfg(windows)]
+    fn walk_windows_ordered(
+        self,
+        cancel: &AtomicBool,
+        pool: &rayon::ThreadPool,
+    ) -> Result<TreeQueryResult> {
+        use std::os::windows::ffi::OsStringExt;
+        use std::sync::{
+            Arc, Condvar, Weak,
+            atomic::Ordering::{AcqRel, Acquire, Release},
+        };
+        use std::time::Duration;
+
+        enum OrderedTask {
+            Open {
+                handle: platform::DirHandle,
+                rel: PathBuf,
+                depth: usize,
+                order: Vec<usize>,
+            },
+            Child {
+                parent: Arc<platform::DirHandle>,
+                name_utf16: Vec<u16>,
+                rel: PathBuf,
+                depth: usize,
+                order: Vec<usize>,
+            },
+        }
+        impl OrderedTask {
+            fn order(&self) -> &[usize] {
+                match self {
+                    Self::Open { order, .. } | Self::Child { order, .. } => order,
+                }
+            }
+        }
+        struct OrderedWalkInner {
+            global: Vec<OrderedTask>,
+            active_workers: usize,
+            idle_workers: usize,
+            live_helpers: usize,
+            error: Option<anyhow::Error>,
+            done: bool,
+        }
+        struct OrderedWalkState {
+            query: Arc<Query>,
+            pool_threads: usize,
+            remaining_dirs: AtomicUsize,
+            idle_hint: AtomicUsize,
+            live_helpers_hint: AtomicUsize,
+            stop: AtomicBool,
+            cutoff_k: Option<usize>,
+            cutoff_active: AtomicBool,
+            cutoff_heap: Mutex<BinaryHeap<Vec<usize>>>,
+            mutex: Mutex<OrderedWalkInner>,
+            cv: Condvar,
+            done_cv: Condvar,
+        }
+        struct HelperTicket {
+            state: Weak<OrderedWalkState>,
+            armed: bool,
+        }
+        impl HelperTicket {
+            fn disarm(&mut self) {
+                self.armed = false;
+            }
+        }
+        impl Drop for HelperTicket {
+            fn drop(&mut self) {
+                if self.armed
+                    && let Some(state) = self.state.upgrade()
+                {
+                    let mut inner = state.mutex.lock().unwrap();
+                    inner.live_helpers -= 1;
+                    state.live_helpers_hint.store(inner.live_helpers, Relaxed);
+                }
+            }
+        }
+        impl OrderedWalkState {
+            fn target_helpers(&self) -> usize {
+                if self.pool_threads <= 1 {
+                    return 0;
+                }
+                let active_walks = ACTIVE_DISK_WALKS.load(Relaxed).max(1);
+                if active_walks == 1 {
+                    self.pool_threads - 1
+                } else {
+                    (self.pool_threads / active_walks).min(self.pool_threads - 1)
+                }
+            }
+            fn is_pruned(&self, order: &[usize]) -> bool {
+                if !self.cutoff_active.load(Acquire) {
+                    return false;
+                }
+                let heap = self.cutoff_heap.lock().unwrap();
+                heap.peek().is_some_and(|w| order > w.as_slice())
+            }
+            fn cutoff_snapshot(&self) -> Option<Vec<usize>> {
+                if !self.cutoff_active.load(Acquire) {
+                    return None;
+                }
+                self.cutoff_heap.lock().unwrap().peek().cloned()
+            }
+            fn record_committed_orders(&self, orders: &[Vec<usize>]) {
+                let Some(k) = self.cutoff_k else {
+                    return;
+                };
+                if orders.is_empty() {
+                    return;
+                }
+                let mut heap = self.cutoff_heap.lock().unwrap();
+                for order in orders {
+                    if heap.len() < k {
+                        heap.push(order.clone());
+                        if heap.len() == k {
+                            self.cutoff_active.store(true, Release);
+                        }
+                    } else if heap.peek().is_some_and(|w| order.as_slice() < w.as_slice()) {
+                        *heap.peek_mut().unwrap() = order.clone();
+                    }
+                }
+            }
+            fn spawn_tickets(tickets: Vec<HelperTicket>, pool: Option<&rayon::ThreadPool>) {
+                for mut ticket in tickets {
+                    let job = move || {
+                        if let Some(state) = ticket.state.upgrade() {
+                            state.run_worker(None, None, Some(&mut ticket));
+                        }
+                    };
+                    if let Some(p) = pool {
+                        p.spawn(job);
+                    } else {
+                        rayon::spawn(job);
+                    }
+                }
+            }
+            fn fail(&self, err: anyhow::Error) {
+                let mut inner = self.mutex.lock().unwrap();
+                if !inner.done && inner.error.is_none() {
+                    inner.error = Some(err);
+                }
+                inner.done = true;
+                inner.global.clear();
+                self.stop.store(true, Release);
+                self.cv.notify_all();
+            }
+            fn cancel_walk(&self) {
+                let mut inner = self.mutex.lock().unwrap();
+                inner.done = true;
+                inner.global.clear();
+                self.stop.store(true, Release);
+                self.cv.notify_all();
+            }
+            fn finish_zero_children(&self) {
+                if self.remaining_dirs.fetch_sub(1, AcqRel) == 1 {
+                    let mut inner = self.mutex.lock().unwrap();
+                    inner.done = true;
+                    self.cv.notify_all();
+                }
+            }
+            fn donate_and_replenish(
+                self: &Arc<Self>,
+                local: &mut Vec<OrderedTask>,
+                pool: Option<&rayon::ThreadPool>,
+            ) {
+                let target = self.target_helpers();
+                if local.is_empty()
+                    || (self.idle_hint.load(Relaxed) == 0
+                        && self.live_helpers_hint.load(Relaxed) >= target)
+                {
+                    return;
+                }
+                let tickets = {
+                    let mut inner = self.mutex.lock().unwrap();
+                    if inner.done || self.stop.load(Relaxed) {
+                        return;
+                    }
+                    let need_spawn = target.saturating_sub(inner.live_helpers);
+                    if inner.idle_workers == 0 && need_spawn == 0 {
+                        return;
+                    }
+                    let share = (local.len() / 2).max(1);
+                    inner.global.extend(local.drain(..share));
+                    let to_spawn = need_spawn.min(inner.global.len());
+                    let mut tickets = Vec::with_capacity(to_spawn);
+                    if to_spawn > 0 {
+                        inner.live_helpers += to_spawn;
+                        self.live_helpers_hint.store(inner.live_helpers, Relaxed);
+                        for _ in 0..to_spawn {
+                            tickets.push(HelperTicket {
+                                state: Arc::downgrade(self),
+                                armed: true,
+                            });
+                        }
+                    }
+                    self.cv.notify_all();
+                    tickets
+                };
+                if !tickets.is_empty() {
+                    Self::spawn_tickets(tickets, pool);
+                }
+            }
+            fn run_worker(
+                self: &Arc<Self>,
+                cancel: Option<&AtomicBool>,
+                pool: Option<&rayon::ThreadPool>,
+                ticket: Option<&mut HelperTicket>,
+            ) {
+                let is_pool_helper = ticket.is_some();
+                {
+                    let mut inner = self.mutex.lock().unwrap();
+                    if let Some(t) = ticket {
+                        t.disarm();
+                    }
+                    if inner.done || self.stop.load(Acquire) {
+                        if is_pool_helper {
+                            inner.live_helpers -= 1;
+                            self.live_helpers_hint.store(inner.live_helpers, Relaxed);
+                        }
+                        return;
+                    }
+                    inner.active_workers += 1;
+                }
+                struct ExitGuard<'a> {
+                    state: &'a OrderedWalkState,
+                    is_pool_helper: bool,
+                    slot_released: bool,
+                }
+                impl Drop for ExitGuard<'_> {
+                    fn drop(&mut self) {
+                        let mut inner = self.state.mutex.lock().unwrap();
+                        inner.active_workers -= 1;
+                        if self.is_pool_helper && !self.slot_released {
+                            inner.live_helpers -= 1;
+                            self.state
+                                .live_helpers_hint
+                                .store(inner.live_helpers, Relaxed);
+                        }
+                        if inner.active_workers == 0 {
+                            self.state.done_cv.notify_all();
+                        }
+                    }
+                }
+                let mut exit = ExitGuard {
+                    state: self,
+                    is_pool_helper,
+                    slot_released: false,
+                };
+                let mut local: Vec<OrderedTask> = Vec::with_capacity(64);
+                let mut acc = self.query.new_accumulator();
+                let mut scratch_rel = PathBuf::new();
+                let mut scratch_name = String::with_capacity(128);
+                let mut dir_matches: Vec<MatchedRaw> = Vec::new();
+                let mut dir_subdirs: Vec<(Vec<u16>, usize)> = Vec::new();
+                let mut committed_orders: Vec<Vec<usize>> = Vec::new();
+                let mut current: Option<OrderedTask> = None;
+                let ignore_errors = self.query.opts.ignore_errors;
+                let max_depth = self.query.opts.max_depth;
+
+                'outer: loop {
+                    if let Some(c) = cancel
+                        && c.load(Relaxed)
+                    {
+                        self.cancel_walk();
+                        break;
+                    }
+                    if self.stop.load(Relaxed) {
+                        break;
+                    }
+                    if is_pool_helper && current.is_none() {
+                        let target = self.target_helpers();
+                        if self.live_helpers_hint.load(Relaxed) > target {
+                            let mut inner = self.mutex.lock().unwrap();
+                            if inner.live_helpers > target {
+                                inner.live_helpers -= 1;
+                                self.live_helpers_hint.store(inner.live_helpers, Relaxed);
+                                exit.slot_released = true;
+                                if !local.is_empty() {
+                                    inner.global.append(&mut local);
+                                    self.cv.notify_all();
+                                }
+                                break;
+                            }
+                        }
+                    }
+                    self.donate_and_replenish(&mut local, pool);
+                    let task = match current.take().or_else(|| local.pop()) {
+                        Some(t) => t,
+                        None => {
+                            let mut inner = self.mutex.lock().unwrap();
+                            let mut helper_waited = false;
+                            loop {
+                                if let Some(c) = cancel
+                                    && c.load(Relaxed)
+                                {
+                                    inner.done = true;
+                                    inner.global.clear();
+                                    self.stop.store(true, Release);
+                                    self.cv.notify_all();
+                                    break 'outer;
+                                }
+                                if self.stop.load(Acquire) || inner.done {
+                                    break 'outer;
+                                }
+                                if !inner.global.is_empty() {
+                                    let share = (inner.global.len() / self.pool_threads.max(1))
+                                        .clamp(1, 16);
+                                    let split = inner.global.len() - share;
+                                    local.extend(inner.global.drain(split..));
+                                    break;
+                                }
+                                if self.remaining_dirs.load(Acquire) == 0 {
+                                    inner.done = true;
+                                    self.cv.notify_all();
+                                    break 'outer;
+                                }
+                                if is_pool_helper
+                                    && (helper_waited || ACTIVE_DISK_WALKS.load(Relaxed) > 1)
+                                {
+                                    inner.live_helpers -= 1;
+                                    self.live_helpers_hint.store(inner.live_helpers, Relaxed);
+                                    exit.slot_released = true;
+                                    break 'outer;
+                                }
+                                inner.idle_workers += 1;
+                                self.idle_hint.fetch_add(1, Relaxed);
+                                let timeout = if is_pool_helper {
+                                    helper_waited = true;
+                                    Duration::from_millis(2)
+                                } else {
+                                    Duration::from_millis(10)
+                                };
+                                let (next, _) = self.cv.wait_timeout(inner, timeout).unwrap();
+                                inner = next;
+                                inner.idle_workers -= 1;
+                                self.idle_hint.fetch_sub(1, Relaxed);
+                            }
+                            match local.pop() {
+                                Some(t) => t,
+                                None => continue,
+                            }
+                        }
+                    };
+
+                    if self.is_pruned(task.order()) {
+                        self.query.mark_early_stopped();
+                        drop(task);
+                        self.finish_zero_children();
+                        continue;
+                    }
+
+                    let (handle, rel, depth, order) = match task {
+                        OrderedTask::Open {
+                            handle,
+                            rel,
+                            depth,
+                            order,
+                        } => (handle, rel, depth, order),
+                        OrderedTask::Child {
+                            parent,
+                            name_utf16,
+                            rel,
+                            depth,
+                            order,
+                        } => {
+                            if self.stop.load(Relaxed) {
+                                break;
+                            }
+                            let res = platform::open_dir_child(&parent, &name_utf16);
+                            drop(parent);
+                            match res {
+                                Ok(h) => (h, rel, depth, order),
+                                Err(_) if ignore_errors => {
+                                    self.finish_zero_children();
+                                    continue;
+                                }
+                                Err(e) => {
+                                    self.fail(e.into());
+                                    break;
+                                }
+                            }
+                        }
+                    };
+
+                    let can_descend = max_depth.is_none_or(|d| depth + 1 < d);
+                    dir_matches.clear();
+                    dir_subdirs.clear();
+                    let mut entries_seen: usize = 0;
+                    let mut visit_err: Option<anyhow::Error> = None;
+                    let mut stopped_by_peer = false;
+                    let scan_res = platform::scan_dir_handle_streaming(&handle, false, |raw| {
+                        let raw_index = entries_seen;
+                        entries_seen += 1;
+                        if entries_seen & 1023 == 0 {
+                            if self.stop.load(Relaxed) {
+                                stopped_by_peer = true;
+                                return Err(anyhow::anyhow!("__stop__"));
+                            }
+                            if cancel.is_some_and(|c| c.load(Relaxed)) {
+                                visit_err = Some(anyhow::anyhow!("Operation aborted"));
+                                return Err(anyhow::anyhow!("__stop__"));
+                            }
+                        }
+                        let view = RawEntryView::from_platform(raw);
+                        if self.query.prune_raw(&rel, &mut scratch_rel, &view) {
+                            return Ok(());
+                        }
+                        match self.query.match_raw_pure(
+                            &rel,
+                            &mut scratch_rel,
+                            &mut scratch_name,
+                            &view,
+                            depth + 1,
+                        ) {
+                            Ok(Some(m)) => dir_matches.push(m),
+                            Ok(None) => {}
+                            Err(e) => {
+                                visit_err = Some(e);
+                                return Err(anyhow::anyhow!("__stop__"));
+                            }
+                        }
+                        if can_descend && view.traversable() {
+                            dir_subdirs.push((raw.name_utf16.to_vec(), raw_index));
+                        }
+                        Ok(())
+                    });
+                    if stopped_by_peer {
+                        break;
+                    }
+                    if let Some(err) = visit_err {
+                        self.fail(err);
+                        break;
+                    }
+                    if let Err(err) = scan_res {
+                        if ignore_errors && depth > 0 {
+                            self.finish_zero_children();
+                            continue;
+                        }
+                        self.fail(err);
+                        break;
+                    }
+                    // Commit this directory atomically only after all pages succeeded.
+                    if dir_matches.len() > 1 {
+                        let mut keys = Vec::with_capacity(dir_matches.len());
+                        for (idx, m) in dir_matches.iter().enumerate() {
+                            if idx & 1023 == 0 {
+                                if self.stop.load(Relaxed) {
+                                    break 'outer;
+                                }
+                                if cancel.is_some_and(|c| c.load(Relaxed)) {
+                                    self.cancel_walk();
+                                    break 'outer;
+                                }
+                            }
+                            keys.push((!m.is_dir, platform::ps_sort_key(&m.name)));
+                        }
+                        let mut order_idx: Vec<usize> = (0..dir_matches.len()).collect();
+                        order_idx.sort_by(|&a, &b| keys[a].cmp(&keys[b]));
+                        if self.stop.load(Relaxed) {
+                            break 'outer;
+                        }
+                        if cancel.is_some_and(|c| c.load(Relaxed)) {
+                            self.cancel_walk();
+                            break 'outer;
+                        }
+                        let mut slots: Vec<Option<MatchedRaw>> =
+                            dir_matches.drain(..).map(Some).collect();
+                        committed_orders.clear();
+                        let mut entry_order = Vec::with_capacity(order.len() + 2);
+                        for (display_idx, i) in order_idx.into_iter().enumerate() {
+                            if display_idx & 1023 == 0 {
+                                if self.stop.load(Relaxed) {
+                                    break 'outer;
+                                }
+                                if cancel.is_some_and(|c| c.load(Relaxed)) {
+                                    self.cancel_walk();
+                                    break 'outer;
+                                }
+                            }
+                            let m = slots[i].take().unwrap();
+                            entry_order.clear();
+                            entry_order.extend_from_slice(&order);
+                            entry_order.push(0);
+                            entry_order.push(display_idx);
+                            if let Err(e) =
+                                self.query.record_matched_into(&mut acc, m, &entry_order)
+                            {
+                                self.fail(e);
+                                break 'outer;
+                            }
+                            if self.cutoff_k.is_some() {
+                                committed_orders.push(entry_order.clone());
+                            }
+                        }
+                    } else if let Some(m) = dir_matches.pop() {
+                        committed_orders.clear();
+                        let mut entry_order = Vec::with_capacity(order.len() + 2);
+                        entry_order.extend_from_slice(&order);
+                        entry_order.push(0);
+                        entry_order.push(0);
+                        if let Err(e) = self.query.record_matched_into(&mut acc, m, &entry_order) {
+                            self.fail(e);
+                            break 'outer;
+                        }
+                        if self.cutoff_k.is_some() {
+                            committed_orders.push(entry_order);
+                        }
+                    } else {
+                        committed_orders.clear();
+                    }
+                    if !committed_orders.is_empty() {
+                        self.record_committed_orders(&committed_orders);
+                    }
+                    if !dir_subdirs.is_empty()
+                        && let Some(w) = self.cutoff_snapshot()
+                    {
+                        let before_len = dir_subdirs.len();
+                        let mut probe = Vec::with_capacity(order.len() + 2);
+                        dir_subdirs.retain(|(_, raw_index)| {
+                            probe.clear();
+                            probe.extend_from_slice(&order);
+                            probe.push(1);
+                            probe.push(*raw_index);
+                            probe.as_slice() <= w.as_slice()
+                        });
+                        if dir_subdirs.len() < before_len {
+                            self.query.mark_early_stopped();
+                        }
+                    }
+                    match dir_subdirs.len() {
+                        0 => {
+                            drop(handle);
+                            self.finish_zero_children();
+                        }
+                        1 => {
+                            let (child_name, raw_index) = dir_subdirs.pop().unwrap();
+                            let child_res = platform::open_dir_child(&handle, &child_name);
+                            drop(handle);
+                            match child_res {
+                                Ok(child_handle) => {
+                                    let child_rel =
+                                        rel.join(std::ffi::OsString::from_wide(&child_name));
+                                    let mut child_order = Vec::with_capacity(order.len() + 2);
+                                    child_order.extend_from_slice(&order);
+                                    child_order.push(1);
+                                    child_order.push(raw_index);
+                                    current = Some(OrderedTask::Open {
+                                        handle: child_handle,
+                                        rel: child_rel,
+                                        depth: depth + 1,
+                                        order: child_order,
+                                    });
+                                }
+                                Err(_) if ignore_errors => self.finish_zero_children(),
+                                Err(e) => {
+                                    self.fail(e.into());
+                                    break;
+                                }
+                            }
+                        }
+                        k => {
+                            self.remaining_dirs.fetch_add(k - 1, AcqRel);
+                            let parent = Arc::new(handle);
+                            // Keep earliest sibling for `current` so DFS plunges into low-order branches first.
+                            let (first_name, first_raw_index) = dir_subdirs.remove(0);
+                            for (name_utf16, raw_index) in dir_subdirs.drain(..).rev() {
+                                let child_rel =
+                                    rel.join(std::ffi::OsString::from_wide(&name_utf16));
+                                let mut child_order = Vec::with_capacity(order.len() + 2);
+                                child_order.extend_from_slice(&order);
+                                child_order.push(1);
+                                child_order.push(raw_index);
+                                local.push(OrderedTask::Child {
+                                    parent: Arc::clone(&parent),
+                                    name_utf16,
+                                    rel: child_rel,
+                                    depth: depth + 1,
+                                    order: child_order,
+                                });
+                            }
+                            let first_rel = rel.join(std::ffi::OsString::from_wide(&first_name));
+                            let mut first_order = Vec::with_capacity(order.len() + 2);
+                            first_order.extend_from_slice(&order);
+                            first_order.push(1);
+                            first_order.push(first_raw_index);
+                            current = Some(OrderedTask::Child {
+                                parent,
+                                name_utf16: first_name,
+                                rel: first_rel,
+                                depth: depth + 1,
+                                order: first_order,
+                            });
+                            self.donate_and_replenish(&mut local, pool);
+                        }
+                    }
+                }
+                if !self.stop.load(Acquire) {
+                    if let Err(e) = self.query.merge_directory(acc) {
+                        self.fail(e);
+                    }
+                }
+            }
+        }
+
+        let early_stop_k = self.early_stop_limit();
+        let root_matched = self.matched_count();
+        if early_stop_k.is_some_and(|k| root_matched >= k) {
+            self.mark_early_stopped();
+            return self.finish_with_cancel(platform::DIRECTORY_BACKEND, cancel);
+        }
+        let cutoff_k = if self.opts.ignore_errors {
+            early_stop_k
+        } else {
+            None
+        };
+        let mut inline_orders: Vec<Vec<usize>> = Vec::new();
+        if cutoff_k.is_some() && root_matched > 0 {
+            inline_orders.push(Vec::new());
+        }
+
+        let root_handle = platform::open_dir_root(&self.root)?;
+        let can_descend_root = self.opts.max_depth.is_none_or(|d| 1 < d);
+        let mut pending = vec![OrderedTask::Open {
+            handle: root_handle,
+            rel: PathBuf::new(),
+            depth: 0,
+            order: Vec::new(),
+        }];
+        let mut inline_acc = self.new_accumulator();
+        let mut scratch_rel = PathBuf::new();
+        let mut scratch_name = String::with_capacity(128);
+        let mut dir_matches: Vec<MatchedRaw> = Vec::new();
+        let mut dir_subdirs: Vec<(Vec<u16>, usize)> = Vec::new();
+        let mut service_probed = false;
+
+        while let Some(task) = pending.pop() {
+            check_cancel(cancel)?;
+            let visited = self.inline_dirs.fetch_add(1, Relaxed);
+            if visited >= INLINE_DIRS {
+                if !service_probed && !self.opts.respect_gitignore && self.opts.spill.is_none() {
+                    service_probed = true;
+                    let kind = platform::storage_kind(&self.root);
+                    if kind != platform::StorageKind::Network {
+                        let warm_only = kind != platform::StorageKind::Hdd;
+                        if let Some(result) = super::win_service::query_tree(
+                            &self.root, &self.opts, warm_only, true, cancel,
+                        )? {
+                            return Ok(result);
+                        }
+                    }
+                }
+                if ACTIVE_DISK_WALKS.load(Relaxed) < MAX_PARALLEL_DISK_WALKS {
+                    pending.push(task);
+                    self.merge_directory(std::mem::take(&mut inline_acc))?;
+                    let _walk_guard = DiskWalkGuard::enter();
+                    let pool_threads = pool.current_num_threads().max(1);
+                    let initial_len = pending.len();
+                    let mut initial_heap = BinaryHeap::new();
+                    let mut active = false;
+                    if let Some(k) = cutoff_k {
+                        for o in inline_orders {
+                            if initial_heap.len() < k {
+                                initial_heap.push(o);
+                            } else if initial_heap
+                                .peek()
+                                .is_some_and(|w| o.as_slice() < w.as_slice())
+                            {
+                                *initial_heap.peek_mut().unwrap() = o;
+                            }
+                        }
+                        active = initial_heap.len() == k;
+                    }
+                    let query = Arc::new(self);
+                    let state = Arc::new(OrderedWalkState {
+                        query: Arc::clone(&query),
+                        pool_threads,
+                        remaining_dirs: AtomicUsize::new(initial_len),
+                        idle_hint: AtomicUsize::new(0),
+                        live_helpers_hint: AtomicUsize::new(0),
+                        stop: AtomicBool::new(false),
+                        cutoff_k,
+                        cutoff_active: AtomicBool::new(active),
+                        cutoff_heap: Mutex::new(initial_heap),
+                        mutex: Mutex::new(OrderedWalkInner {
+                            global: pending,
+                            active_workers: 0,
+                            idle_workers: 0,
+                            live_helpers: 0,
+                            error: None,
+                            done: false,
+                        }),
+                        cv: Condvar::new(),
+                        done_cv: Condvar::new(),
+                    });
+                    let initial_helpers = state.target_helpers().min(initial_len.saturating_sub(1));
+                    let tickets = if initial_helpers > 0 {
+                        let mut inner = state.mutex.lock().unwrap();
+                        inner.live_helpers = initial_helpers;
+                        state.live_helpers_hint.store(initial_helpers, Relaxed);
+                        (0..initial_helpers)
+                            .map(|_| HelperTicket {
+                                state: Arc::downgrade(&state),
+                                armed: true,
+                            })
+                            .collect()
+                    } else {
+                        Vec::new()
+                    };
+                    if !tickets.is_empty() {
+                        OrderedWalkState::spawn_tickets(tickets, Some(pool));
+                    }
+                    state.run_worker(Some(cancel), Some(pool), None);
+                    let mut inner = state.mutex.lock().unwrap();
+                    if cancel.load(Relaxed) && !state.stop.load(Acquire) {
+                        inner.done = true;
+                        inner.global.clear();
+                        state.stop.store(true, Release);
+                        state.cv.notify_all();
+                    }
+                    while inner.active_workers > 0 {
+                        if cancel.load(Relaxed) && !state.stop.load(Acquire) {
+                            inner.done = true;
+                            inner.global.clear();
+                            state.stop.store(true, Release);
+                            state.cv.notify_all();
+                        }
+                        let (next, _) = state
+                            .done_cv
+                            .wait_timeout(inner, Duration::from_millis(10))
+                            .unwrap();
+                        inner = next;
+                    }
+                    inner.global.clear();
+                    let err = inner.error.take();
+                    drop(inner);
+                    drop(state);
+                    if let Some(err) = err {
+                        return Err(err);
+                    }
+                    return query.finish_locked(platform::DIRECTORY_BACKEND, cancel);
+                }
+            }
+
+            let (handle, rel, depth, order) = match task {
+                OrderedTask::Open {
+                    handle,
+                    rel,
+                    depth,
+                    order,
+                } => (handle, rel, depth, order),
+                OrderedTask::Child {
+                    parent,
+                    name_utf16,
+                    rel,
+                    depth,
+                    order,
+                } => {
+                    let h = match platform::open_dir_child(&parent, &name_utf16) {
+                        Ok(h) => h,
+                        Err(_) if self.opts.ignore_errors => continue,
+                        Err(e) => return Err(e.into()),
+                    };
+                    (h, rel, depth, order)
+                }
+            };
+            let can_descend = if depth == 0 {
+                can_descend_root
+            } else {
+                self.opts.max_depth.is_none_or(|d| depth + 1 < d)
+            };
+            dir_matches.clear();
+            dir_subdirs.clear();
+            let mut entries_seen: usize = 0;
+            let mut visit_err: Option<anyhow::Error> = None;
+            let scan_res = platform::scan_dir_handle_streaming(&handle, false, |raw| {
+                let raw_index = entries_seen;
+                entries_seen += 1;
+                if entries_seen & 1023 == 0 {
+                    if let Err(e) = check_cancel(cancel) {
+                        visit_err = Some(e);
+                        return Err(anyhow::anyhow!("__stop__"));
+                    }
+                }
+                let view = RawEntryView::from_platform(raw);
+                if self.prune_raw(&rel, &mut scratch_rel, &view) {
+                    return Ok(());
+                }
+                match self.match_raw_pure(
+                    &rel,
+                    &mut scratch_rel,
+                    &mut scratch_name,
+                    &view,
+                    depth + 1,
+                ) {
+                    Ok(Some(m)) => dir_matches.push(m),
+                    Ok(None) => {}
+                    Err(e) => {
+                        visit_err = Some(e);
+                        return Err(anyhow::anyhow!("__stop__"));
+                    }
+                }
+                if can_descend && view.traversable() {
+                    dir_subdirs.push((raw.name_utf16.to_vec(), raw_index));
+                }
+                Ok(())
+            });
+            if let Some(err) = visit_err {
+                return Err(err);
+            }
+            if let Err(err) = scan_res {
+                if self.opts.ignore_errors && depth > 0 {
+                    continue;
+                }
+                return Err(err);
+            }
+            if dir_matches.len() > 1 {
+                let mut keys = Vec::with_capacity(dir_matches.len());
+                for (idx, m) in dir_matches.iter().enumerate() {
+                    if idx & 1023 == 0 {
+                        check_cancel(cancel)?;
+                    }
+                    keys.push((!m.is_dir, platform::ps_sort_key(&m.name)));
+                }
+                let mut order_idx: Vec<usize> = (0..dir_matches.len()).collect();
+                order_idx.sort_by(|&a, &b| keys[a].cmp(&keys[b]));
+                check_cancel(cancel)?;
+                let dir_total = order_idx.len();
+                let mut slots: Vec<Option<MatchedRaw>> = dir_matches.drain(..).map(Some).collect();
+                let mut entry_order = Vec::with_capacity(order.len() + 2);
+                for (display_idx, i) in order_idx.into_iter().enumerate() {
+                    if display_idx & 1023 == 0 {
+                        check_cancel(cancel)?;
+                    }
+                    let m = slots[i].take().unwrap();
+                    entry_order.clear();
+                    entry_order.extend_from_slice(&order);
+                    entry_order.push(0);
+                    entry_order.push(display_idx);
+                    self.record_matched_into(&mut inline_acc, m, &entry_order)?;
+                    if cutoff_k.is_some() {
+                        inline_orders.push(entry_order.clone());
+                    }
+                    if early_stop_k.is_some_and(|k| root_matched + inline_acc.count as usize >= k) {
+                        if display_idx + 1 < dir_total
+                            || !dir_subdirs.is_empty()
+                            || !pending.is_empty()
+                        {
+                            self.mark_early_stopped();
+                        }
+                        self.merge_directory(inline_acc)?;
+                        return self.finish_with_cancel(platform::DIRECTORY_BACKEND, cancel);
+                    }
+                }
+            } else if let Some(m) = dir_matches.pop() {
+                let mut entry_order = Vec::with_capacity(order.len() + 2);
+                entry_order.extend_from_slice(&order);
+                entry_order.push(0);
+                entry_order.push(0);
+                self.record_matched_into(&mut inline_acc, m, &entry_order)?;
+                if cutoff_k.is_some() {
+                    inline_orders.push(entry_order);
+                }
+                if early_stop_k.is_some_and(|k| root_matched + inline_acc.count as usize >= k) {
+                    if !dir_subdirs.is_empty() || !pending.is_empty() {
+                        self.mark_early_stopped();
+                    }
+                    self.merge_directory(inline_acc)?;
+                    return self.finish_with_cancel(platform::DIRECTORY_BACKEND, cancel);
+                }
+            }
+            match dir_subdirs.len() {
+                0 => {}
+                1 => {
+                    let (name_utf16, raw_index) = dir_subdirs.pop().unwrap();
+                    let child_res = platform::open_dir_child(&handle, &name_utf16);
+                    drop(handle);
+                    match child_res {
+                        Ok(child_handle) => {
+                            let child_rel = rel.join(std::ffi::OsString::from_wide(&name_utf16));
+                            let mut child_order = Vec::with_capacity(order.len() + 2);
+                            child_order.extend_from_slice(&order);
+                            child_order.push(1);
+                            child_order.push(raw_index);
+                            pending.push(OrderedTask::Open {
+                                handle: child_handle,
+                                rel: child_rel,
+                                depth: depth + 1,
+                                order: child_order,
+                            });
+                        }
+                        Err(_) if self.opts.ignore_errors => {}
+                        Err(e) => return Err(e.into()),
+                    }
+                }
+                _ => {
+                    let parent = Arc::new(handle);
+                    for (name_utf16, raw_index) in dir_subdirs.drain(..).rev() {
+                        let child_rel = rel.join(std::ffi::OsString::from_wide(&name_utf16));
+                        let mut child_order = Vec::with_capacity(order.len() + 2);
+                        child_order.extend_from_slice(&order);
+                        child_order.push(1);
+                        child_order.push(raw_index);
+                        pending.push(OrderedTask::Child {
+                            parent: Arc::clone(&parent),
+                            name_utf16,
+                            rel: child_rel,
+                            depth: depth + 1,
+                            order: child_order,
+                        });
+                    }
+                }
+            }
+        }
+        self.merge_directory(inline_acc)?;
+        self.finish_with_cancel(platform::DIRECTORY_BACKEND, cancel)
+    }
+
     fn visit_directory(
         &self,
         dir: Directory,
@@ -2146,6 +3675,15 @@ impl Query {
         #[cfg(windows)]
         if !self.ordered && !self.opts.respect_gitignore && !self.opts.require_git {
             return self.walk_windows_fast(cancel, pool);
+        }
+        #[cfg(windows)]
+        if self.ordered
+            && self.opts.powershell_order
+            && !self.opts.respect_gitignore
+            && !self.opts.require_git
+            && !self.needs_empty
+        {
+            return self.walk_windows_ordered(cancel, pool);
         }
         let mut pending = vec![Directory {
             rel: PathBuf::new(),
@@ -2913,6 +4451,324 @@ mod tests {
         unsafe { CloseHandle(exclusive) };
 
         release.wait();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn ordered_windows_walk_early_stop_matches_full_scan_and_handles_skip_and_cutoff() {
+        let t = Temp::new();
+        for i in 0..85usize {
+            let dir_name = format!("g{i:02}");
+            std::fs::create_dir_all(t.0.join(&dir_name).join("nested")).unwrap();
+            t.write(&format!("{dir_name}/plain.txt"), "x");
+            if i % 3 == 0 {
+                std::fs::create_dir_all(t.0.join(&dir_name).join("nested").join("hit_sovits"))
+                    .unwrap();
+            }
+            if i % 7 == 0 {
+                std::fs::create_dir_all(t.0.join(&dir_name).join("hit_cosyvoice")).unwrap();
+            }
+        }
+        let p = pool("ordered-early").unwrap();
+        let pred = Predicate::Text {
+            field: "name".into(),
+            filter: GlobFilter {
+                pattern: "sovits|cosyvoice".into(),
+                case_sensitive: false,
+                negate: false,
+            },
+            regex: true,
+            exact: None,
+        };
+        let full_opts = TreeQueryOptions {
+            entry_kind: "ps_dirs".into(),
+            max_depth: Some(4),
+            powershell_order: true,
+            ignore_errors: true,
+            predicate: Some(pred.clone()),
+            ..Default::default()
+        };
+        let full = tree_query(&t.0, &full_opts, &RUN, &p).unwrap();
+        assert!(!full.truncated);
+        assert!(full.entries.len() > 20);
+        let full_paths: Vec<String> = full.entries.iter().map(|e| e.rel_path.clone()).collect();
+
+        for (skip, limit) in [(0, 1), (0, 10), (7, 5), (0, full_paths.len())] {
+            let mut o = full_opts.clone();
+            o.skip = skip;
+            o.limit = Some(limit);
+            o.early_stop = true;
+            let got = tree_query(&t.0, &o, &RUN, &p).unwrap();
+            assert!(!got.truncated, "skip={skip} limit={limit}");
+            if skip + limit < full_paths.len() {
+                assert!(got.early_stopped, "skip={skip} limit={limit}");
+            }
+            let got_paths: Vec<String> = got.entries.iter().map(|e| e.rel_path.clone()).collect();
+            assert_eq!(
+                got_paths,
+                full_paths[skip..(skip + limit).min(full_paths.len())],
+                "skip={skip} limit={limit}"
+            );
+        }
+
+        // max_collect < skip + limit must NOT early-stop and must preserve truncated=true.
+        let mut trunc_opts = full_opts.clone();
+        trunc_opts.limit = Some(5);
+        trunc_opts.max_collect = Some(2);
+        trunc_opts.early_stop = true;
+        let trunc = tree_query(&t.0, &trunc_opts, &RUN, &p).unwrap();
+        assert!(trunc.truncated);
+        assert_eq!(trunc.entries.len(), 2);
+
+        // limit=0 returns empty and is not truncated.
+        let mut zero_opts = full_opts.clone();
+        zero_opts.limit = Some(0);
+        zero_opts.early_stop = true;
+        let zero = tree_query(&t.0, &zero_opts, &RUN, &p).unwrap();
+        assert!(!zero.truncated);
+        assert!(zero.entries.is_empty());
+
+        // min_depth=0 with limit=1 stops immediately on matching root.
+        let root_opts = TreeQueryOptions {
+            min_depth: 0,
+            entry_kind: "ps_dirs".into(),
+            powershell_order: true,
+            ignore_errors: true,
+            limit: Some(1),
+            early_stop: true,
+            ..Default::default()
+        };
+        let root_hit = tree_query(&t.0, &root_opts, &RUN, &p).unwrap();
+        assert!(!root_hit.truncated);
+        assert!(root_hit.early_stopped);
+        assert_eq!(root_hit.entries.len(), 1);
+        assert_eq!(root_hit.entries[0].rel_path, "");
+    }
+
+    #[test]
+    fn basename_and_ps_regex_unicode_parity_guards() {
+        let t = Temp::new();
+        t.write(".env", "a");
+        t.write("a.b.txt", "b");
+        t.write("plain", "c");
+        t.write("a.txt", "d");
+        t.write("abz.txt", "e");
+        std::fs::create_dir(t.0.join("dir.v1")).unwrap();
+        let p = pool("basename-regex").unwrap();
+
+        let base_re = |pat: &str, cs: bool| TreeQueryOptions {
+            powershell_order: true,
+            predicate: Some(Predicate::Text {
+                field: "basename".into(),
+                filter: GlobFilter {
+                    pattern: pat.into(),
+                    case_sensitive: cs,
+                    negate: false,
+                },
+                regex: true,
+                exact: None,
+            }),
+            ..Default::default()
+        };
+        let run_names = |dir: &Path, o: &TreeQueryOptions| {
+            tree_query(dir, o, &RUN, &p).map(|r| {
+                r.entries
+                    .into_iter()
+                    .map(|e| e.rel_path)
+                    .collect::<Vec<_>>()
+            })
+        };
+        assert_eq!(
+            run_names(&t.0, &base_re("^$", false)).unwrap(),
+            vec![".env"]
+        );
+        assert_eq!(
+            run_names(&t.0, &base_re("^a\\.b$", false)).unwrap(),
+            vec!["a.b.txt"]
+        );
+        assert_eq!(
+            run_names(&t.0, &base_re("^dir\\.v1$", false)).unwrap(),
+            vec!["dir.v1"]
+        );
+        // Dot, .* and negated classes must compile and run cleanly on ASCII filenames (R1-008/R1-009).
+        assert_eq!(
+            run_names(&t.0, &base_re("^.$", true)).unwrap(),
+            vec!["a.txt"]
+        );
+        assert_eq!(
+            run_names(&t.0, &base_re("^a.*z$", false)).unwrap(),
+            vec!["abz.txt"]
+        );
+        assert!(
+            run_names(&t.0, &base_re("^[^x]$", true))
+                .unwrap()
+                .contains(&"a.txt".to_string())
+        );
+        // .NET character-class subtraction, nested quantifiers, and Rust class set operators must fail closed.
+        assert!(run_names(&t.0, &base_re("^[a-z-[aeiou]]+$", true)).is_err());
+        assert!(run_names(&t.0, &base_re("[a&&b]", true)).is_err());
+        assert!(run_names(&t.0, &base_re("[a--b]", true)).is_err());
+        assert!(run_names(&t.0, &base_re("[a~~b]", true)).is_err());
+        assert!(run_names(&t.0, &base_re("^a++$", true)).is_err());
+        assert!(run_names(&t.0, &base_re("^a*+$", true)).is_err());
+        assert!(run_names(&t.0, &base_re("^a{1,2}+$", true)).is_err());
+        assert!(run_names(&t.0, &base_re("^a???$", true)).is_err());
+        // Valid lazy quantifiers stay supported.
+        assert_eq!(
+            run_names(&t.0, &base_re("^a.+?z$", false)).unwrap(),
+            vec!["abz.txt"]
+        );
+        // Double-star `**/` in PowerShell -like must fail closed (globset matches zero dirs, pwsh requires `/`).
+        let dbl_star = TreeQueryOptions {
+            powershell_order: true,
+            predicate: Some(Predicate::Text {
+                field: "name".into(),
+                filter: GlobFilter {
+                    pattern: "**/a.txt".into(),
+                    case_sensitive: false,
+                    negate: false,
+                },
+                regex: false,
+                exact: None,
+            }),
+            ..Default::default()
+        };
+        assert!(run_names(&t.0, &dbl_star).is_err());
+
+        // CJK + ASCII directory stays on fast path for case-insensitive regex.
+        let t_cjk = Temp::new();
+        t_cjk.write("多模态.txt", "cjk");
+        t_cjk.write("sovits_ok.txt", "hit");
+        let lit_o = TreeQueryOptions {
+            powershell_order: true,
+            predicate: Some(Predicate::Text {
+                field: "name".into(),
+                filter: GlobFilter {
+                    pattern: "sovits".into(),
+                    case_sensitive: false,
+                    negate: false,
+                },
+                regex: true,
+                exact: None,
+            }),
+            ..Default::default()
+        };
+        assert_eq!(run_names(&t_cjk.0, &lit_o).unwrap(), vec!["sovits_ok.txt"]);
+
+        // Long s (U+017F) and Kelvin sign (U+212A) fail closed under case-insensitive ASCII regex.
+        let t2 = Temp::new();
+        t2.write("\u{017F}.txt", "longs");
+        t2.write("sovits_ok.txt", "hit");
+        let s_o = TreeQueryOptions {
+            powershell_order: true,
+            predicate: Some(Predicate::Text {
+                field: "name".into(),
+                filter: GlobFilter {
+                    pattern: "^s".into(),
+                    case_sensitive: false,
+                    negate: false,
+                },
+                regex: true,
+                exact: None,
+            }),
+            ..Default::default()
+        };
+        assert!(run_names(&t2.0, &s_o).is_err());
+
+        let t4 = Temp::new();
+        t4.write("\u{212A}.txt", "kelvin");
+        let k_o = TreeQueryOptions {
+            powershell_order: true,
+            predicate: Some(Predicate::Text {
+                field: "name".into(),
+                filter: GlobFilter {
+                    pattern: "k".into(),
+                    case_sensitive: false,
+                    negate: false,
+                },
+                regex: true,
+                exact: None,
+            }),
+            ..Default::default()
+        };
+        assert!(run_names(&t4.0, &k_o).is_err());
+
+        // Emoji (non-BMP surrogate pair) must fail closed on `.` / `[^...]` patterns,
+        // yet succeed cleanly on literal alternation patterns without `.` / `[^...]`.
+        let t3 = Temp::new();
+        t3.write("\u{1F600}", "emoji");
+        t3.write("sovits", "hit");
+        assert_eq!(run_names(&t3.0, &lit_o).unwrap(), vec!["sovits"]);
+        let dot_o = TreeQueryOptions {
+            powershell_order: true,
+            predicate: Some(Predicate::Text {
+                field: "name".into(),
+                filter: GlobFilter {
+                    pattern: "^.$".into(),
+                    case_sensitive: true,
+                    negate: false,
+                },
+                regex: true,
+                exact: None,
+            }),
+            ..Default::default()
+        };
+        assert!(run_names(&t3.0, &dot_o).is_err());
+
+        // Exact (-eq/-ceq) and wildcard (-like/-clike) fail closed on non-ASCII candidates
+        // such as soft hyphen U+00AD, café, and CJK (R1-001/R1-003/R1-010).
+        let t5 = Temp::new();
+        t5.write("a\u{00AD}b.txt", "shy");
+        let exact_o = TreeQueryOptions {
+            powershell_order: true,
+            predicate: Some(Predicate::Text {
+                field: "basename".into(),
+                filter: GlobFilter {
+                    pattern: "^ab$".into(),
+                    case_sensitive: true,
+                    negate: false,
+                },
+                regex: true,
+                exact: Some("ab".into()),
+            }),
+            ..Default::default()
+        };
+        assert!(run_names(&t5.0, &exact_o).is_err());
+        assert_eq!(run_names(&t.0, &exact_o).unwrap(), Vec::<String>::new());
+
+        let t6 = Temp::new();
+        t6.write("caf\u{00E9}", "cafe");
+        let like_o = TreeQueryOptions {
+            powershell_order: true,
+            predicate: Some(Predicate::Text {
+                field: "basename".into(),
+                filter: GlobFilter {
+                    pattern: "caf?".into(),
+                    case_sensitive: true,
+                    negate: false,
+                },
+                regex: false,
+                exact: None,
+            }),
+            ..Default::default()
+        };
+        assert!(run_names(&t6.0, &like_o).is_err());
+        // Pure ASCII -like succeeds cleanly.
+        let like_ascii = TreeQueryOptions {
+            powershell_order: true,
+            predicate: Some(Predicate::Text {
+                field: "basename".into(),
+                filter: GlobFilter {
+                    pattern: "a?z".into(),
+                    case_sensitive: false,
+                    negate: false,
+                },
+                regex: false,
+                exact: None,
+            }),
+            ..Default::default()
+        };
+        assert_eq!(run_names(&t.0, &like_ascii).unwrap(), vec!["abz.txt"]);
     }
 }
 // Compile once per request; both disk and volume walks use the same pruning rules.

@@ -7,7 +7,11 @@ import {
   numberArg,
   paths,
   type Platform,
+  PS_COMMON_ALIASES,
+  PS_COMMON_PARAMS,
+  type PsParamSpec,
   psSwitchValue,
+  resolvePsParam,
   splitPsParam,
   supported,
   unwrap,
@@ -109,6 +113,40 @@ function parsePsAttributes(rawClauses: string[]): { clauses: AttrClause[]; menti
   }
   return { clauses, mentionsHidden };
 }
+const GCI_PARAMS: PsParamSpec = {
+  all: [
+    ...PS_COMMON_PARAMS,
+    "attributes",
+    "depth",
+    "directory",
+    "exclude",
+    "file",
+    "filter",
+    "followsymlink",
+    "force",
+    "hidden",
+    "include",
+    "literalpath",
+    "name",
+    "path",
+    "readonly",
+    "recurse",
+    "system",
+  ],
+  aliases: {
+    ...PS_COMMON_ALIASES,
+    ad: "directory",
+    af: "file",
+    ah: "hidden",
+    ar: "readonly",
+    as: "system",
+    h: "hidden",
+    lp: "literalpath",
+    pspath: "literalpath",
+    r: "recurse",
+    s: "recurse",
+  },
+};
 function readGci(raw: string[], p: Platform, cwd: string, silent: boolean) {
   const o: TreeQueryOptions = {
     entry_kind: "all",
@@ -135,39 +173,40 @@ function readGci(raw: string[], p: Platform, cwd: string, silent: boolean) {
     attrParsed: { clauses: AttrClause[]; mentionsHidden: boolean } | undefined;
   for (let i = 0; i < raw.length; i++) {
     const param = splitPsParam(raw[i]);
-    const t = param.name;
-    const arg = (isPath = false) =>
-      param.value !== undefined ? word(param.value, p, isPath) : word(raw[++i], p, isPath);
+    const t = resolvePsParam(param.name, GCI_PARAMS);
+    const arg = (isPath = false) => {
+      if (param.value !== undefined) return word(param.value, p, isPath);
+      const next = raw[++i];
+      supported(next !== undefined && !/^[-\u2013\u2014\u2015][A-Za-z?]/.test(next));
+      return word(next, p, isPath);
+    };
     const values = (isPath = false) => {
+      if (param.value === undefined) {
+        const next = raw[i + 1];
+        supported(next !== undefined && !/^[-\u2013\u2014\u2015][A-Za-z?]/.test(next));
+      }
       const col = collectCommaTokens(raw, param.value !== undefined ? i : ++i, p, param.value);
       i = col.end;
       return commaWords(col.tokens, p, isPath);
     };
     switch (t) {
-      case "-r":
-      case "-s":
       case "-recurse":
         mark("recurse");
         recurse = psSwitchValue(param.value);
         break;
       case "-file":
-      case "-af":
         mark("file");
         file = psSwitchValue(param.value);
         break;
       case "-directory":
-      case "-ad":
         mark("directory");
         dir = psSwitchValue(param.value);
         break;
       case "-hidden":
-      case "-ah":
-      case "-h":
         mark("hidden");
         hidden = psSwitchValue(param.value);
         break;
       case "-system":
-      case "-as":
         mark("system");
         system = psSwitchValue(param.value);
         break;
@@ -183,16 +222,20 @@ function readGci(raw: string[], p: Platform, cwd: string, silent: boolean) {
         mark("name");
         names = psSwitchValue(param.value);
         break;
-      case "-ea":
       case "-erroraction":
         mark("ea");
         supported(/^(silentlycontinue|ignore|0)$/i.test(arg(false)));
         o.ignore_errors = true;
         break;
-      case "-filter":
+      case "-filter": {
         mark("filter");
-        (o.all_name_globs ??= []).push(glob(arg(false), false));
+        const filterVal = arg(false);
+        // Win32 FindFirstFile DOS wildcards (`*.*`, trailing `.`, `?`, `<>"`) differ from globset; fail closed to pwsh.
+        if (p === "win32")
+          supported(!filterVal.includes("*.*") && !filterVal.endsWith(".") && !/[?<>"[\]{}]/.test(filterVal));
+        (o.all_name_globs ??= []).push(glob(filterVal, false));
         break;
+      }
       case "-include":
         mark("include");
         o.name_globs = values(false).map((g) => glob(g, false));
@@ -206,8 +249,6 @@ function readGci(raw: string[], p: Platform, cwd: string, silent: boolean) {
         attrParsed = parsePsAttributes(values(false));
         break;
       case "-literalpath":
-      case "-lp":
-      case "-pspath":
         mark("path");
         literal = true;
         inputs.push(...values(true));

@@ -440,10 +440,25 @@ pub fn scan_dir_entries(dir: &Path, need_metadata: bool) -> io::Result<Vec<DirEn
 #[cfg(windows)]
 pub use windows::{
     DirHandle, RawDirEntry, dir_handle_is_empty, entry_info, exact_path, long_path, mtime_ns,
-    open_dir_child, open_dir_child_access, open_dir_exact, open_dir_root, ps_sort_key,
-    scan_dir_entries, scan_dir_handle, scan_dir_handle_streaming, shell_culture, volume_serial,
-    wide_exact,
+    open_dir_child, open_dir_child_access, open_dir_exact, open_dir_root,
+    ps_has_nonstandard_ascii_case, ps_sort_key, scan_dir_entries, scan_dir_handle,
+    scan_dir_handle_streaming, shell_culture, volume_serial, wide_exact,
 };
+
+fn is_nonstandard_ascii_case_locale_name(name: &str) -> bool {
+    let lower = name.trim().to_ascii_lowercase();
+    if lower.is_empty() {
+        return false;
+    }
+    let primary = lower.split(['-', '_', '.', '@']).next().unwrap_or_default();
+    if matches!(primary, "tr" | "az" | "cu") {
+        return true;
+    }
+    lower
+        .split(['.', '@'])
+        .next()
+        .is_some_and(|tag| tag.ends_with("-posix") || tag.ends_with("_posix"))
+}
 
 #[cfg(unix)]
 pub fn long_path(path: &Path) -> std::path::PathBuf {
@@ -453,6 +468,18 @@ pub fn long_path(path: &Path) -> std::path::PathBuf {
 #[cfg(unix)]
 pub fn ps_sort_key(name: &str) -> Vec<u8> {
     name.to_lowercase().into_bytes()
+}
+
+#[cfg(unix)]
+pub fn ps_has_nonstandard_ascii_case() -> bool {
+    for key in ["LC_ALL", "LC_CTYPE", "LANG"] {
+        if let Ok(val) = std::env::var(key)
+            && !val.trim().is_empty()
+        {
+            return is_nonstandard_ascii_case_locale_name(&val);
+        }
+    }
+    false
 }
 
 #[cfg(windows)]
@@ -472,6 +499,30 @@ mod windows {
     };
 
     const FILETIME_EPOCH: i128 = 116_444_736_000_000_000;
+
+    pub fn ps_has_nonstandard_ascii_case() -> bool {
+        use winapi::um::winnls::GetUserDefaultLocaleName;
+        static NONSTANDARD: OnceLock<bool> = OnceLock::new();
+        *NONSTANDARD.get_or_init(|| {
+            let mut locale = [0u16; 85];
+            let n = unsafe { GetUserDefaultLocaleName(locale.as_mut_ptr(), locale.len() as i32) };
+            if n <= 0 {
+                return true;
+            }
+            let name = String::from_utf16_lossy(&locale[..n as usize - 1]);
+            if is_nonstandard_ascii_case_locale_name(&name) {
+                return true;
+            }
+            for key in ["LC_ALL", "LC_CTYPE", "LANG"] {
+                if let Ok(val) = std::env::var(key)
+                    && !val.trim().is_empty()
+                {
+                    return is_nonstandard_ascii_case_locale_name(&val);
+                }
+            }
+            false
+        })
+    }
 
     // Get-ChildItem orders each directory with .NET's CurrentCultureIgnoreCase. Use
     // the system ICU collation before native -First/-Skip/aggregate pushdown.

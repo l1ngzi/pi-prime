@@ -17,7 +17,14 @@ import type {
 import { MAX_OUTPUT_BYTES, OutputBuffer, utf8FloorBoundary } from "./output.ts";
 import type { TerminalOutput } from "./runtime.ts";
 import { supported } from "./shell-lexer.ts";
-import { and, canPushPredicate, glob, stripPredicateForRust } from "./shell-predicates.ts";
+import {
+  and,
+  canPushPredicate,
+  glob,
+  hasNonStandardAsciiCaseLocale,
+  isPsRegexPortable,
+  stripPredicateForRust,
+} from "./shell-predicates.ts";
 import { planFastPath, type ShellPlan, type Source, type Target } from "./shell-plan.ts";
 import {
   doubleField,
@@ -147,17 +154,24 @@ const whereFieldMap: Record<string, string> = {
   mode: "Mode",
   extension: "Extension",
 };
-function psWildcardMatch(text: string, pattern: string, caseSensitive: boolean): boolean | undefined {
-  // Backtick escapes and bracket character classes have subtle PowerShell rules; defer them cleanly.
-  if (pattern.includes("`") || pattern.includes("[")) return undefined;
+function psWildcardMatch(
+  text: string,
+  pattern: string,
+  caseSensitive: boolean,
+  locale?: string,
+): boolean | undefined {
+  // Backtick escapes, bracket character classes, non-standard case locales (tr/az/cu/POSIX), and non-ASCII strings/patterns have culture/UTF-16 rules; defer cleanly.
+  if (!caseSensitive && hasNonStandardAsciiCaseLocale(locale)) return undefined;
+  if (pattern.includes("`") || pattern.includes("[") || /[^\x00-\x7f]/.test(text) || /[^\x00-\x7f]/.test(pattern))
+    return undefined;
   const re = "^" + pattern.replace(/[.+^${}()|\\]/g, "\\$&").replaceAll("*", "[\\s\\S]*").replaceAll("?", "[\\s\\S]") + "$";
   return new RegExp(re, caseSensitive ? "" : "i").test(text);
 }
-function evalWhere(row: Row, p: Predicate): boolean | undefined {
+function evalWhere(row: Row, p: Predicate, locale?: string): boolean | undefined {
   switch (p.op) {
     case "all": {
       for (const term of p.terms) {
-        const hit = evalWhere(row, term);
+        const hit = evalWhere(row, term, locale);
         if (hit === undefined) return undefined;
         if (!hit) return false;
       }
@@ -165,14 +179,14 @@ function evalWhere(row: Row, p: Predicate): boolean | undefined {
     }
     case "any": {
       for (const term of p.terms) {
-        const hit = evalWhere(row, term);
+        const hit = evalWhere(row, term, locale);
         if (hit === undefined) return undefined;
         if (hit) return true;
       }
       return false;
     }
     case "not": {
-      const hit = evalWhere(row, p.term);
+      const hit = evalWhere(row, p.term, locale);
       return hit === undefined ? undefined : !hit;
     }
     case "kind":
@@ -216,8 +230,9 @@ function evalWhere(row: Row, p: Predicate): boolean | undefined {
       if (v !== null && typeof v !== "string" && !isDirInfo(v)) return undefined;
       let hit: boolean | undefined;
       if (p.exact !== undefined) {
-        // DirectoryInfo does not equal strings under PowerShell -eq, and non-ASCII strings require .NET Unicode normalization.
+        // DirectoryInfo does not equal strings under PowerShell -eq, and non-ASCII strings / non-standard case locales require .NET collation.
         if (isDirInfo(v)) return undefined;
+        if (!p.filter.case_sensitive && hasNonStandardAsciiCaseLocale(locale)) return undefined;
         if (v === null) hit = false;
         else {
           if (/[^\x00-\x7f]/.test(v) || /[^\x00-\x7f]/.test(p.exact)) return undefined;
@@ -226,14 +241,17 @@ function evalWhere(row: Row, p: Predicate): boolean | undefined {
       } else {
         const s = v === null ? "" : isDirInfo(v) ? v.path : v;
         if (p.regex) {
-          // Only run JS RegExp for pure ASCII literal-metacharacter escapes; defer all .NET escapes (\a,\b,\d,\e,\s,\w,\A,\Z,\p,\1, etc.) and (?...) groups to pwsh.
-          if (/(?:\(\?|\\[^.*+?^${}()|[\]\\/-])/.test(p.filter.pattern)) return undefined;
+          // Only run JS RegExp for portable ASCII regexes; defer .NET escapes, character-class subtraction, nested quantifiers, non-standard case locales, U+2028/U+2029/\r line terminators, and Unicode case-folding edge cases to pwsh.
+          if (!isPsRegexPortable(p.filter.pattern)) return undefined;
+          if (!p.filter.case_sensitive && (hasNonStandardAsciiCaseLocale(locale) || /[\u0130\u212A]/.test(s)))
+            return undefined;
+          if (/[\r\u2028\u2029]/.test(s)) return undefined;
           try {
             hit = new RegExp(p.filter.pattern, p.filter.case_sensitive ? "" : "i").test(s);
           } catch {
             return undefined;
           }
-        } else hit = psWildcardMatch(s, p.filter.pattern, p.filter.case_sensitive);
+        } else hit = psWildcardMatch(s, p.filter.pattern, p.filter.case_sensitive, locale);
       }
       if (hit === undefined) return undefined;
       return hit !== Boolean(p.filter.negate);
@@ -377,7 +395,8 @@ function pushTree(
   const countMember = member === "count" || member === "array_count";
   let counted = false,
     aggregate: Extract<Stage, { op: "measure" }> | undefined,
-    grouped = false;
+    grouped = false,
+    multiBudget: { skip: number; first: number } | undefined;
   const postFiltered = Boolean(source.attrFilter || source.impossible || source.strictAfterMs !== undefined);
   if (source.maxResults !== undefined && !postFiltered) {
     o.limit = source.maxResults;
@@ -394,6 +413,25 @@ function pushTree(
       if (stages[0].expand || stages[0].columns)
         stages[0] = { op: "select", expand: stages[0].expand, columns: stages[0].columns };
       else stages.shift();
+    }
+  } else if (!single && !postFiltered && !source.sortPath && source.maxResults === undefined && source.style === "gci") {
+    const select = stages[0];
+    if (
+      select?.op === "select" &&
+      !select.unique &&
+      select.first !== undefined &&
+      select.first > 0 &&
+      select.last === undefined &&
+      select.skipLast === undefined &&
+      (select.skip ?? 0) + select.first <= 2_000_000
+    ) {
+      const afterOp = select.expand || select.columns ? "select" : stages[1]?.op;
+      if (afterOp !== "sls" && afterOp !== "rollup") {
+        multiBudget = { skip: select.skip ?? 0, first: select.first };
+        if (select.expand || select.columns)
+          stages[0] = { op: "select", expand: select.expand, columns: select.columns };
+        else stages.shift();
+      }
     }
   } else if (single && !postFiltered && !source.sortPath && source.maxResults === undefined) {
     const sort = stages[0];
@@ -457,6 +495,7 @@ function pushTree(
     o.max_collect = Math.max(o.max_collect ?? 0, Math.min(2_000_000, (o.skip ?? 0) + o.limit));
   const s = stages[0];
   if (
+    !multiBudget &&
     !postFiltered &&
     source.maxResults === undefined &&
     ((s?.op === "measure" && !s.field && !s.stats.length) || s?.op === "wc")
@@ -465,10 +504,11 @@ function pushTree(
     counted = true;
     stages.shift();
     if (s.op === "measure") aggregate = s;
-  } else if (!postFiltered && source.maxResults === undefined && !stages.length && countMember) {
+  } else if (!multiBudget && !postFiltered && source.maxResults === undefined && !stages.length && countMember) {
     o.mode = "count";
     counted = true;
   } else if (
+    !multiBudget &&
     !postFiltered &&
     o.limit === undefined &&
     o.tail === undefined &&
@@ -482,6 +522,7 @@ function pushTree(
     aggregate = s;
     stages.shift();
   } else if (
+    !multiBudget &&
     !postFiltered &&
     s?.op === "group" &&
     s.field === "Extension" &&
@@ -496,7 +537,18 @@ function pushTree(
     grouped = true;
     stages.shift();
   }
-  return { o, counted, aggregate, grouped };
+  if (
+    source.style === "gci" &&
+    o.powershell_order &&
+    (o.mode ?? "entries") === "entries" &&
+    (!o.sort_by || o.sort_by === "none") &&
+    o.tail === undefined &&
+    o.limit !== undefined &&
+    o.limit > 0
+  ) {
+    o.early_stop = true;
+  }
+  return { o, counted, aggregate, grouped, multiBudget };
 }
 function selectsGroupScalars(stages: Stage[]): boolean {
   for (const s of stages) {
@@ -554,7 +606,12 @@ async function tree(
   code: number;
   spilled?: { result: SpillResult; logPath: string };
 }> {
-  const { o, counted, aggregate, grouped } = pushTree(source, stages, plan.member, plan.targets.length === 1);
+  const { o, counted, aggregate, grouped, multiBudget } = pushTree(
+    source,
+    stages,
+    plan.member,
+    plan.targets.length === 1,
+  );
   const rows: Row[] = [];
   let matched = 0;
   const stats: MeasureStats = { count: 0, sum: 0, min: null, max: null, avg: null };
@@ -656,11 +713,28 @@ async function tree(
     return { rows, consumedMember: false, code: 0 };
   }
   for (const t of plan.targets) {
+    let remainingBudget: number | undefined;
+    if (multiBudget) {
+      remainingBudget = multiBudget.skip + multiBudget.first - rows.length;
+      if (remainingBudget <= 0) break;
+    }
     const info = await lstat(t.path);
     supported(!info.isSymbolicLink() || source.style === "find");
     if (source.style === "fd") supported(info.isDirectory());
     if (source.impossible) continue;
     const options = { ...o, path_prefix: t.display };
+    if (remainingBudget !== undefined) {
+      options.skip = 0;
+      options.limit = remainingBudget;
+      options.max_collect = Math.max(options.max_collect ?? 0, Math.min(2_000_000, remainingBudget));
+      if (
+        source.style === "gci" &&
+        options.powershell_order &&
+        (!options.sort_by || options.sort_by === "none")
+      ) {
+        options.early_stop = true;
+      }
+    }
     if (
       source.plainChildren &&
       !t.wildcard &&
@@ -794,6 +868,11 @@ async function tree(
         rows.push(scalar(value));
       }
     }
+  }
+  if (multiBudget) {
+    if (multiBudget.skip > 0) rows.splice(0, multiBudget.skip);
+    if (rows.length > multiBudget.first) rows.splice(multiBudget.first);
+    matched = rows.length;
   }
   if (source.maxResults !== undefined && rows.length > source.maxResults) {
     rows.splice(source.maxResults);
@@ -1142,8 +1221,9 @@ async function outputRows(
     if (s.op === "where") {
       const filtered: Row[] = [];
       let ok = true;
+      const locale = culture?.formatLocale ?? culture?.uiLocale;
       for (const row of rows) {
-        const keep = evalWhere(row, s.predicate);
+        const keep = evalWhere(row, s.predicate, locale);
         if (keep === undefined) {
           ok = false;
           break;

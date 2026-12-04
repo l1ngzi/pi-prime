@@ -43,8 +43,21 @@ export function tokenize(source: string, platform: Platform): string[] {
       quote = c;
       continue;
     }
-    // PowerShell accepts Unicode curly quotes as string delimiters; fail closed to pwsh.
-    if (win) supported(!/[\u2018\u2019\u201A\u201B\u201C\u201D\u201E\u201F]/.test(c));
+    // PowerShell accepts Unicode curly quotes as string delimiters and Unicode dashes (–/—/―) as parameter prefixes; fail closed to pwsh.
+    if (win) {
+      supported(!/[\u2018\u2019\u201A\u201B\u201C\u201D\u201E\u201F]/.test(c));
+      if (/[\u2013\u2014\u2015]/.test(c)) {
+        if (!stack.length) supported(start >= 0);
+        else supported(i > 0 && !/[\s{(|;,&]/.test(source[i - 1]));
+      }
+    }
+    if (win && c === tick && (source[i + 1] === "\n" || (source[i + 1] === "\r" && source[i + 2] === "\n"))) {
+      // PowerShell treats backtick-newline attached to a bareword as an escaped literal newline inside that token, not a line continuation.
+      if (!stack.length) supported(start < 0);
+      else supported(i === 0 || /[\s{(|;,&]/.test(source[i - 1]));
+      i += source[i + 1] === "\r" ? 2 : 1;
+      continue;
+    }
     if (
       (win && c === tick) ||
       (!win && c === "\\") ||
@@ -159,6 +172,56 @@ export function splitPsParam(token: string): { name: string; value?: string } {
   if (!m) return { name: token.toLowerCase() };
   supported(m[2].length > 0);
   return { name: m[1].toLowerCase(), value: m[2] };
+}
+export interface PsParamSpec {
+  all: readonly string[];
+  aliases?: Record<string, string>;
+}
+export const PS_COMMON_PARAMS = [
+  "debug",
+  "erroraction",
+  "errorvariable",
+  "informationaction",
+  "informationvariable",
+  "outbuffer",
+  "outvariable",
+  "pipelinevariable",
+  "progressaction",
+  "verbose",
+  "warningaction",
+  "warningvariable",
+] as const;
+export const PS_COMMON_ALIASES: Record<string, string> = {
+  db: "debug",
+  ea: "erroraction",
+  ev: "errorvariable",
+  infa: "informationaction",
+  iv: "informationvariable",
+  ob: "outbuffer",
+  ov: "outvariable",
+  proga: "progressaction",
+  pv: "pipelinevariable",
+  vb: "verbose",
+  wa: "warningaction",
+  wv: "warningvariable",
+};
+export function resolvePsParam(raw: string, spec: PsParamSpec): string {
+  if (!raw.startsWith("-")) return raw;
+  const body = raw.slice(1);
+  if (!body) return raw;
+  if (spec.all.includes(body)) return raw;
+  const alias = spec.aliases?.[body];
+  if (alias !== undefined) return "-" + alias;
+  const hits = new Set<string>();
+  for (const p of spec.all) {
+    if (p.startsWith(body)) hits.add(p);
+  }
+  if (spec.aliases) {
+    for (const [k, target] of Object.entries(spec.aliases)) {
+      if (k.startsWith(body)) hits.add(target);
+    }
+  }
+  return hits.size === 1 ? "-" + hits.values().next().value : raw;
 }
 export function psSwitchValue(value: string | undefined): boolean {
   if (value === undefined || /^\$true$/i.test(value)) return true;
@@ -346,12 +409,18 @@ export function unwrap(
     supported(/^(dir|where(?:\.exe)?)$/i.test(tokens[0]));
   }
   const pipeline: string[][] = [[]];
+  let afterPipe = false;
   for (const t of tokens) {
+    if (t === "\n" && afterPipe) continue;
     supported(!["&&", ";", "\n"].includes(t));
     if (t === "|") {
       supported(pipeline.at(-1)!.length);
       pipeline.push([]);
-    } else pipeline.at(-1)!.push(t);
+      afterPipe = true;
+    } else {
+      pipeline.at(-1)!.push(t);
+      afterPipe = false;
+    }
   }
   supported(pipeline.at(-1)!.length);
   return { cwd, locations, pipeline, silent, lastExit, member, cmd };

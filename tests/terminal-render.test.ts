@@ -124,3 +124,66 @@ test("only ordinary empty polls collapse; cancellation and log paths remain visi
   view.updateResult(done({ exit_code: 0, full_output_path: "C:/logs/full.log" }));
   assert.ok(plain(view).includes("full log C:/logs/full.log"), "completed sessions retain their saved log path");
 });
+
+test("live terminal cards animate spinner, show wait budget, avoid invisible-token noise, and trim ConPTY trailing padding", () => {
+  const execView = component("exec_command", { cmd: "python train.py" });
+  execView.updateResult(done({ session_id: 3, wall_time_seconds: 0, original_token_count: 8, output: "" }), true);
+  let text = plain(execView);
+  assert.ok(text.includes("◐ #3 running · 0.0s / 10.0s · waiting for output…"), text);
+  assert.ok(!text.includes("~8 tokens"), "control-only bytes must not display a token count alongside waiting hint");
+
+  execView.updateResult(done({ session_id: 3, wall_time_seconds: 0.5, output: "" }), true);
+  assert.ok(plain(execView).includes("◓ #3 running · 0.5s / 10.0s · waiting for output…"));
+
+  execView.updateResult(done({ session_id: 3, wall_time_seconds: 1.0, output: "step 1", original_token_count: 312 }), true);
+  text = plain(execView);
+  assert.ok(text.includes("◑ #3 running · 1.0s / 10.0s · ~312 tokens"), text);
+  assert.ok(!text.includes("waiting for output…"));
+
+  execView.updateResult(done({ session_id: 3, wall_time_seconds: 1.5, output: "step 2", original_token_count: 1460 }), true);
+  assert.ok(plain(execView).includes("◒ #3 running · 1.5s / 10.0s · ~1.5k tokens"));
+
+  execView.updateResult(done({ session_id: 3, wall_time_seconds: 10.1, output: "step 3", original_token_count: 200 }), true);
+  text = plain(execView);
+  assert.ok(text.includes("#3 running · 10.1s · ~200 tokens") && !text.includes("/ 10.0s"), text);
+
+  // Truncated with max_output_tokens=0 (empty visible output) must not say waiting for output.
+  execView.updateResult(done({ session_id: 3, wall_time_seconds: 2.0, output: "", truncated: true, original_token_count: 1200 }), true);
+  text = plain(execView);
+  assert.ok(text.includes("truncated (~1.2k tokens)") && !text.includes("waiting for output…"), text);
+
+  // Settled live session uses fixed glyph and omits budget and non-truncated live token count.
+  execView.updateResult(done({ session_id: 3, wall_time_seconds: 1.5, output: "step 2", original_token_count: 1450 }), false);
+  text = plain(execView);
+  assert.ok(text.includes("◐ #3 running · 1.5s") && !text.includes("/ 10.0s") && !text.includes("~1.5k tokens"), text);
+
+  // TTY exec without explicit yield_time_ms omits the 10s pipe budget.
+  const ttyView = component("exec_command", { cmd: "interactive", tty: true });
+  ttyView.updateResult(done({ session_id: 4, wall_time_seconds: 0.5, output: "" }), true);
+  text = plain(ttyView);
+  assert.ok(text.includes("◓ #4 running · 0.5s · waiting for output…") && !text.includes("/ 10.0s"), text);
+
+  // write_stdin shows live budget only when yield_time_ms is explicit, and still collapses when settled empty.
+  const implicitPoll = component("write_stdin", { session_id: 5 });
+  implicitPoll.updateResult(done({ session_id: 5, wall_time_seconds: 0.5, output: "" }), true);
+  text = plain(implicitPoll);
+  assert.ok(text.includes("◓ #5 running · 0.5s · waiting for output…") && !text.includes("/ 30.0s"), text);
+
+  const explicitPoll = component("write_stdin", { session_id: 5, yield_time_ms: 600_000 });
+  explicitPoll.updateResult(done({ session_id: 5, wall_time_seconds: 1.0, output: "" }), true);
+  assert.ok(plain(explicitPoll).includes("◑ #5 running · 1.0s / 300.0s · waiting for output…"));
+  explicitPoll.updateResult(done({ session_id: 5, wall_time_seconds: 300, output: "" }), false);
+  assert.ok(plain(explicitPoll).includes("#5 ⋯ no new output · 300.0s · running"));
+
+  // ConPTY 120-column space-padded rows must not wrap into blank lines in a 40-column pane while preserving indent.
+  const padded = component("exec_command", { cmd: "tty-cmd", tty: true });
+  padded.updateResult(done({
+    exit_code: 0,
+    output: `  first${" ".repeat(113)}\n  second${" ".repeat(112)}\n`,
+  }), false);
+  const narrowLines = padded.render(40).map(stripVTControlCharacters).map(line => line.trimEnd());
+  const firstIdx = narrowLines.findIndex(line => line.includes("  first"));
+  const secondIdx = narrowLines.findIndex(line => line.includes("  second"));
+  assert.ok(firstIdx >= 0 && secondIdx === firstIdx + 1, JSON.stringify(narrowLines));
+  fits(padded);
+});

@@ -58,24 +58,45 @@ export function isOutput(details: unknown): details is TerminalOutput {
   return !!details && typeof details === "object" && typeof (details as TerminalOutput).wall_time_seconds === "number" && typeof (details as TerminalOutput).output === "string";
 }
 
-export function statusLine(output: TerminalOutput, theme: Theme): string {
-  const status = output.session_id !== undefined ? theme.fg(sessionColor(output.session_id), `◐ #${output.session_id} running`)
+const SPINNER = ["◐", "◓", "◑", "◒"] as const;
+const MAX_WAIT_MS = 300_000;
+
+export function statusLine(output: TerminalOutput, theme: Theme, options?: { live?: boolean; waitMs?: number }): string {
+  const live = Boolean(options?.live);
+  const glyph = live ? SPINNER[Math.floor(Math.max(0, output.wall_time_seconds) * 2) % SPINNER.length]! : "◐";
+  const status = output.session_id !== undefined ? theme.fg(sessionColor(output.session_id), `${glyph} #${output.session_id} running`)
     : output.termination_reason === "ctrl_c" ? theme.fg("warning", `■ terminated (Ctrl+C) · exit ${output.exit_code}`)
     : output.exit_code === 0 ? theme.fg("success", "✓ exit 0") : theme.fg("error", `✗ exit ${output.exit_code}`);
-  let line = status + theme.fg("dim", ` · ${seconds(output.wall_time_seconds)}`);
+  const waitMs = options?.waitMs;
+  const elapsed = live && waitMs !== undefined && waitMs >= 1000 && output.wall_time_seconds <= waitMs / 1000
+    ? `${seconds(output.wall_time_seconds)} / ${seconds(waitMs / 1000)}`
+    : seconds(output.wall_time_seconds);
+  const hasVisibleOutput = Boolean(output.output.trim());
+  let line = status + theme.fg("dim", ` · ${elapsed}`);
+  if (live && output.session_id !== undefined && !hasVisibleOutput && !output.truncated && !output.stdin_pending_bytes && !output.interrupt_sent) {
+    line += theme.fg("dim", " · waiting for output…");
+  }
   if (output.interrupt_sent && !output.termination_reason) line += theme.fg("dim", " · Ctrl+C sent");
   if (output.cancelled) line += theme.fg("dim", " · wait cancelled");
   if (output.stdin_pending_bytes) line += theme.fg("dim", ` · ${output.stdin_pending_bytes} stdin bytes pending`);
   if (output.truncated) line += theme.fg("dim", ` · truncated (~${(output.original_token_count / 1000).toFixed(1)}k tokens)`);
+  else if (live && hasVisibleOutput && output.original_token_count > 0) {
+    const tokens = output.original_token_count >= 1000 ? `${(output.original_token_count / 1000).toFixed(1)}k` : String(output.original_token_count);
+    line += theme.fg("dim", ` · ~${tokens} tokens`);
+  }
   if (output.full_output_path) line += theme.fg("dim", output.log_truncated ? " · partial log " : " · full log ") + theme.fg("muted", output.full_output_path);
   return line;
 }
 
 export function styleOutput(output: TerminalOutput, theme: Theme): string {
-  const text = output.output.replace(/[ \t]+$/, "").replace(/\r?\n$/, "");
+  const text = output.output.replace(/\r?\n$/, "");
   if (!text.trim()) return "";
-  return text.split("\n").map(line => line === "... output truncated ..."
-    ? theme.fg("dim", "┄┄ output truncated ┄┄") : theme.fg("toolOutput", line)).join("\n");
+  return text.split("\n").map(raw => {
+    // ConPTY pads erased rows to 120 cols; strip trailing whitespace so narrow panes don't wrap blank lines.
+    const line = raw.replace(/[ \t]+$/, "");
+    return line === "... output truncated ..."
+      ? theme.fg("dim", "┄┄ output truncated ┄┄") : theme.fg("toolOutput", line);
+  }).join("\n");
 }
 
 function preview(text: string, theme: Theme, expanded: boolean, keyHint: Context["keyHint"], input = false): Component {
@@ -89,7 +110,7 @@ function call(heading: Component, theme: Theme, context: Context): Component {
   return box;
 }
 
-function renderResult(result: AgentToolResult<unknown>, options: ToolRenderResultOptions, theme: Theme, context: Context, input = ""): Component {
+function renderResult(result: AgentToolResult<unknown>, options: ToolRenderResultOptions, theme: Theme, context: Context, input = "", defaultWaitMs?: number): Component {
   const output = result.details;
   context.state.tone = options.isPartial || (isOutput(output) && output.session_id !== undefined) ? "pending"
     : isOutput(output) && output.exit_code === 0 && !context.isError ? "success" : "error";
@@ -99,7 +120,10 @@ function renderResult(result: AgentToolResult<unknown>, options: ToolRenderResul
   if (isOutput(output)) {
     const styled = styleOutput(output, theme);
     if (styled) parts.push(preview(styled, theme, options.expanded, context.keyHint));
-    parts.push(new Text(statusLine(output, theme), 0, 0));
+    const waitMs = context.args?.yield_time_ms !== undefined
+      ? Math.min(MAX_WAIT_MS, Math.max(0, context.args.yield_time_ms))
+      : defaultWaitMs;
+    parts.push(new Text(statusLine(output, theme, { live: options.isPartial, waitMs }), 0, 0));
   } else {
     const text = result.content.map(block => block.type === "text" ? block.text : "").join("\n").trim();
     if (text) parts.push(new Text(theme.fg("error", text), 0, 0));
@@ -122,7 +146,9 @@ export const execRenderers = {
     const title = cmd.split("\n").map((line, i) => theme.fg("toolTitle", theme.bold(`${i ? "" : prompt}${line}`))).join("\n");
     return call(new Heading(title, meta), theme, context);
   },
-  renderResult,
+  renderResult(result: AgentToolResult<unknown>, options: ToolRenderResultOptions, theme: Theme, context: Context): Component {
+    return renderResult(result, options, theme, context, "", context.args?.tty ? undefined : 10_000);
+  },
 };
 
 export const writeRenderers = {

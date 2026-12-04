@@ -3,7 +3,11 @@ import {
   commaWords,
   numberArg,
   type Platform,
+  PS_COMMON_ALIASES,
+  PS_COMMON_PARAMS,
+  type PsParamSpec,
   psSwitchValue,
+  resolvePsParam,
   splitPsParam,
   supported,
   tokenize,
@@ -55,14 +59,90 @@ export function addDotNetMonths(baseMs: number, months: number): number {
   return out.getTime();
 }
 
-const rustTextFields = new Set(["name", "extension", "fullname", "path", "shell_path"]);
-export function canPushPredicate(p: Predicate, entryKind?: string): boolean {
+const rustTextFields = new Set(["name", "extension", "basename", "fullname", "path", "shell_path"]);
+const NON_ASCII = /[^\x00-\x7f]/;
+const UNSAFE_PS_GLOB = /[`[\]{}]/;
+const NONSTANDARD_ASCII_CASE_LOCALE = /^(?:tr|az|cu)(?:[-_.@]|$)|(?:[-_])posix(?:$|[.@])/i;
+export function hasNonStandardAsciiCaseLocale(locale?: string): boolean {
+  const candidates = [
+    locale,
+    process.env.LC_ALL,
+    process.env.LC_CTYPE,
+    process.env.LANG,
+    Intl.DateTimeFormat().resolvedOptions().locale,
+  ];
+  for (const tag of candidates) {
+    if (tag && NONSTANDARD_ASCII_CASE_LOCALE.test(tag.trim())) return true;
+  }
+  return false;
+}
+export function isPsRegexPortable(pattern: string): boolean {
+  if (NON_ASCII.test(pattern)) return false;
+  let inClass = false;
+  let classStart = -1;
+  let canQuantify = false;
+  let prevQuant: 0 | 1 | 2 = 0; // 0 = none, 1 = greedy (*,+,?,{m,n}), 2 = lazy (*?,+?,??,{m,n}?)
+  for (let i = 0; i < pattern.length; i++) {
+    const c = pattern[i];
+    if (c === "\\") {
+      const next = pattern[++i];
+      if (next === undefined || !/[.*+?^${}()|[\]\\/-]/.test(next)) return false;
+      if (!inClass) {
+        canQuantify = true;
+        prevQuant = 0;
+      }
+      continue;
+    }
+    if (!inClass) {
+      if (c === "(" && pattern[i + 1] === "?") return false;
+      if (c === "[") {
+        inClass = true;
+        classStart = i + 1;
+        if (pattern[classStart] === "^") classStart++;
+        canQuantify = false;
+        prevQuant = 0;
+      } else if (c === "*" || c === "+") {
+        if (!canQuantify || prevQuant !== 0) return false;
+        prevQuant = 1;
+      } else if (c === "?") {
+        if (!canQuantify || prevQuant === 2) return false;
+        prevQuant = prevQuant === 1 ? 2 : 1;
+      } else if (c === "{") {
+        if (!canQuantify || prevQuant !== 0) return false;
+        const m = /^\{\d+(?:,\d*)?\}/.exec(pattern.slice(i));
+        if (!m) return false;
+        i += m[0].length - 1;
+        prevQuant = 1;
+      } else if (c === "(" || c === "|" || c === "^" || c === "$") {
+        canQuantify = false;
+        prevQuant = 0;
+      } else {
+        canQuantify = true;
+        prevQuant = 0;
+      }
+    } else {
+      if (c === "]") {
+        if (i === classStart) return false;
+        inClass = false;
+        canQuantify = true;
+        prevQuant = 0;
+        continue;
+      }
+      // Reject unescaped `[` inside `[...]` (.NET character-class subtraction, Rust nested classes, POSIX classes)
+      // and Rust class set operators (`&&`, `--`, `~~`), which .NET treats as literal characters.
+      if (c === "[") return false;
+      if ((c === "&" || c === "-" || c === "~") && pattern[i + 1] === c) return false;
+    }
+  }
+  return !inClass;
+}
+export function canPushPredicate(p: Predicate, entryKind?: string, locale?: string): boolean {
   switch (p.op) {
     case "all":
     case "any":
-      return p.terms.every((t) => canPushPredicate(t, entryKind));
+      return p.terms.every((t) => canPushPredicate(t, entryKind, locale));
     case "not":
-      return canPushPredicate(p.term, entryKind);
+      return canPushPredicate(p.term, entryKind, locale);
     case "kind":
     case "empty":
       return true;
@@ -76,6 +156,15 @@ export function canPushPredicate(p: Predicate, entryKind?: string): boolean {
       }
       return false;
     case "text":
+      if (!p.filter.case_sensitive && hasNonStandardAsciiCaseLocale(locale)) return false;
+      if (p.exact !== undefined) {
+        if (NON_ASCII.test(p.exact)) return false;
+      } else if (p.regex) {
+        if (!isPsRegexPortable(p.filter.pattern)) return false;
+      } else {
+        if (NON_ASCII.test(p.filter.pattern) || UNSAFE_PS_GLOB.test(p.filter.pattern) || p.filter.pattern.includes("**"))
+          return false;
+      }
       if (rustTextFields.has(p.field)) return true;
       if (p.field === "directoryname") return entryKind === "ps_files";
       return false;
@@ -90,7 +179,13 @@ export function stripPredicateForRust(p: Predicate): Predicate {
     case "not":
       return { op: "not", term: stripPredicateForRust(p.term) };
     case "text":
-      return { op: "text", field: p.field, filter: p.filter, regex: p.regex };
+      return {
+        op: "text",
+        field: p.field,
+        filter: p.filter,
+        regex: p.regex,
+        ...(p.exact !== undefined ? { exact: p.exact } : {}),
+      };
     case "range":
       return {
         op: "range",
@@ -103,8 +198,120 @@ export function stripPredicateForRust(p: Predicate): Predicate {
   }
 }
 
+const WHERE_PARAMS: PsParamSpec = {
+  all: [
+    ...PS_COMMON_PARAMS,
+    "ccontains",
+    "ceq",
+    "cge",
+    "cgt",
+    "cin",
+    "cle",
+    "clike",
+    "clt",
+    "cmatch",
+    "cne",
+    "cnotcontains",
+    "cnotin",
+    "cnotlike",
+    "cnotmatch",
+    "contains",
+    "eq",
+    "filterscript",
+    "ge",
+    "gt",
+    "in",
+    "inputobject",
+    "is",
+    "isnot",
+    "le",
+    "like",
+    "lt",
+    "match",
+    "ne",
+    "not",
+    "notcontains",
+    "notin",
+    "notlike",
+    "notmatch",
+    "property",
+    "value",
+  ],
+  aliases: {
+    ...PS_COMMON_ALIASES,
+    icontains: "contains",
+    ieq: "eq",
+    ige: "ge",
+    igt: "gt",
+    iin: "in",
+    ile: "le",
+    ilike: "like",
+    ilt: "lt",
+    imatch: "match",
+    ine: "ne",
+    inotcontains: "notcontains",
+    inotin: "notin",
+    inotlike: "notlike",
+    inotmatch: "notmatch",
+  },
+};
+const WHERE_CONT_OP =
+  /^(?:-and|-or|-not|!|,|-(?:c|i)?(?:eq|ne|gt|ge|lt|le|like|notlike|match|notmatch|in|notin))$/i;
+function stripScriptBlockNewlines(tokens: string[]): string[] {
+  let start = 0;
+  let end = tokens.length;
+  while (start < end && tokens[start] === "\n") start++;
+  while (end > start && tokens[end - 1] === "\n") end--;
+  const out: string[] = [];
+  for (let i = start; i < end; i++) {
+    const t = tokens[i];
+    if (t === "\n" && out.length > 0 && WHERE_CONT_OP.test(out.at(-1)!)) continue;
+    out.push(t);
+  }
+  return out;
+}
+function unwrapWhereValue(rhs: string[]): string[] {
+  if (!rhs.length) return rhs;
+  const paramLike = /^[-\u2013\u2014\u2015][A-Za-z?]/;
+  if (rhs[0].startsWith("-")) {
+    const param = splitPsParam(rhs[0]);
+    if (resolvePsParam(param.name, WHERE_PARAMS) === "-value") {
+      const out = param.value !== undefined ? [param.value, ...rhs.slice(1)] : rhs.slice(1);
+      supported(out.length > 0);
+      // Separated `-Value -Verbose` / `-Value –Verbose` / `-Value -?` binds as a parameter or help in PowerShell, not a literal string.
+      if (param.value === undefined) supported(out.every((tok) => !paramLike.test(tok)));
+      else supported(out.slice(1).every((tok) => !paramLike.test(tok)));
+      return out;
+    }
+    supported(!paramLike.test(rhs[0]));
+  }
+  supported(rhs.every((tok) => !paramLike.test(tok)));
+  return rhs;
+}
 export function wherePredicate(args: string[], platform: Platform, now = Date.now()): Predicate {
-  const script = args.length === 1 && args[0].startsWith("{") && args[0].endsWith("}");
+  let scriptBlock: string | undefined;
+  if (args.length === 1 && args[0].startsWith("{") && args[0].endsWith("}")) {
+    scriptBlock = args[0];
+  } else if (args.length === 1 && args[0].startsWith("-")) {
+    const p = splitPsParam(args[0]);
+    if (
+      resolvePsParam(p.name, WHERE_PARAMS) === "-filterscript" &&
+      p.value !== undefined &&
+      p.value.startsWith("{") &&
+      p.value.endsWith("}")
+    )
+      scriptBlock = p.value;
+  } else if (args.length === 2 && args[0].startsWith("-")) {
+    const p = splitPsParam(args[0]);
+    if (
+      p.value === undefined &&
+      resolvePsParam(p.name, WHERE_PARAMS) === "-filterscript" &&
+      args[1].startsWith("{") &&
+      args[1].endsWith("}")
+    )
+      scriptBlock = args[1];
+  }
+  const script = scriptBlock !== undefined;
   const parse = (tokens: string[]): Predicate => {
     supported(tokens.length);
     if (script) {
@@ -129,30 +336,31 @@ export function wherePredicate(args: string[], platform: Platform, now = Date.no
         return negate(parse([tokens[0].slice(1)]));
       }
       if (tokens.length === 1 && /^\([\s\S]*\)$/.test(tokens[0]))
-        return parse(tokenize(tokens[0].slice(1, -1), platform));
+        return parse(stripScriptBlockNewlines(tokenize(tokens[0].slice(1, -1), platform)));
     } else {
       // Simplified Where-Object syntax: optional -Not (unary only), optional -Property / -Property:<name>
       const first = splitPsParam(tokens[0]);
-      if (first.name === "-not") {
+      const firstName = resolvePsParam(first.name, WHERE_PARAMS);
+      if (firstName === "-not") {
         const neg = psSwitchValue(first.value);
         let targetTokens = tokens.slice(1);
         if (targetTokens.length) {
           const next = splitPsParam(targetTokens[0]);
-          if (next.name === "-property") {
+          if (resolvePsParam(next.name, WHERE_PARAMS) === "-property") {
             const propToken = next.value !== undefined ? next.value : targetTokens[1];
-            supported(propToken !== undefined);
+            supported(propToken !== undefined && !propToken.startsWith("-"));
             targetTokens = [propToken, ...(next.value !== undefined ? targetTokens.slice(1) : targetTokens.slice(2))];
           }
         }
-        supported(targetTokens.length === 1);
+        supported(targetTokens.length === 1 && !targetTokens[0].startsWith("-"));
         const rest = parse(targetTokens);
         return neg ? negate(rest) : rest;
       }
-      if (first.name === "-property") {
+      if (firstName === "-property") {
         const propToken = first.value !== undefined ? first.value : tokens[1];
-        supported(propToken !== undefined);
+        supported(propToken !== undefined && !propToken.startsWith("-"));
         const rest = first.value !== undefined ? tokens.slice(1) : tokens.slice(2);
-        return parse([propToken, ...rest]);
+        tokens = [propToken, ...rest];
       }
     }
     const key = script ? /^\$(?:_|PSItem)\.(\w+)$/i.exec(tokens[0])?.[1] : word(tokens[0], platform);
@@ -160,24 +368,27 @@ export function wherePredicate(args: string[], platform: Platform, now = Date.no
     const field = key.toLowerCase();
     if (field === "psiscontainer") {
       if (tokens.length === 1) return { op: "kind", value: "ps_dirs" };
-      supported(tokens.length === 3 && /^-[a-z]+$/i.test(tokens[1]));
+      supported(tokens.length >= 3 && /^-[a-z]+$/i.test(tokens[1]));
+      const rhs = script ? tokens.slice(2) : unwrapWhereValue(tokens.slice(2));
+      supported(rhs.length === 1);
       const op = tokens[1].slice(1).toLowerCase();
       const m = /^(?:c|i)?(eq|ne)$/.exec(op);
       supported(m);
-      const boolVal = /^\$true$/i.test(tokens[2]) ? true : /^\$false$/i.test(tokens[2]) ? false : undefined;
+      const boolVal = /^\$true$/i.test(rhs[0]) ? true : /^\$false$/i.test(rhs[0]) ? false : undefined;
       supported(boolVal !== undefined);
       const wantDir = m[1] === "eq" ? boolVal : !boolVal;
       return wantDir ? { op: "kind", value: "ps_dirs" } : negate({ op: "kind", value: "ps_dirs" });
     }
     supported(tokens.length >= 3 && /^-[a-z]+$/i.test(tokens[1]));
     const op = tokens[1].slice(1).toLowerCase();
+    let rhs = script ? tokens.slice(2) : unwrapWhereValue(tokens.slice(2));
     if (field === "length" || field === "lastwritetime") {
       const cmp = /^(?:c|i)?(gt|ge|lt|le|eq|ne)$/.exec(op)?.[1];
-      supported(tokens.length === 3 && cmp);
-      if (field === "length") return numeric("length", cmp, sizeValue(word(tokens[2], platform)), script);
+      supported(rhs.length === 1 && cmp);
+      if (field === "length") return numeric("length", cmp, sizeValue(word(rhs[0], platform)), script);
       const date =
         /^\(\s*Get-Date\s*\)\.Add(Days|Hours|Minutes|Seconds|Months|Years)\(\s*(-?\d+(?:\.\d+)?)\s*\)$/i.exec(
-          tokens[2],
+          rhs[0],
         );
       supported(date);
       const unit = date[1].toLowerCase();
@@ -202,11 +413,33 @@ export function wherePredicate(args: string[], platform: Platform, now = Date.no
     supported(match);
     const operator = match[2],
       cs = match[1] === "c";
-    let rhs = tokens.slice(2);
     if (operator.endsWith("in") && rhs.length === 1 && /^@\([\s\S]*\)$/.test(rhs[0]))
-      rhs = tokenize(rhs[0].slice(2, -1), platform);
+      rhs = stripScriptBlockNewlines(tokenize(rhs[0].slice(2, -1), platform));
+    // PowerShell parses unquoted numeric literals (001 -> 1, 0x10 -> 16, 1.0 -> 1, 1kb -> 1024) as numbers, not raw spelling.
+    for (const tok of rhs) {
+      let q = "";
+      let segStart = 0;
+      for (let i = 0; i <= tok.length; i++) {
+        const c = tok[i];
+        if (q) {
+          if (c === q) {
+            if (platform === "win32" && tok[i + 1] === q) i++;
+            else q = "";
+          }
+          continue;
+        }
+        if (c === "'" || c === '"') q = c;
+        else if (i === tok.length || c === ",") {
+          const seg = tok.slice(segStart, i).trim();
+          if (seg && !seg.startsWith("'") && !seg.startsWith('"')) {
+            supported(!/^[+-]?(?:\d|\.\d)/.test(seg));
+          }
+          segStart = i + 1;
+        }
+      }
+    }
     const values = commaWords(rhs, platform);
-    supported(values.length && (operator.endsWith("in") || (values.length === 1 && tokens.length === 3)));
+    supported(values.length && (operator.endsWith("in") || (values.length === 1 && rhs.length === 1)));
     const negative = /^(not|ne$)/.test(operator);
     const exact = operator === "eq" || operator === "ne" || operator === "in" || operator === "notin";
     const preds = values.map((v) =>
@@ -217,7 +450,7 @@ export function wherePredicate(args: string[], platform: Platform, now = Date.no
     const p = combine("any", preds);
     return negative ? negate(p) : p;
   };
-  return parse(script ? tokenize(args[0].slice(1, -1), platform) : args);
+  return parse(script ? stripScriptBlockNewlines(tokenize(scriptBlock!.slice(1, -1), platform)) : args);
 }
 
 export interface FindExpression {

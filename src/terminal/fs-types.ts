@@ -69,6 +69,7 @@ export interface TreeQueryOptions {
   ignore_errors?: boolean;
   path_prefix?: string;
   reject_links?: boolean;
+  early_stop?: boolean;
   spill?: SpillOptions;
 }
 export interface TreeQueryEntry {
@@ -113,6 +114,7 @@ export interface TreeQueryResult {
   measure: MeasureStats | null;
   groups: GroupRow[];
   truncated: boolean;
+  early_stopped?: boolean;
   spill?: SpillResult;
 }
 export interface ShellGrepOptions {

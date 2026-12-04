@@ -3,7 +3,9 @@
 use super::check_cancel;
 use super::ops::{Du, DuOptions, DuRows, Totals};
 use super::platform::DirEntryInfo;
-use super::tree::{Accumulator, Excludes, Query, RawEntryView, TreeQueryOptions, TreeQueryResult};
+use super::tree::{
+    Accumulator, Excludes, MatchedRaw, Query, RawEntryView, TreeQueryOptions, TreeQueryResult,
+};
 use super::win_service::{CallerAuth, ImpersonationGuard};
 use anyhow::{Context, Result, bail, ensure};
 use rayon::prelude::*;
@@ -1075,7 +1077,7 @@ impl VolumeIndex {
         let info = node.entry(&name, root, self.serial);
         query.record(Path::new(""), &info, 0, &[], || Ok(self.dir_is_empty(root)))?;
         if !node.directory() || opts.max_depth == Some(0) {
-            return Ok(Some(query.finish("mft")?));
+            return Ok(Some(query.finish_with_cancel("mft", cancel)?));
         }
         if !query.ordered {
             drop(guard);
@@ -1106,7 +1108,7 @@ impl VolumeIndex {
                 )
             })?;
             query.merge_directory(acc)?;
-            return Ok(Some(query.finish("mft")?));
+            return Ok(Some(query.finish_with_cancel("mft", cancel)?));
         }
         let (guard, root_handle) = if strict_acl {
             (Some(guard), root_handle)
@@ -1115,6 +1117,170 @@ impl VolumeIndex {
             drop(guard);
             (None, None)
         };
+        if opts.powershell_order && opts.mode == "entries" && !query.needs_empty() {
+            let early_stop_k = query.early_stop_limit();
+            let root_matched = query.matched_count();
+            if early_stop_k.is_some_and(|k| root_matched >= k) {
+                query.mark_early_stopped();
+                return Ok(Some(query.finish_with_cancel("mft", cancel)?));
+            }
+            struct GciFrame {
+                id: u32,
+                parent_handle: Option<Arc<OwnedHandle>>,
+                name_utf16: Vec<u16>,
+                rel: PathBuf,
+                depth: usize,
+            }
+            let mut ancestors: Vec<u32> = Vec::with_capacity(32);
+            let mut scratch_rel = PathBuf::new();
+            let mut scratch_name = String::with_capacity(128);
+            let mut dir_matches: Vec<MatchedRaw> = Vec::new();
+            let mut dir_subdirs: Vec<(u32, &[u16])> = Vec::new();
+            let mut batch = query.new_accumulator();
+            let mut seq: usize = 0;
+            let mut root_handle = root_handle;
+            let mut stack = vec![GciFrame {
+                id: root,
+                parent_handle: None,
+                name_utf16: Vec::new(),
+                rel: PathBuf::new(),
+                depth: 0,
+            }];
+            while let Some(frame) = stack.pop() {
+                check_cancel(cancel)?;
+                ancestors.truncate(frame.depth);
+                if ancestors.contains(&frame.id) {
+                    continue;
+                }
+                let dir_handle = if frame.depth == 0 {
+                    root_handle.take()
+                } else if let Some(g) = guard.as_ref() {
+                    match self.open_child(
+                        g,
+                        frame.parent_handle.as_deref(),
+                        &frame.name_utf16,
+                        frame.id,
+                    ) {
+                        Ok(h) => h,
+                        Err(e) if opts.ignore_errors && e.downcast_ref::<io::Error>().is_some() => {
+                            continue;
+                        }
+                        Err(e) => return Err(e),
+                    }
+                } else {
+                    None
+                };
+                ancestors.push(frame.id);
+                let child_depth = frame.depth + 1;
+                let can_descend = opts.max_depth.is_none_or(|n| child_depth < n);
+                dir_matches.clear();
+                dir_subdirs.clear();
+                let edges = &self.children[frame.id as usize];
+                for (idx, &edge) in edges.iter().enumerate() {
+                    if idx & 1023 == 0 {
+                        check_cancel(cancel)?;
+                    }
+                    let Some((child, name)) = self.edge(frame.id, edge) else {
+                        continue;
+                    };
+                    let view = child.raw_view(name);
+                    if query.prune_raw(&frame.rel, &mut scratch_rel, &view) {
+                        continue;
+                    }
+                    if let Some(m) = query.match_raw_pure(
+                        &frame.rel,
+                        &mut scratch_rel,
+                        &mut scratch_name,
+                        &view,
+                        child_depth,
+                    )? {
+                        dir_matches.push(m);
+                    }
+                    if can_descend && child.directory() && !ancestors.contains(&edge.child) {
+                        dir_subdirs.push((edge.child, name));
+                    }
+                }
+                if dir_matches.len() > 1 {
+                    let mut keys: Vec<(bool, Vec<u8>)> = Vec::with_capacity(dir_matches.len());
+                    for (idx, m) in dir_matches.iter().enumerate() {
+                        if idx & 1023 == 0 {
+                            check_cancel(cancel)?;
+                        }
+                        keys.push((!m.is_dir, super::platform::ps_sort_key(&m.name)));
+                    }
+                    let mut order_idx: Vec<usize> = (0..dir_matches.len()).collect();
+                    order_idx.sort_unstable_by(|&a, &b| {
+                        keys[a]
+                            .cmp(&keys[b])
+                            .then_with(|| {
+                                ordinal_cmp(&dir_matches[a].name_utf16, &dir_matches[b].name_utf16)
+                            })
+                            .then_with(|| dir_matches[a].name_utf16.cmp(&dir_matches[b].name_utf16))
+                    });
+                    check_cancel(cancel)?;
+                    let dir_total = order_idx.len();
+                    let mut slots: Vec<Option<MatchedRaw>> =
+                        dir_matches.drain(..).map(Some).collect();
+                    for (pos, i) in order_idx.into_iter().enumerate() {
+                        if pos & 1023 == 0 {
+                            check_cancel(cancel)?;
+                        }
+                        let m = slots[i].take().unwrap();
+                        let s = seq;
+                        seq += 1;
+                        query.record_matched_into(&mut batch, m, &[s])?;
+                        if early_stop_k.is_some_and(|k| root_matched + batch.count() as usize >= k)
+                        {
+                            if pos + 1 < dir_total || !dir_subdirs.is_empty() || !stack.is_empty() {
+                                query.mark_early_stopped();
+                            }
+                            query.merge_directory(batch)?;
+                            return Ok(Some(query.finish_with_cancel("mft", cancel)?));
+                        }
+                    }
+                } else if let Some(m) = dir_matches.pop() {
+                    let s = seq;
+                    seq += 1;
+                    query.record_matched_into(&mut batch, m, &[s])?;
+                    if early_stop_k.is_some_and(|k| root_matched + batch.count() as usize >= k) {
+                        if !dir_subdirs.is_empty() || !stack.is_empty() {
+                            query.mark_early_stopped();
+                        }
+                        query.merge_directory(batch)?;
+                        return Ok(Some(query.finish_with_cancel("mft", cancel)?));
+                    }
+                }
+                if can_descend && !dir_subdirs.is_empty() {
+                    if dir_subdirs.len() > 1 {
+                        dir_subdirs.sort_unstable_by(|(_, a), (_, b)| {
+                            ordinal_cmp(a, b).then_with(|| a.cmp(b))
+                        });
+                        check_cancel(cancel)?;
+                    }
+                    let parent_arc = dir_handle.map(Arc::new);
+                    let keep_name = guard.is_some();
+                    for (idx, (child_id, name)) in dir_subdirs.drain(..).rev().enumerate() {
+                        if idx & 1023 == 0 {
+                            check_cancel(cancel)?;
+                        }
+                        let mut child_rel = PathBuf::new();
+                        if !frame.rel.as_os_str().is_empty() {
+                            child_rel.push(&frame.rel);
+                        }
+                        child_rel.push(OsString::from_wide(name));
+                        stack.push(GciFrame {
+                            id: child_id,
+                            parent_handle: parent_arc.as_ref().map(Arc::clone),
+                            name_utf16: if keep_name { name.to_vec() } else { Vec::new() },
+                            rel: child_rel,
+                            depth: child_depth,
+                        });
+                    }
+                }
+            }
+            query.merge_directory(batch)?;
+            return Ok(Some(query.finish_with_cancel("mft", cancel)?));
+        }
         // DFS retains only active directory frames. Hard links have separate names.
         struct Frame {
             id: u32,
@@ -1264,7 +1430,7 @@ impl VolumeIndex {
             }
         }
         query.merge_directory(batch)?;
-        Ok(Some(query.finish("mft")?))
+        Ok(Some(query.finish_with_cancel("mft", cancel)?))
     }
 
     fn open_root(
@@ -4209,5 +4375,203 @@ pub(super) mod tests {
             .unwrap();
         let du_names: Vec<&str> = du.entries.iter().map(|e| e.path.as_str()).collect();
         assert_eq!(du_names, ["a.txt", "B.txt", "_under.txt"]);
+    }
+
+    #[test]
+    fn powershell_mft_filter_before_sort_and_early_stop_exact_order() {
+        use super::super::tree::{GlobFilter, Predicate};
+        let mut nodes: Vec<Option<MftNode>> = (0..200).map(|_| None).collect();
+        nodes[ROOT as usize] = Some(MftNode {
+            sequence: 1,
+            is_dir: true,
+            ..Default::default()
+        });
+        let mut next_id = 16u32;
+        let mut push_node = |parent: u32, name: &str, is_dir: bool, size: u64| -> u32 {
+            let id = next_id;
+            next_id += 1;
+            nodes[id as usize] = Some(MftNode {
+                sequence: 1,
+                is_dir,
+                sizes: (!is_dir).then_some((size, size)),
+                links: vec![Link {
+                    parent: reference(parent),
+                    name: name.encode_utf16().collect(),
+                }],
+                ..Default::default()
+            });
+            id
+        };
+        // Mix matching & non-matching parents, files, and nested hits.
+        let d_b = push_node(ROOT, "b_parent", true, 0);
+        let d_a = push_node(ROOT, "a_parent", true, 0);
+        let d_hit_root = push_node(ROOT, "z_sovits_root", true, 0);
+        push_node(ROOT, "noise_file.txt", false, 10);
+        push_node(d_a, "nested_sovits_2", true, 0);
+        push_node(d_a, "nested_sovits_1", true, 0);
+        push_node(d_a, "a_file.txt", false, 100);
+        push_node(d_b, "cosyvoice_b", true, 0);
+        push_node(d_b, "plain_sub", true, 0);
+        push_node(d_hit_root, "sovits_child", true, 0);
+        // Add extra dir with dotted name to exercise BaseName predicate in MFT.
+        push_node(ROOT, "dir.v1", true, 0);
+        push_node(ROOT, "a.b.txt", false, 50);
+
+        let g = VolumeIndex::build(b'Q', 77, nodes, vec![], &RUN).unwrap();
+        let pred = Predicate::Text {
+            field: "name".into(),
+            filter: GlobFilter {
+                pattern: "sovits|cosyvoice".into(),
+                case_sensitive: false,
+                negate: false,
+            },
+            regex: true,
+            exact: None,
+        };
+        let full_o = TreeQueryOptions {
+            entry_kind: "ps_dirs".into(),
+            powershell_order: true,
+            predicate: Some(pred),
+            ..Default::default()
+        };
+        let full = g
+            .query_tree(
+                Path::new(r"Q:\"),
+                &full_o,
+                &CallerAuth::TestBypass,
+                false,
+                &RUN,
+            )
+            .unwrap()
+            .unwrap();
+        let full_paths: Vec<&str> = full.entries.iter().map(|e| e.rel_path.as_str()).collect();
+        // GCI emits root's matched children first (`z_sovits_root`), then recurses in NTFS ordinal order:
+        // a_parent (nested_sovits_1, nested_sovits_2), b_parent (cosyvoice_b), z_sovits_root (sovits_child).
+        assert_eq!(
+            full_paths,
+            [
+                "z_sovits_root",
+                "a_parent/nested_sovits_1",
+                "a_parent/nested_sovits_2",
+                "b_parent/cosyvoice_b",
+                "z_sovits_root/sovits_child",
+            ]
+        );
+
+        for (skip, limit) in [(0, 1), (0, 3), (2, 2), (0, 5)] {
+            let mut o = full_o.clone();
+            o.skip = skip;
+            o.limit = Some(limit);
+            o.early_stop = true;
+            let got = g
+                .query_tree(Path::new(r"Q:\"), &o, &CallerAuth::TestBypass, false, &RUN)
+                .unwrap()
+                .unwrap();
+            assert!(!got.truncated);
+            assert!(got.early_stopped, "skip={skip} limit={limit}");
+            let got_paths: Vec<&str> = got.entries.iter().map(|e| e.rel_path.as_str()).collect();
+            assert_eq!(got_paths, &full_paths[skip..skip + limit]);
+            assert_eq!(got.total_matched, (skip + limit) as u64);
+        }
+
+        // Exhausting all matches without stopping early leaves early_stopped=false.
+        let mut all_o = full_o.clone();
+        all_o.limit = Some(10);
+        all_o.early_stop = true;
+        let all_got = g
+            .query_tree(
+                Path::new(r"Q:\"),
+                &all_o,
+                &CallerAuth::TestBypass,
+                false,
+                &RUN,
+            )
+            .unwrap()
+            .unwrap();
+        assert!(!all_got.early_stopped);
+        assert_eq!(all_got.total_matched, full_paths.len() as u64);
+
+        // Already-cancelled query must never return Ok even on early-stop.
+        let mut cancel_o = full_o.clone();
+        cancel_o.limit = Some(1);
+        cancel_o.early_stop = true;
+        let cancelled = AtomicBool::new(true);
+        assert!(
+            g.query_tree(
+                Path::new(r"Q:\"),
+                &cancel_o,
+                &CallerAuth::TestBypass,
+                false,
+                &cancelled,
+            )
+            .is_err()
+        );
+
+        // max_collect < skip + limit disables early_stop and keeps truncated=true.
+        let mut trunc_o = full_o.clone();
+        trunc_o.limit = Some(4);
+        trunc_o.max_collect = Some(2);
+        trunc_o.early_stop = true;
+        let trunc = g
+            .query_tree(
+                Path::new(r"Q:\"),
+                &trunc_o,
+                &CallerAuth::TestBypass,
+                false,
+                &RUN,
+            )
+            .unwrap()
+            .unwrap();
+        assert!(trunc.truncated);
+        assert_eq!(trunc.entries.len(), 2);
+
+        // tail ignores early_stop and returns exact last 2 entries.
+        let mut tail_o = full_o.clone();
+        tail_o.tail = Some(2);
+        tail_o.early_stop = true;
+        let tail = g
+            .query_tree(
+                Path::new(r"Q:\"),
+                &tail_o,
+                &CallerAuth::TestBypass,
+                false,
+                &RUN,
+            )
+            .unwrap()
+            .unwrap();
+        let tail_paths: Vec<&str> = tail.entries.iter().map(|e| e.rel_path.as_str()).collect();
+        assert_eq!(
+            tail_paths,
+            ["b_parent/cosyvoice_b", "z_sovits_root/sovits_child"]
+        );
+
+        // BaseName predicate pushdown works in MFT too.
+        let base_o = TreeQueryOptions {
+            powershell_order: true,
+            max_depth: Some(1),
+            predicate: Some(Predicate::Text {
+                field: "basename".into(),
+                filter: GlobFilter {
+                    pattern: "^(a\\.b|dir\\.v1)$".into(),
+                    case_sensitive: false,
+                    negate: false,
+                },
+                regex: true,
+                exact: None,
+            }),
+            ..Default::default()
+        };
+        let base = g
+            .query_tree(
+                Path::new(r"Q:\"),
+                &base_o,
+                &CallerAuth::TestBypass,
+                false,
+                &RUN,
+            )
+            .unwrap()
+            .unwrap();
+        let base_paths: Vec<&str> = base.entries.iter().map(|e| e.rel_path.as_str()).collect();
+        assert_eq!(base_paths, ["dir.v1", "a.b.txt"]);
     }
 }

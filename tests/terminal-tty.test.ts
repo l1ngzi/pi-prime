@@ -470,3 +470,61 @@ test("terminal capacity never evicts a live command", async () => {
     assert.equal(await runtime.close(existing.id), "already_closed");
   } finally { await runtime.dispose(); }
 });
+
+test("quiet exec and write_stdin emit live heartbeats while zero-yield stays silent and PYTHONUNBUFFERED defaults to 1", async t => {
+  const runtime = new TerminalRuntime();
+  t.after(() => runtime.dispose());
+
+  // Quiet exec emits initial + 500ms heartbeat updates without pinning a retained log.
+  const execUpdates: TerminalOutput[] = [];
+  const quiet = await runtime.exec({
+    cwd,
+    cmd: shell("Start-Sleep -Milliseconds 1250; 'HEARTBEAT_OK'", "sleep 1.25; printf 'HEARTBEAT_OK\\n'"),
+    yield_time_ms: 5000,
+    update: output => execUpdates.push(output),
+  });
+  assert.equal(quiet.exit_code, 0);
+  assert.equal(quiet.output.trim(), "HEARTBEAT_OK");
+  assert.equal(quiet.full_output_path, undefined, "short command heartbeats must not retain temporary logs");
+  assert.ok(execUpdates.length >= 3, `expected initial + >=2 heartbeats, got ${execUpdates.length}: ${JSON.stringify(execUpdates.map(u => u.wall_time_seconds))}`);
+  assert.ok(execUpdates.some(u => u.wall_time_seconds >= 0.4 && u.output === ""), JSON.stringify(execUpdates.map(u => ({ t: u.wall_time_seconds, out: u.output }))));
+
+  // Quiet write_stdin emits initial + heartbeat updates; yield_time_ms=0 emits none.
+  const bg = await runtime.exec({ cwd, cmd: shell("Start-Sleep -Seconds 20", "sleep 20"), yield_time_ms: 0 });
+  assert.ok(bg.session_id);
+  const zeroUpdates: TerminalOutput[] = [];
+  const zeroPoll = await runtime.write({ session_id: bg.session_id, yield_time_ms: 0, update: u => zeroUpdates.push(u) });
+  assert.equal(zeroPoll.session_id, bg.session_id);
+  assert.equal(zeroUpdates.length, 0, "yield_time_ms=0 write_stdin must not emit live updates");
+
+  const pollUpdates: TerminalOutput[] = [];
+  const polled = await runtime.write({ session_id: bg.session_id, yield_time_ms: 1250, update: u => pollUpdates.push(u) });
+  assert.equal(polled.session_id, bg.session_id);
+  assert.ok(pollUpdates.length >= 3, `expected initial + >=2 write_stdin heartbeats, got ${pollUpdates.length}`);
+  assert.ok(pollUpdates.some(u => u.wall_time_seconds >= 0.4), JSON.stringify(pollUpdates.map(u => u.wall_time_seconds)));
+  await runtime.close(bg.session_id);
+
+  // PYTHONUNBUFFERED defaults to "1" and respects an explicit empty override.
+  const defaultEnv = await runtime.exec({
+    cwd,
+    cmd: shell("Write-Output \"PY=$($env:PYTHONUNBUFFERED)\"", "printf 'PY=%s\\n' \"$PYTHONUNBUFFERED\""),
+  });
+  assert.equal(defaultEnv.exit_code, 0);
+  assert.equal(defaultEnv.output.trim(), `PY=${process.env.PYTHONUNBUFFERED ?? "1"}`);
+
+  const previous = process.env.PYTHONUNBUFFERED;
+  process.env.PYTHONUNBUFFERED = "";
+  const overriddenRuntime = new TerminalRuntime();
+  try {
+    const overridden = await overriddenRuntime.exec({
+      cwd,
+      cmd: shell("Write-Output \"PY=$($env:PYTHONUNBUFFERED)\"", "printf 'PY=%s\\n' \"$PYTHONUNBUFFERED\""),
+    });
+    assert.equal(overridden.exit_code, 0);
+    assert.equal(overridden.output.trim(), "PY=");
+  } finally {
+    if (previous === undefined) delete process.env.PYTHONUNBUFFERED;
+    else process.env.PYTHONUNBUFFERED = previous;
+    await overriddenRuntime.dispose();
+  }
+});
