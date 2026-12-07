@@ -53,7 +53,7 @@ pi install npm:pi-prime
 Or pin a GitHub release tag:
 
 ```bash
-pi install git:github.com/l1ngzi/pi-prime@v0.1.16
+pi install git:github.com/l1ngzi/pi-prime@v0.1.17
 ```
 
 Try once without modifying settings:
@@ -76,7 +76,7 @@ Installation downloads the prebuilt native terminal helper for your platform (`w
 - **Lossless File I/O (`read`, `edit`, `write`)** — Drop-in replacements with strict UTF-8 validation, UTF-16/NUL binary guards, exact-match editing that preserves mixed line endings and UTF-8 BOMs, Windows reserved-name checks, and image `autoResize` support.
 - **Adaptive Code Mode & Tool Search** — Seamlessly replaces Pi's built-in `codemode` and `tool-search`. Automatically routes GPT models to `codemode: only` and other models to direct native tools + optional `codemode`, adding line-mapped QuickJS diagnostics, compact schema validation errors, nested-call recovery logs, and compact terminal cards.
 - **Lean Compaction & Constraint Memory** — A short handoff carries the goal, decisions and next action. User instructions are saved per branch and can be updated or retired when the user corrects them. After compaction, `session_recall({constraints:true})` reads the full list. Use `{entryId}` for cited evidence or `{query, role?}` for BM25 search. Paged reads respect `context_edit` and Unicode character boundaries.
-- **Provider & Environment Reliability** — Injects cgroup-aware CPU parallelism and memory limits into the system prompt; enables Anthropic inline tool support and bounded transient `402` reservation retries on OpenRouter Claude routes; wraps OpenRouter Gemini tool receipts to prevent partial JSON mangling. Google AI Studio chat models use the Gemini Interactions API, resume matching conversation history across tool calls, model switches, and failed turns, and re-attach dropped background streams by `last_event_id` without regenerating.
+- **Provider & Environment Reliability** — Injects cgroup-aware CPU parallelism and memory limits into the system prompt; enables Anthropic inline tool support and bounded transient `402` reservation retries on OpenRouter Claude routes; wraps OpenRouter Gemini tool receipts to prevent partial JSON mangling. Google AI Studio chat models use the Gemini Interactions API, keep top-level `tools` and `system_instruction` frozen across `tool_search` discoveries and mid-conversation `system_input` updates on supported Gemini 4 models, persist secret-free continuation anchors across `/resume` and restarts, resume matching conversation history across tool calls, model switches, and failed turns, and re-attach dropped background streams by `last_event_id` without regenerating.
 - **TUI Ergonomics & Visual Secret Redaction** — Upgrades `/model` (`Ctrl+L`) with root global search, background catalog refresh, favorites (`Ctrl+D`), drag / `Alt+↑`/`↓` reordering, per-model thinking-level persistence (`→` then `↑`/`↓`), and quick default saving (`Ctrl+S`), stored in `~/.pi/agent/pi-prime-models.json`. Adds a live/final `≈ tok/s` footer status indicator, and visually redacts secrets (API keys, JWTs, PEM private keys, URL/header/cookie credentials, passwords, and sensitive environment variables) during live TUI tool rendering without modifying model inputs, saved session logs, or `/export` snapshots (disable with `PI_PRIME_REDACT_TUI=0`).
 
 ---

@@ -13,7 +13,10 @@ import { getApiProvider, getModel, getModels } from "@earendil-works/pi-ai/compa
 import { createAgentSession, DefaultResourceLoader, ModelRuntime, SessionManager, SettingsManager, type ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { createJiti } from "jiti";
 import { Type } from "typebox";
-import { clearGoogleInteractionState, GOOGLE_INTERACTIONS_API, stream, streamSimple, type GoogleInteractionsOptions } from "../src/google-interactions-api.ts";
+import {
+	clearGoogleInteractionState, GOOGLE_INTERACTION_ENTRY_TYPE, GOOGLE_INTERACTIONS_API, restoreGoogleInteractionHistory,
+	stream, streamSimple, takePublishedGoogleInteraction, type GoogleInteractionsOptions,
+} from "../src/google-interactions-api.ts";
 import google, { toInteractionsModel } from "../src/google.ts";
 import toolSearch from "../src/tool-search.ts";
 
@@ -1710,13 +1713,27 @@ test("AgentSession discovers a deferred tool, continues with its result, and reo
 	assert.deepEqual(calls, ["blue"], JSON.stringify(session.messages));
 	assert.deepEqual(bodies.map(b => b.previous_interaction_id), [undefined, "discovery", "looked-up", "answer-3"]);
 	assert.ok(bodies.every(b => b.store && b.system_instruction && b.generation_config));
+	assert.equal(bodies[0].tools.length, 1);
+	assert.equal(bodies[0].tools[0].type, "tool_search");
+	assert.equal(bodies[0].tools[0].execution, "client");
+	assert.equal(bodies[0].tools[0].name, "tool_search");
 	assert.ok(!bodies[0].tools.some((t: Tool) => t.name === "lookup"));
-	assert.ok(bodies[1].tools.some((t: Tool) => t.name === "lookup"));
+	// Prefix stays frozen: top-level tools never mutate when tool_search loads lookup on Gemini 4.
+	assert.deepEqual(bodies[1].tools, bodies[0].tools);
+	assert.deepEqual(bodies[2].tools, bodies[0].tools);
+	assert.deepEqual(bodies[3].tools, bodies[0].tools);
+	assert.equal(bodies[1].system_instruction, bodies[0].system_instruction);
 	assert.deepEqual(bodies[1].input.map((s: any) => [s.type, s.call_id]), [["function_result", "search"]]);
+	const injected = bodies[1].input[0].result.filter((part: any) => part.type === "function");
+	assert.equal(injected.length, 1);
+	assert.equal(injected[0].name, "lookup");
 	assert.deepEqual(bodies[2].input, [{ type: "function_result", name: "lookup", call_id: "lookup-1", result: [text("found blue")] }]);
 	assert.deepEqual(bodies[3].input, [input("Continue.")]);
 	assert.deepEqual(errors, []);
-	const saved = SessionManager.open(sessionManager.getSessionFile()!).getEntries().filter(e => e.type === "message").map(e => e.message);
+	const reopened = SessionManager.open(sessionManager.getSessionFile()!);
+	const persistedAnchors = reopened.getEntries().filter(e => e.type === "custom" && e.customType === GOOGLE_INTERACTION_ENTRY_TYPE);
+	assert.equal(persistedAnchors.length, 4);
+	const saved = reopened.getEntries().filter(e => e.type === "message").map(e => e.message);
 	assert.equal(saved.filter(m => m.role === "user").length, 2);
 	assert.deepEqual(saved.filter(m => m.role === "toolResult").map(m => [m.toolCallId, m.isError]), [["search", false], ["lookup-1", false]]);
 	const replies = saved.filter(m => m.role === "assistant");
@@ -2012,4 +2029,836 @@ test("custom Gemini 4 and Gemini 3 models without thinkingLevelMap avoid minimal
 	}
 	const maxMapped = await payload({ messages: [] }, custom("gemini-4-neon", { max: "max" }), { thinking: { enabled: true, level: "xhigh" } });
 	assert.equal(maxMapped.generation_config.thinking_level, "xhigh");
+});
+
+test("client-side tool_search freezes top-level tools across discovery, clears stale injections on fold, and rejects ambiguous attribution", async () => {
+	const searchTool: Tool = { name: "tool_search", description: "Find tools", parameters: { type: "object", properties: { query: { type: "string" } }, required: ["query"] } };
+	const searchToolV2: Tool = { ...searchTool, description: "Find tools (updated)" };
+	const diskTool: Tool = { name: "disk_usage", description: "Check disk usage", parameters: { type: "object", properties: { path: { type: "string" } } } };
+	const otherTool: Tool = { name: "extra_tool", description: "Extra", parameters: { type: "object", properties: {} } };
+	const sys = (content: string, extra: Partial<Extract<Message, { role: "system" }>> = {}): Message => ({ role: "system", content, timestamp: 0, ...extra });
+	const searchRes = (callId: string, loaded?: string[], isError = false): Message => ({
+		role: "toolResult", toolName: "tool_search", toolCallId: callId, content: [text("loaded")], isError,
+		...(loaded !== undefined ? { details: { loaded } } : {}), timestamp: 0,
+	});
+
+	// Real session sequence (idx 62 -> 79 -> 92):
+	// Turn 1: baseline + redefined tool_search before user -> folds into baseline tools.
+	const mock = transport((_body, n) => {
+		if (n === 1) return sse(completed("t1", [call("s1", "tool_search", { query: "disk" })], "requires_action"));
+		if (n === 2) return sse(completed("t2", [call("d1", "disk_usage", { path: "." })], "requires_action"));
+		if (n === 3) return sse(completed("t3", [output("10GB used")]));
+		return reply("t" + n);
+	});
+	const opts = { apiKey: "offline", sessionId: "real-seq", fetch: mock.fetch };
+	const baseHistory: Message[] = [
+		sys("Base", { toolsAdded: [tool, searchTool] }),
+		user("intro"),
+		assistant([text("ready")]),
+		sys("", { sections: { tools: "<tools>\n- tool_search\n</tools>" }, toolsRemoved: [{ name: "tool_search" }], toolsAdded: [searchToolV2] }),
+		user("check disk"),
+	];
+	const r1 = await stream(model, normalizeContext({ messages: baseHistory }), opts).result();
+	assert.equal(r1.stopReason, "toolUse");
+	assert.equal(mock.requests[0].body.tools[1].type, "tool_search");
+	assert.equal(mock.requests[0].body.tools[1].execution, "client");
+	assert.equal(mock.requests[0].body.tools[1].description, "Find tools (updated)");
+
+	// Turn 2 (idx 79): tool_search loads disk_usage -> top-level tools stay identical; disk_usage injected in function_result.result.
+	const afterSearch: Message[] = [...baseHistory, r1, searchRes("s1", ["disk_usage"]), sys("", { toolsAdded: [diskTool] })];
+	const r2 = await stream(model, normalizeContext({ messages: afterSearch }), opts).result();
+	assert.equal(r2.stopReason, "toolUse");
+	assert.equal(mock.requests[1].body.previous_interaction_id, "t1");
+	assert.deepEqual(mock.requests[1].body.tools, mock.requests[0].body.tools);
+	assert.equal(mock.requests[1].body.system_instruction, mock.requests[0].body.system_instruction);
+	assert.deepEqual(mock.requests[1].body.input, [{
+		type: "function_result", call_id: "s1", name: "tool_search",
+		result: [text("loaded"), { type: "function", name: "disk_usage", description: "Check disk usage", parameters: diskTool.parameters }],
+	}]);
+
+	// Turn 3: execute disk_usage result -> continues on t2 with same frozen tools.
+	const afterDisk: Message[] = [...afterSearch, r2, { role: "toolResult", toolName: "disk_usage", toolCallId: "d1", content: [text("10GB")], isError: false, timestamp: 0 }];
+	const r3 = await stream(model, normalizeContext({ messages: afterDisk }), opts).result();
+	assert.equal(mock.requests[2].body.previous_interaction_id, "t2");
+	assert.deepEqual(mock.requests[2].body.tools, mock.requests[0].body.tools);
+
+	// Turn 4 (idx 92): removes disk_usage & redefines tool_search -> forces fold, drops stale Function injection, starts fresh chain.
+	const afterReset: Message[] = [
+		...afterDisk, r3,
+		sys("", { sections: { tools: "<tools>\n- read\n</tools>" }, toolsRemoved: [{ name: "tool_search" }, { name: "disk_usage" }], toolsAdded: [searchTool] }),
+		user("next task"),
+	];
+	await stream(model, normalizeContext({ messages: afterReset }), opts).result();
+	assert.equal(mock.requests[3].body.previous_interaction_id, undefined);
+	assert.deepEqual(mock.requests[3].body.tools.map((t: any) => [t.type, t.name]), [["function", "read"], ["tool_search", "tool_search"]]);
+	const replayedSearch = mock.requests[3].body.input.find((s: any) => s.type === "function_result" && s.call_id === "s1");
+	assert.ok(replayedSearch);
+	assert.ok(!replayedSearch.result.some((part: any) => part.type === "function"), "folded replay must strip revoked Function injection");
+
+	// Ambiguous attribution folds safely: extra unrelated tool, parallel search without details.loaded, error result.
+	for (const [label, msgs] of [
+		["unrelated tool added alongside details.loaded", [
+			sys("Base", { toolsAdded: [tool, searchTool] }), user("hi"),
+			assistant([toolCall("s1", "tool_search")]), searchRes("s1", ["disk_usage"]),
+			sys("", { toolsAdded: [diskTool, otherTool] }),
+		]],
+		["parallel batch without details.loaded", [
+			sys("Base", { toolsAdded: [tool, searchTool] }), user("hi"),
+			assistant([toolCall("s1", "tool_search"), toolCall("r1", "read")]),
+			searchRes("s1"), receipt("r1", [text("ok")]),
+			sys("", { toolsAdded: [diskTool] }),
+		]],
+		["error tool_search result", [
+			sys("Base", { toolsAdded: [tool, searchTool] }), user("hi"),
+			assistant([toolCall("s1", "tool_search")]), searchRes("s1", ["disk_usage"], true),
+			sys("", { toolsAdded: [diskTool] }),
+		]],
+		["two tool_search calls with one missing details.loaded", [
+			sys("Base", { toolsAdded: [tool, searchTool] }), user("hi"),
+			assistant([toolCall("s1", "tool_search"), toolCall("s2", "tool_search")]),
+			searchRes("s1", ["disk_usage"]), searchRes("s2"),
+			sys("", { toolsAdded: [diskTool, otherTool] }),
+		]],
+	] as [string, Message[]][]) {
+		const body = await payload({ messages: msgs });
+		assert.ok(body.tools.some((t: any) => t.name === "disk_usage"), label);
+		const res = body.input.find((s: any) => s.type === "function_result" && s.call_id === "s1");
+		assert.ok(!res.result.some((p: any) => p.type === "function"), label);
+	}
+
+	// Parallel tool_search calls WITH complete details.loaded attribute each tool to its owning call_id.
+	const parallelBody = await payload({
+		messages: [
+			sys("Base", { toolsAdded: [tool, searchTool] }), user("hi"),
+			assistant([toolCall("s1", "tool_search"), toolCall("s2", "tool_search")]),
+			searchRes("s1", ["disk_usage"]), searchRes("s2", ["extra_tool"]),
+			sys("", { toolsAdded: [diskTool, otherTool] }),
+		],
+	});
+	assert.deepEqual(parallelBody.tools.map((t: any) => [t.type, t.name]), [["function", "read"], ["tool_search", "tool_search"]]);
+	const res1 = parallelBody.input.find((s: any) => s.type === "function_result" && s.call_id === "s1");
+	const res2 = parallelBody.input.find((s: any) => s.type === "function_result" && s.call_id === "s2");
+	assert.deepEqual(res1.result.filter((p: any) => p.type === "function").map((f: any) => f.name), ["disk_usage"]);
+	assert.deepEqual(res2.result.filter((p: any) => p.type === "function").map((f: any) => f.name), ["extra_tool"]);
+
+	// Unsupported models & agents keep standard function declaration + folded tools.
+	for (const target of [catalog("gemini-2.5-flash"), { ...model, id: "gemini-4-hydrogen-preview" }, catalog("deep-research-preview-04-2026")]) {
+		const body = await payload({
+			messages: [
+				sys("Base", { toolsAdded: [tool, searchTool] }), user("hi"),
+				assistant([toolCall("s1", "tool_search")]), searchRes("s1", ["disk_usage"]),
+				sys("", { toolsAdded: [diskTool] }),
+			],
+		}, target);
+		assert.ok(body.tools.every((t: any) => t.type === "function"), target.id);
+		assert.ok(body.tools.some((t: any) => t.name === "disk_usage"), target.id);
+	}
+});
+
+test("mid-conversation system_input preserves frozen prefix, merges across skipped turns, and respects placement & model rules", async () => {
+	const writeTool: Tool = { name: "write", description: "Write file", parameters: { type: "object", properties: { path: { type: "string" } } } };
+	const writeToolV2: Tool = { ...writeTool, description: "Write file v2" };
+	const sys = (content: string, extra: Partial<Extract<Message, { role: "system" }>> = {}): Message => ({ role: "system", content, timestamp: 0, ...extra });
+
+	const mock = transport((_body, n) => reply("sys-" + n));
+	const opts = { apiKey: "offline", sessionId: "sys-input", fetch: mock.fetch };
+	const m1: Message[] = [sys("Base", { sections: { rules: "<rules>\n- a\n</rules>" }, toolsAdded: [tool] }), user("turn 1")];
+	const a1 = await stream(model, normalizeContext({ messages: m1 }), opts).result();
+
+	// Turn 2: adds writeTool + updates rules section before user_input -> emitted as system_input; top-level frozen.
+	const m2: Message[] = [
+		...m1, a1,
+		sys("Be extra careful.", { sections: { rules: "<rules>\n- b\n</rules>" }, toolsAdded: [writeTool] }),
+		user("turn 2"),
+	];
+	const a2 = await stream(model, normalizeContext({ messages: m2 }), opts).result();
+	assert.equal(mock.requests[1].body.previous_interaction_id, "sys-1");
+	assert.equal(mock.requests[1].body.system_instruction, mock.requests[0].body.system_instruction);
+	assert.deepEqual(mock.requests[1].body.tools, mock.requests[0].body.tools);
+	assert.equal(mock.requests[1].body.input.length, 2);
+	assert.equal(mock.requests[1].body.input[0].type, "system_input");
+	assert.match(mock.requests[1].body.input[0].content[0].text, /Be extra careful\./);
+	assert.match(mock.requests[1].body.input[0].content[0].text, /Updated system prompt section "rules"/);
+	assert.deepEqual(mock.requests[1].body.input[0].added_tools, [{ type: "function", name: "write", description: "Write file", parameters: writeTool.parameters }]);
+	assert.equal(mock.requests[1].body.input[1].type, "user_input");
+
+	// Turn 3: redefines writeTool (added via system_input) and removes initial read tool -> legal removed_tools + added_tools.
+	const m3: Message[] = [
+		...m2, a2,
+		sys("", { toolsRemoved: [{ name: "read" }, { name: "write" }], toolsAdded: [writeToolV2] }),
+		user("turn 3"),
+	];
+	const a3 = await stream(model, normalizeContext({ messages: m3 }), opts).result();
+	assert.equal(mock.requests[2].body.previous_interaction_id, "sys-2");
+	assert.deepEqual(mock.requests[2].body.tools, mock.requests[0].body.tools);
+	assert.deepEqual(mock.requests[2].body.input[0], {
+		type: "system_input",
+		removed_tools: [{ type: "function", name: "read" }, { type: "function", name: "write" }],
+		added_tools: [{ type: "function", name: "write", description: "Write file v2", parameters: writeToolV2.parameters }],
+	});
+
+	// Turn 4: re-adding an initial top-level tool ("read") would violate Google's re-declaration 400 -> folds & starts fresh chain.
+	const m4: Message[] = [...m3, a3, sys("", { toolsAdded: [tool] }), user("turn 4")];
+	await stream(model, normalizeContext({ messages: m4 }), opts).result();
+	assert.equal(mock.requests[3].body.previous_interaction_id, undefined);
+	assert.deepEqual(mock.requests[3].body.tools.map((t: any) => t.name), ["write", "read"]);
+	assert.ok(!mock.requests[3].body.input.some((s: any) => s.type === "system_input"));
+
+	// Non-contiguous SystemMessages separated by empty user + aborted assistant merge into ONE system_input before image-only user.
+	const mergedBody = await payload({
+		messages: [
+			sys("Base"), user("u1"), assistant([text("a1")]),
+			sys("Rule 1"), user(""), assistant([text("aborted")], { stopReason: "aborted" }), sys("Rule 2"),
+			{ role: "user", content: [image], timestamp: 0 },
+		],
+	});
+	const sysSteps = mergedBody.input.filter((s: any) => s.type === "system_input");
+	assert.equal(sysSteps.length, 1);
+	assert.equal(sysSteps[0].content[0].text, "Rule 1\n\nRule 2");
+	assert.equal(mergedBody.input.at(-2).type, "system_input");
+	assert.equal(mergedBody.input.at(-1).type, "user_input");
+
+	// SystemMessage right after toolResult before steering user folds instead of mixing function_result + system_input.
+	const afterToolBody = await payload({
+		messages: [
+			sys("Base", { toolsAdded: [tool] }), user("u1"),
+			assistant([toolCall("c1", "read")]), receipt("c1", [text("ok")]),
+			sys("Mid rule"), user("steer"),
+		],
+	});
+	assert.equal(afterToolBody.system_instruction, "Base\n\nMid rule");
+	assert.ok(!afterToolBody.input.some((s: any) => s.type === "system_input"));
+
+	// Leading SystemMessages before Turn 1 fold into system_instruction (never Turn-1 system_input).
+	const leadingBody = await payload({ messages: [sys("A"), user(""), sys("B"), user("first real")] });
+	assert.equal(leadingBody.system_instruction, "A\n\nB");
+	assert.deepEqual(leadingBody.input, [input("first real")]);
+
+	// Models supporting tool_search only (gemini-4-argon, gemini-3.8-flash) never emit system_input.
+	for (const id of ["gemini-4-argon", "gemini-3.8-flash"]) {
+		const target = { ...model, id };
+		const body = await payload({ messages: [sys("Base"), user("u1"), assistant([text("a1")]), sys("Later"), user("u2")] }, target);
+		assert.equal(body.system_instruction, "Base\n\nLater", id);
+		assert.ok(!body.input.some((s: any) => s.type === "system_input"), id);
+	}
+});
+
+test("chain-root baseline tools contract and strict/explicit toolChoice guards prevent invalid continuations and weakened constraints", async () => {
+	const writeTool: Tool = { name: "write", description: "Write", parameters: { type: "object", properties: {} } };
+	const altTool: Tool = { name: "alt", description: "Alt", parameters: { type: "object", properties: {} } };
+	const strictTool: Tool = {
+		name: "strict_op", description: "Strict", constrainedSampling: { type: "json_schema", strict: "require" },
+		parameters: { type: "object", properties: { id: { type: "string" } }, required: ["id"] },
+	};
+	const searchTool: Tool = { name: "tool_search", description: "Search", parameters: { type: "object", properties: { query: { type: "string" } } } };
+	const sys = (content: string, extra: Partial<Extract<Message, { role: "system" }>> = {}): Message => ({ role: "system", content, timestamp: 0, ...extra });
+
+	// 1. Plain Turn 1 [read] -> Turn 2 rewrites messages[0] to [alt] AND tries first system_input(added_tools: [write]) -> must start fresh chain.
+	const rewriteMock = transport((_body, n) => reply("rw-" + n));
+	const rwOpts = { apiKey: "offline", sessionId: "rw-root", fetch: rewriteMock.fetch };
+	const rw1 = await stream(model, normalizeContext({ messages: [sys("Base", { toolsAdded: [tool] }), user("u1")] }), rwOpts).result();
+	await stream(model, normalizeContext({ messages: [sys("Base", { toolsAdded: [altTool] }), user("u1"), rw1, sys("", { toolsAdded: [writeTool] }), user("u2")] }), rwOpts).result();
+	assert.equal(rewriteMock.requests[1].body.previous_interaction_id, undefined);
+	assert.equal(rewriteMock.requests[1].body.input.length, 4);
+
+	// 2. Earlier plain turn mutated top-level tools (toolsStable=false) -> later incremental tool delta must start fresh chain.
+	const driftMock = transport((_body, n) => reply("dr-" + n));
+	const drOpts = { apiKey: "offline", sessionId: "drift-root", fetch: driftMock.fetch };
+	const d1 = await stream(model, normalizeContext({ messages: [sys("Base", { toolsAdded: [tool] }), user("u1")] }), drOpts).result();
+	const d2 = await stream(model, normalizeContext({ messages: [sys("Base", { toolsAdded: [altTool] }), user("u1"), d1, user("u2")] }), drOpts).result();
+	assert.equal(driftMock.requests[1].body.previous_interaction_id, "dr-1");
+	await stream(model, normalizeContext({ messages: [sys("Base", { toolsAdded: [altTool] }), user("u1"), d1, user("u2"), d2, sys("", { toolsAdded: [writeTool] }), user("u3")] }), drOpts).result();
+	assert.equal(driftMock.requests[2].body.previous_interaction_id, undefined);
+
+	// 3. onPayload mutating tools prevents publishing a mismatched anchor.
+	const hookMock = transport((_body, n) => reply("hk-" + n));
+	const hkOpts = { apiKey: "offline", sessionId: "hook-tools", fetch: hookMock.fetch };
+	const h1 = await stream(model, normalizeContext({ messages: [sys("Base", { toolsAdded: [tool] }), user("u1")] }), {
+		...hkOpts,
+		onPayload(body) { (body as any).tools = []; return body; },
+	}).result();
+	await stream(model, normalizeContext({ messages: [sys("Base", { toolsAdded: [tool] }), user("u1"), h1, user("u2")] }), hkOpts).result();
+	assert.equal(hookMock.requests[1].body.previous_interaction_id, undefined);
+
+	// 4. Strict validated tool or explicit toolChoice=none/any folds conservatively so tool_choice governs every effective tool.
+	const strictSearchBody = await payload({
+		messages: [
+			sys("Base", { toolsAdded: [searchTool] }), user("hi"),
+			assistant([toolCall("s1", "tool_search")]),
+			{ role: "toolResult", toolName: "tool_search", toolCallId: "s1", content: [text("ok")], details: { loaded: ["strict_op"] }, isError: false, timestamp: 0 },
+			sys("", { toolsAdded: [strictTool] }),
+		],
+	});
+	assert.equal(strictSearchBody.generation_config?.tool_choice, "validated");
+	assert.ok(strictSearchBody.tools.every((t: any) => t.type === "function"));
+	assert.ok(strictSearchBody.tools.some((t: any) => t.name === "strict_op"));
+
+	const emptyBaseExplicitChoice = await payload({
+		messages: [sys("Base"), user("u1"), assistant([text("a1")]), sys("", { toolsAdded: [writeTool] }), user("u2")],
+	}, model, { toolChoice: "any" });
+	assert.equal(emptyBaseExplicitChoice.generation_config?.tool_choice, "any");
+	assert.deepEqual(emptyBaseExplicitChoice.tools.map((t: any) => t.name), ["write"]);
+	assert.ok(!emptyBaseExplicitChoice.input.some((s: any) => s.type === "system_input"));
+});
+
+test("feature fallback disables only explicit unsupported features scoped by origin+model and never replays created interactions", async () => {
+	const searchTool: Tool = { name: "tool_search", description: "Search", parameters: { type: "object", properties: { query: { type: "string" } } } };
+	const writeTool: Tool = { name: "write", description: "Write", parameters: { type: "object", properties: {} } };
+	const sys = (content: string, extra: Partial<Extract<Message, { role: "system" }>> = {}): Message => ({ role: "system", content, timestamp: 0, ...extra });
+
+	// 1. Explicit unsupported system_input 400 falls back once to collapsed mode and caches disablement for (origin, model) only.
+	const fbMock = transport((body, n) => {
+		if (n === 2 && body.input?.some((s: any) => s.type === "system_input")) {
+			return googleError(400, 'Unknown step type "system_input": not supported by this proxy');
+		}
+		return reply("fb-" + n);
+	});
+	const opts = { apiKey: "offline", sessionId: "feat-fb", fetch: fbMock.fetch };
+	const t1 = await stream(model, normalizeContext({ messages: [sys("Base", { toolsAdded: [tool] }), user("u1")] }), opts).result();
+	const t2 = await stream(model, normalizeContext({ messages: [sys("Base", { toolsAdded: [tool] }), user("u1"), t1, sys("Mid", { toolsAdded: [writeTool] }), user("u2")] }), opts).result();
+	assert.equal(t2.stopReason, "stop");
+	assert.equal(t2.diagnostics?.[0]?.type, "google_interaction_feature_fallback");
+	assert.equal(t2.diagnostics?.[0]?.details?.feature, "systemInput");
+	assert.equal(fbMock.requests.length, 3);
+	assert.equal(fbMock.requests[2].body.previous_interaction_id, undefined);
+	assert.equal(fbMock.requests[2].body.system_instruction, "Base\n\nMid");
+	assert.deepEqual(fbMock.requests[2].body.tools.map((t: any) => t.name), ["read", "write"]);
+
+	// Subsequent turn on same (origin, model) skips system_input upfront (no extra 400); switching model still tries system_input.
+	await stream(model, normalizeContext({ messages: [sys("Base", { toolsAdded: [tool] }), user("u1"), t1, sys("Mid", { toolsAdded: [writeTool] }), user("u2"), t2, sys("Rule 3"), user("u3")] }), opts).result();
+	assert.equal(fbMock.requests.length, 4);
+	assert.ok(!fbMock.requests[3].body.input.some((s: any) => s.type === "system_input"));
+	const neon = catalog("gemini-4-neon");
+	await stream(neon, normalizeContext({ messages: [sys("Base", { toolsAdded: [tool] }), user("u1"), t1, sys("Mid"), user("u2")] }), opts).result();
+	assert.ok(fbMock.requests[4].body.input.some((s: any) => s.type === "system_input"));
+
+	// 2. Ordinary schema/parameter errors mentioning system_input, added_tools, or tool_search must NOT trigger fallback or disable capabilities.
+	for (const [label, errMsg, msgs] of [
+		["added_tools invalid argument", "Invalid argument at added_tools[0].parameters.properties: missing type",
+			[sys("Base"), user("u1"), assistant([text("a1")]), sys("", { toolsAdded: [writeTool] }), user("u2")]],
+		["added_tools unknown nested format field", 'Unknown field "format" at added_tools[0].parameters.properties.path',
+			[sys("Base"), user("u1"), assistant([text("a1")]), sys("", { toolsAdded: [writeTool] }), user("u2")]],
+		["system_input nested parameter invalid value", "Invalid value at input[2].system_input.added_tools[0].parameters.properties.mode.type",
+			[sys("Base"), user("u1"), assistant([text("a1")]), sys("", { toolsAdded: [writeTool] }), user("u2")]],
+		["system_input content validation error", "Invalid system_input: content must not be empty",
+			[sys("Base"), user("u1"), assistant([text("a1")]), sys("Mid"), user("u2")]],
+		["system_input subfield path validation error", "Invalid system_input.added_tools[0].name: invalid identifier",
+			[sys("Base"), user("u1"), assistant([text("a1")]), sys("", { toolsAdded: [writeTool] }), user("u2")]],
+		["tool_search schema patternProperties", "Unsupported keyword 'patternProperties' in parameters for tool_search",
+			[sys("Base", { toolsAdded: [searchTool] }), user("u1")]],
+	] as [string, string, Message[]][]) {
+		clearGoogleInteractionState();
+		const schemaMock = transport((_body, n) => n === 1 ? googleError(400, errMsg) : reply("ok-" + n));
+		const schemaErr = await stream(model, normalizeContext({ messages: msgs }), { apiKey: "offline", sessionId: "schema-err", fetch: schemaMock.fetch }).result();
+		assert.equal(schemaErr.stopReason, "error", label);
+		assert.equal(schemaMock.requests.length, 1, label);
+		// Next valid request on the same origin+model still uses the feature (not poisoned).
+		const validRes = await stream(model, normalizeContext({ messages: msgs }), { apiKey: "offline", sessionId: "schema-err-2", fetch: schemaMock.fetch }).result();
+		assert.equal(validRes.stopReason, "stop", label);
+		if (label.includes("tool_search")) {
+			assert.equal(schemaMock.requests[1].body.tools[0].type, "tool_search", label);
+		} else {
+			assert.ok(schemaMock.requests[1].body.input.some((s: any) => s.type === "system_input"), label);
+		}
+	}
+
+	// 2b. Feature disablement is isolated by origin (same model on different endpoint or API key keeps features enabled).
+	clearGoogleInteractionState();
+	const isoMock = transport((body, n) => n === 1 && body.input?.some((s: any) => s.type === "system_input")
+		? googleError(400, 'Unknown step type "system_input"')
+		: reply("iso-" + n));
+	const sysMsgs = normalizeContext({ messages: [sys("Base"), user("u1"), assistant([text("a1")]), sys("Mid"), user("u2")] });
+	await stream(model, sysMsgs, { apiKey: "key-A", sessionId: "iso-a", fetch: isoMock.fetch }).result();
+	assert.equal(isoMock.requests.length, 2);
+	await stream(model, sysMsgs, { apiKey: "key-B", sessionId: "iso-b", fetch: isoMock.fetch }).result();
+	assert.ok(isoMock.requests[2].body.input.some((s: any) => s.type === "system_input"), "different API key must keep system_input enabled");
+	await stream({ ...model, baseUrl: "https://other-endpoint.example/v1beta" }, sysMsgs, { apiKey: "key-A", sessionId: "iso-c", fetch: isoMock.fetch }).result();
+	assert.ok(isoMock.requests[3].body.input.some((s: any) => s.type === "system_input"), "different endpoint must keep system_input enabled");
+
+	// 2c. Sequential rejection of BOTH tool_search and system_input by a legacy proxy degrades each once and succeeds on attempt 3.
+	clearGoogleInteractionState();
+	const dualRejectMock = transport(body => {
+		if (body.tools?.some((t: any) => t.type === "tool_search")) return googleError(400, 'Unknown tool type "tool_search"');
+		if (body.input?.some((s: any) => s.type === "system_input")) return googleError(400, 'Unknown step type "system_input"');
+		return reply("dual-ok");
+	});
+	const dualMsgs = normalizeContext({ messages: [sys("Base", { toolsAdded: [searchTool] }), user("u1"), assistant([text("a1")]), sys("Mid rule"), user("u2")] });
+	const dualRes = await stream(model, dualMsgs, { apiKey: "offline", sessionId: "dual-fb", fetch: dualRejectMock.fetch }).result();
+	assert.equal(dualRes.stopReason, "stop", dualRes.errorMessage);
+	assert.equal(dualRejectMock.requests.length, 3);
+	assert.deepEqual(dualRes.diagnostics?.map(d => d.details?.feature), ["clientToolSearch", "systemInput"]);
+	assert.ok(dualRejectMock.requests[2].body.tools.every((t: any) => t.type === "function"));
+	assert.ok(!dualRejectMock.requests[2].body.input.some((s: any) => s.type === "system_input"));
+	assert.equal(dualRejectMock.requests[2].body.system_instruction, "Base\n\nMid rule");
+	// Next turn on the same origin+model sends collapsed directly in 1 POST.
+	const dualNext = await stream(model, dualMsgs, { apiKey: "offline", sessionId: "dual-fb-2", fetch: dualRejectMock.fetch }).result();
+	assert.equal(dualNext.stopReason, "stop");
+	assert.equal(dualRejectMock.requests.length, 4);
+
+	// 2d. Feature rejections that mention enum/required/schema in explanatory prose or index paths like tools[0] still fall back cleanly.
+	for (const [label, errMsg, expectedFeature, msgs] of [
+		["system_input rejected with enum prose", 'Unknown step type "system_input". Expected enum value: user_input, model_output', "systemInput",
+			[sys("Base"), user("u1"), assistant([text("a1")]), sys("Mid"), user("u2")]],
+		["system_input rejected with required prose", "system_input is not supported; a user_input step is required", "systemInput",
+			[sys("Base"), user("u1"), assistant([text("a1")]), sys("Mid"), user("u2")]],
+		["system_input rejected with schema prose", 'Unsupported step type "system_input" in request schema', "systemInput",
+			[sys("Base"), user("u1"), assistant([text("a1")]), sys("Mid"), user("u2")]],
+		["tool_search execution rejected via tools[0] path", 'Unknown field "execution" at tools[0]', "clientToolSearch",
+			[sys("Base", { toolsAdded: [searchTool] }), user("u1")]],
+	] as [string, string, "systemInput" | "clientToolSearch", Message[]][]) {
+		clearGoogleInteractionState();
+		const proseMock = transport((_body, n) => n === 1 ? googleError(400, errMsg) : reply("prose-ok"));
+		const proseRes = await stream(model, normalizeContext({ messages: msgs }),
+			{ apiKey: "offline", sessionId: "prose-fb", fetch: proseMock.fetch }).result();
+		assert.equal(proseRes.stopReason, "stop", `${label}: ${proseRes.errorMessage}`);
+		assert.equal(proseMock.requests.length, 2, label);
+		assert.equal(proseRes.diagnostics?.[0]?.details?.feature, expectedFeature, label);
+	}
+
+	// 3. Stream error AFTER interaction.created (responseId already set) never retries with a second POST.
+	clearGoogleInteractionState();
+	const createdMock = transport(() => sse(created("already-created"), streamError("invalid_argument", 'Unknown type "tool_search"')));
+	const createdErr = await stream(model, normalizeContext({ messages: [sys("Base", { toolsAdded: [searchTool] }), user("u1")] }),
+		{ apiKey: "offline", sessionId: "created-err", fetch: createdMock.fetch }).result();
+	assert.equal(createdErr.stopReason, "error");
+	assert.equal(createdMock.requests.length, 1);
+});
+
+test("GET hydration strips system_input echoes and rejects mismatched function_result Function declarations", async () => {
+	const searchTool: Tool = { name: "tool_search", description: "Search", parameters: { type: "object", properties: { query: { type: "string" } } } };
+	const diskTool: Tool = { name: "disk_usage", description: "Check disk", parameters: { type: "object", properties: { path: { type: "string" } } } };
+	const sys = (content: string, extra: Partial<Extract<Message, { role: "system" }>> = {}): Message => ({ role: "system", content, timestamp: 0, ...extra });
+
+	// 1. GET echoing system_input + user_input ahead of output steps recovers output cleanly.
+	const sysWire = wire((r, n) => n === 1
+		? sse({ ...created("bg-sys"), event_id: "e0" }, { event_type: "interaction.completed", interaction: { id: "bg-sys", status: "completed" } })
+		: Response.json({
+			id: "bg-sys", status: "completed",
+			steps: [
+				input("u1"), output("a1"),
+				{ type: "system_input", content: [text("Mid rule")] },
+				input("u2"),
+				output("Hydrated reply"),
+			],
+		}));
+	const sysRes = await stream(model, normalizeContext({ messages: [sys("Base"), user("u1"), assistant([text("a1")]), sys("Mid rule"), user("u2")] }),
+		{ apiKey: "offline", sessionId: "get-sys", maxRetryDelayMs: 1, fetch: sysWire.fetch }).result();
+	assert.equal(sysRes.stopReason, "stop", sysRes.errorMessage);
+	assert.deepEqual(sysRes.content, [text("Hydrated reply")]);
+
+	// 2. GET echoing function_result with missing/mismatched Function schema fails closed instead of accepting mismatched input boundary.
+	const badFnWire = wire((r, n) => n === 1
+		? sse({ ...created("bg-fn"), event_id: "e0" }, { event_type: "interaction.completed", interaction: { id: "bg-fn", status: "requires_action" } })
+		: Response.json({
+			id: "bg-fn", status: "requires_action",
+			steps: [
+				{ type: "function_result", call_id: "s1", name: "tool_search", result: [text("loaded")] },
+				call("d1", "disk_usage", { path: "." }),
+			],
+		}));
+	const seedRes = await stream(model, normalizeContext({ messages: [sys("Base", { toolsAdded: [searchTool] }), user("hi")] }),
+		{ apiKey: "offline", sessionId: "get-fn", fetch: async () => sse(completed("seed-fn", [call("s1", "tool_search", { query: "disk" })], "requires_action")) }).result();
+	const badFnRes = await stream(model, normalizeContext({
+		messages: [
+			sys("Base", { toolsAdded: [searchTool] }), user("hi"), seedRes,
+			{ role: "toolResult", toolName: "tool_search", toolCallId: "s1", content: [text("loaded")], details: { loaded: ["disk_usage"] }, isError: false, timestamp: 0 },
+			sys("", { toolsAdded: [diskTool] }),
+		],
+	}), { apiKey: "offline", sessionId: "get-fn", maxRetryDelayMs: 1, fetch: badFnWire.fetch }).result();
+	assert.equal(badFnRes.stopReason, "error");
+	assert.match(badFnRes.errorMessage ?? "", /incomplete input history/i);
+
+	// 3. GET echoing conflicting prior system_input (text or added_tools) ahead of identical user_input fails closed.
+	clearGoogleInteractionState();
+	const weatherTool: Tool = { name: "weather", description: "Weather", parameters: { type: "object", properties: {} } };
+	const calendarTool: Tool = { name: "calendar", description: "Calendar", parameters: { type: "object", properties: {} } };
+	for (const [label, sentSys, echoedSteps] of [
+		["conflicting system_input text", sys("current rule"), [
+			input("start"), output("ready"), { type: "system_input", content: [text("prior rule")] }, input("continue"), output("PRIOR"),
+		]],
+		["conflicting system_input added_tools", sys("", { toolsAdded: [weatherTool] }), [
+			{ type: "system_input", added_tools: [{ type: "function", name: "calendar", description: "Calendar", parameters: calendarTool.parameters }] },
+			input("continue"), output("calendar reply"),
+		]],
+	] as [string, Message, object[]][]) {
+		clearGoogleInteractionState();
+		const seed = await stream(model, normalizeContext({ messages: [sys("Base"), user("start")] }),
+			{ apiKey: "offline", sessionId: "get-sys-conflict", fetch: async () => sse(completed("seed-sys", [output("ready")])) }).result();
+		const conflictWire = wire((_r, n) => n === 1
+			? sse({ ...created("bg-conflict"), event_id: "e0" }, { event_type: "interaction.completed", interaction: { id: "bg-conflict", status: "completed" } })
+			: Response.json({ id: "bg-conflict", status: "completed", steps: echoedSteps }));
+		const conflictRes = await stream(model, normalizeContext({ messages: [sys("Base"), user("start"), seed, sentSys, user("continue")] }),
+			{ apiKey: "offline", sessionId: "get-sys-conflict", maxRetryDelayMs: 1, fetch: conflictWire.fetch }).result();
+		assert.equal(conflictRes.stopReason, "error", label);
+		assert.match(conflictRes.errorMessage ?? "", /incomplete input history/i, label);
+	}
+
+	// 4. Parallel tool_search results: conflict on earlier result s1 fails closed even when later result s2 matches.
+	clearGoogleInteractionState();
+	const toolA: Tool = { name: "tool_a", description: "A", parameters: { type: "object", properties: { q: { type: "string" } } } };
+	const toolB: Tool = { name: "tool_b", description: "B", parameters: { type: "object", properties: { q: { type: "string" } } } };
+	const seedPar = await stream(model, normalizeContext({ messages: [sys("Base", { toolsAdded: [searchTool] }), user("hi")] }), {
+		apiKey: "offline", sessionId: "get-par",
+		fetch: async () => sse(completed("seed-par", [call("s1", "tool_search", { query: "a" }), call("s2", "tool_search", { query: "b" })], "requires_action")),
+	}).result();
+	const badParWire = wire((_r, n) => n === 1
+		? sse({ ...created("bg-par"), event_id: "e0" }, { event_type: "interaction.completed", interaction: { id: "bg-par", status: "completed" } })
+		: Response.json({
+			id: "bg-par", status: "completed",
+			steps: [
+				{ type: "function_result", call_id: "s1", name: "tool_search", result: [text("loaded a"), { type: "function", name: "tool_a", description: "A", parameters: { type: "object", properties: { q: { type: "number" } } } }] },
+				{ type: "function_result", call_id: "s2", name: "tool_search", result: [text("loaded b"), { type: "function", name: "tool_b", description: "B", parameters: toolB.parameters }] },
+				output("wrongly recovered"),
+			],
+		}));
+	const badParRes = await stream(model, normalizeContext({
+		messages: [
+			sys("Base", { toolsAdded: [searchTool] }), user("hi"), seedPar,
+			{ role: "toolResult", toolName: "tool_search", toolCallId: "s1", content: [text("loaded a")], details: { loaded: ["tool_a"] }, isError: false, timestamp: 0 },
+			{ role: "toolResult", toolName: "tool_search", toolCallId: "s2", content: [text("loaded b")], details: { loaded: ["tool_b"] }, isError: false, timestamp: 0 },
+			sys("", { toolsAdded: [toolA, toolB] }),
+		],
+	}), { apiKey: "offline", sessionId: "get-par", maxRetryDelayMs: 1, fetch: badParWire.fetch }).result();
+	assert.equal(badParRes.stopReason, "error");
+	assert.match(badParRes.errorMessage ?? "", /incomplete input history/i);
+
+	// 5. Parallel function_result text conflict (identical Function declarations or ordinary text results) fails closed.
+	clearGoogleInteractionState();
+	const seedTextPar = await stream(model, normalizeContext({ messages: [sys("Base", { toolsAdded: [tool] }), user("hi")] }), {
+		apiKey: "offline", sessionId: "get-text-par",
+		fetch: async () => sse(completed("seed-tpar", [call("r1", "read", { id: "1" }), call("r2", "read", { id: "2" })], "requires_action")),
+	}).result();
+	const badTextParWire = wire((_r, n) => n === 1
+		? sse({ ...created("bg-tpar"), event_id: "e0" }, { event_type: "interaction.completed", interaction: { id: "bg-tpar", status: "completed" } })
+		: Response.json({
+			id: "bg-tpar", status: "completed",
+			steps: [
+				{ type: "function_result", call_id: "r1", name: "read", result: [text("stale body")] },
+				{ type: "function_result", call_id: "r2", name: "read", result: [text("second ok")] },
+				output("stale reply"),
+			],
+		}));
+	const badTextParRes = await stream(model, normalizeContext({
+		messages: [sys("Base", { toolsAdded: [tool] }), user("hi"), seedTextPar, receipt("r1", [text("fresh body")]), receipt("r2", [text("second ok")])],
+	}), { apiKey: "offline", sessionId: "get-text-par", maxRetryDelayMs: 1, fetch: badTextParWire.fetch }).result();
+	assert.equal(badTextParRes.stopReason, "error");
+	assert.match(badTextParRes.errorMessage ?? "", /incomplete input history/i);
+
+	// 6. Cumulative GET snapshot where Turn 1 started with the same prompt as Turn 2 never leaks Turn 1's output or historical function_calls.
+	for (const [label, cumulativeSteps] of [
+		["repeated text prompt", [input("continue"), output("earlier"), input("continue"), output("current")]],
+		["repeated prompt with earlier tool call", [input("continue"), call("old-1", "read", { id: "1" }), { type: "function_result", call_id: "old-1", name: "read", result: [text("old")] }, output("earlier"), input("continue"), output("current")]],
+	] as [string, object[]][]) {
+		clearGoogleInteractionState();
+		const dupWire = wire((_r, n) => {
+			if (n === 1) return sse(completed("dup-1", [output("earlier")]));
+			if (n === 2) return sse({ ...created("dup-2"), event_id: "e0" }, { event_type: "interaction.completed", interaction: { id: "dup-2", status: "completed" } });
+			return Response.json({ id: "dup-2", status: "completed", steps: cumulativeSteps });
+		});
+		const dupOpts = { apiKey: "offline", sessionId: "dup-prompt", maxRetryDelayMs: 1, fetch: dupWire.fetch };
+		const first = await stream(model, context(user("continue")), dupOpts).result();
+		const second = await stream(model, context(user("continue"), first, user("continue")), dupOpts).result();
+		assert.equal(second.stopReason, "stop", `${label}: ${second.errorMessage}`);
+		assert.deepEqual(second.content, [text("current")], label);
+	}
+});
+
+test("AgentSession persists continuation anchors across process restarts, toolUse boundaries, /tree, context_edit, expiry, and cross-model origin", async t => {
+	const dir = await tempDir(t);
+	const credentials = new InMemoryCredentialStore();
+	await credentials.modify("google", async () => ({ type: "api_key", key: "proj-key-1" }));
+	const settingsManager = SettingsManager.inMemory({
+		extensions: ["-builtin:tool-search", "-builtin:codemode"],
+		cacheWarming: "off", compaction: { enabled: false }, retry: { enabled: false },
+	});
+
+	const openSession = async (sessionManager: SessionManager, targetModel: Model<Api> = model) => {
+		const modelRuntime = await ModelRuntime.create({ credentials, modelsPath: null, modelsStore: new InMemoryModelsStore(), refreshOnCreate: false });
+		const loader = new DefaultResourceLoader({
+			cwd: dir, agentDir: dir, settingsManager,
+			noExtensions: true, noSkills: true, noPromptTemplates: true, noThemes: true, noContextFiles: true,
+			extensionFactories: [google],
+		});
+		await loader.reload();
+		assert.deepEqual(loader.getExtensions().errors, []);
+		const { session } = await createAgentSession({
+			cwd: dir, agentDir: dir, model: targetModel, modelRuntime, settingsManager, sessionManager, resourceLoader: loader, tools: [],
+		});
+		await session.bindExtensions({ onError: error => { throw new Error(String(error)); } });
+		return session;
+	};
+
+	// Process 1: run two turns on gemini-4-neon, persist JSONL, dispose and wipe all in-memory state.
+	const neon = catalog("gemini-4-neon");
+	const sm1 = SessionManager.create(dir, dir);
+	const mock1 = transport((_body, n) => sse(completed("p1-turn-" + n, [{ type: "thought", signature: "cDF0aG91Z2h0", summary: [text("think " + n)] }, output("reply " + n)])));
+	t.mock.method(globalThis, "fetch", mock1.fetch);
+	const s1 = await openSession(sm1, neon);
+	await s1.prompt("Hello process 1");
+	await s1.prompt("Second turn process 1");
+	const sessionFile = sm1.getSessionFile()!;
+	assert.ok(sessionFile);
+	s1.dispose();
+	clearGoogleInteractionState(); // Simulate full cold process restart!
+
+	// Process 2: reopen same JSONL on gemini-4-hydrogen (same endpoint + key) -> continues from p1-turn-2!
+	const mock2 = transport((_body, n) => reply("p2-turn-" + n));
+	t.mock.method(globalThis, "fetch", mock2.fetch);
+	const sm2 = SessionManager.open(sessionFile);
+	const s2 = await openSession(sm2, model);
+	await s2.prompt("Resumed after restart");
+	assert.equal(mock2.requests.length, 1);
+	assert.equal(mock2.requests[0].body.previous_interaction_id, "p1-turn-2");
+	assert.deepEqual(mock2.requests[0].body.input, [input("Resumed after restart")]);
+	s2.dispose();
+
+	// Process 3: server reports p2-turn-1 expired (404) -> falls back once to full stateless replay WITH preserved same-origin thought signatures across models!
+	clearGoogleInteractionState();
+	const mock3 = transport((_body, n) => n === 1
+		? googleError(404, "Interaction p2-turn-1 not found", undefined, "NOT_FOUND")
+		: reply("p3-recovered"));
+	t.mock.method(globalThis, "fetch", mock3.fetch);
+	const sm3 = SessionManager.open(sessionFile);
+	const s3 = await openSession(sm3, model);
+	await s3.prompt("After server expiry");
+	assert.equal(mock3.requests.length, 2);
+	assert.equal(mock3.requests[0].body.previous_interaction_id, "p2-turn-1");
+	assert.equal(mock3.requests[1].body.previous_interaction_id, undefined);
+	assert.ok(mock3.requests[1].body.input.some((step: any) => step.type === "thought" && step.signature === "cDF0aG91Z2h0"),
+		"same-origin thought signature must survive restart + cross-model fallback");
+
+	// Process 4: switching API key drops BOTH previous_interaction_id AND prior-credential thought signatures!
+	s3.dispose();
+	clearGoogleInteractionState();
+	await credentials.modify("google", async () => ({ type: "api_key", key: "proj-key-2" }));
+	const mock4 = transport(() => reply("p4-new-cred"));
+	t.mock.method(globalThis, "fetch", mock4.fetch);
+	const sm4 = SessionManager.open(sessionFile);
+	const s4 = await openSession(sm4, model);
+	await s4.prompt("New credential");
+	assert.equal(mock4.requests[0].body.previous_interaction_id, undefined);
+	assert.ok(!mock4.requests[0].body.input.some((step: any) => step.type === "thought"),
+		"cross-credential restart must strip prior-project thought signatures");
+
+	// Process 5: context_edit omitting the latest assistant falls back cleanly to the last intact ancestor (p3-recovered),
+	// malformed custom entries are ignored, and editing an earlier user message invalidates all anchors.
+	s4.dispose();
+	clearGoogleInteractionState();
+	await credentials.modify("google", async () => ({ type: "api_key", key: "proj-key-1" }));
+	const sm5 = SessionManager.open(sessionFile);
+	sm5.appendCustomEntry(GOOGLE_INTERACTION_ENTRY_TYPE, { v: 1, interactionId: "../evil", prefixStepCount: 1, prefixHash: "0".repeat(64), toolsHash: "0".repeat(64), toolsStable: true, statefulTools: false, originHash: "0".repeat(64), responseFingerprint: "0".repeat(64) });
+	sm5.appendCustomEntry(GOOGLE_INTERACTION_ENTRY_TYPE, { v: 1, interactionId: "bad-count", prefixStepCount: 0, prefixHash: "0".repeat(64), toolsHash: "0".repeat(64), toolsStable: true, statefulTools: false, originHash: "0".repeat(64), responseFingerprint: "0".repeat(64) });
+	const lastAssistantEntry = [...sm5.getBranch()].reverse().find(e => e.type === "message" && e.message.role === "assistant")!;
+	sm5.appendContextEdit(lastAssistantEntry.id, null);
+	const mock5 = transport(() => reply("p5-edited"));
+	t.mock.method(globalThis, "fetch", mock5.fetch);
+	const s5 = await openSession(sm5, model);
+	await s5.prompt("After omitting p4");
+	assert.equal(mock5.requests[0].body.previous_interaction_id, "p3-recovered");
+	assert.deepEqual(mock5.requests[0].body.input, [input("New credential"), input("After omitting p4")]);
+	s5.dispose();
+
+	clearGoogleInteractionState();
+	const sm5b = SessionManager.open(sessionFile);
+	const firstUserForEdit = sm5b.getBranch().find(e => e.type === "message" && e.message.role === "user")!;
+	sm5b.appendContextEdit(firstUserForEdit.id, { content: "Rewritten root prompt" });
+	const mock5b = transport(() => reply("p5b-fresh"));
+	t.mock.method(globalThis, "fetch", mock5b.fetch);
+	const s5b = await openSession(sm5b, model);
+	await s5b.prompt("After editing root");
+	assert.equal(mock5b.requests[0].body.previous_interaction_id, undefined);
+	assert.equal(mock5b.requests[0].body.input[0].content[0].text, "Rewritten root prompt");
+	s5b.dispose();
+
+	// Process 6: /tree branch switch clears/switches anchor, preserves anchor when selecting an assistant leaf directly,
+	// and invalidates stale pending turn_end records.
+	clearGoogleInteractionState();
+	const sm6 = SessionManager.open(sessionFile);
+	const firstUserEntry = sm6.getBranch().find(e => e.type === "message" && e.message.role === "user")!;
+	const firstAssistantEntry = sm6.getBranch().find(e => e.type === "message" && e.message.role === "assistant")!;
+	const s6 = await openSession(sm6, model);
+	const branchTurn = await stream(model, hello, { apiKey: "proj-key-1", sessionId: sm6.getSessionId(), fetch: async () => reply("stale-branch-reply") }).result();
+	// Navigating tree bumps session epoch -> stale pending record cannot be claimed.
+	await s6.navigateTree(firstUserEntry.id);
+	assert.equal(takePublishedGoogleInteraction(sm6.getSessionId(), branchTurn), undefined);
+	// Navigating directly to an assistant message entry still finds its child turn_end anchor!
+	await s6.navigateTree(firstAssistantEntry.id);
+	const treeMock = transport(() => reply("tree-cont"));
+	t.mock.method(globalThis, "fetch", treeMock.fetch);
+	await s6.prompt("Branch from first assistant");
+	assert.equal(treeMock.requests[0].body.previous_interaction_id, "p1-turn-1");
+	assert.deepEqual(treeMock.requests[0].body.input, [input("Branch from first assistant")]);
+	s6.dispose();
+
+	// Process 6b: compaction preserves originHash for assistant messages kept via firstKeptEntryId
+	// while still preventing continuation across the compaction boundary.
+	clearGoogleInteractionState();
+	const compDir = await tempDir(t);
+	const smComp = SessionManager.create(compDir, compDir);
+	const compMock1 = transport((_body, n) => sse(completed("comp-" + n, [{ type: "thought", signature: "Y29tcHNpZw==", summary: [text("kept think")] }, output("kept reply " + n)])));
+	t.mock.method(globalThis, "fetch", compMock1.fetch);
+	const sc1 = await openSession(smComp, neon);
+	await sc1.prompt("Turn before compaction");
+	const keptUserEntry = smComp.getBranch().find(e => e.type === "message" && e.message.role === "user")!;
+	smComp.appendCompaction("Compacted summary", keptUserEntry.id, 100);
+	const compFile = smComp.getSessionFile()!;
+	sc1.dispose();
+	clearGoogleInteractionState();
+
+	// Reopen on DIFFERENT model with SAME key: no continuation across compaction, but kept thought signature IS preserved!
+	const compMock2 = transport(() => reply("comp-cross-model"));
+	t.mock.method(globalThis, "fetch", compMock2.fetch);
+	const sc2 = await openSession(SessionManager.open(compFile), model);
+	await sc2.prompt("After compaction same key");
+	assert.equal(compMock2.requests[0].body.previous_interaction_id, undefined);
+	assert.ok(compMock2.requests[0].body.input.some((s: any) => s.type === "thought" && s.signature === "Y29tcHNpZw=="),
+		"kept assistant message across compaction must retain originHash for same-key cross-model replay");
+	sc2.dispose();
+
+	// Reopen on SAME model (neon) with DIFFERENT key: kept thought signature MUST be stripped!
+	clearGoogleInteractionState();
+	await credentials.modify("google", async () => ({ type: "api_key", key: "proj-key-other" }));
+	const compMock3 = transport(() => reply("comp-other-key"));
+	t.mock.method(globalThis, "fetch", compMock3.fetch);
+	const sc3 = await openSession(SessionManager.open(compFile), neon);
+	await sc3.prompt("After compaction other key");
+	assert.equal(compMock3.requests[0].body.previous_interaction_id, undefined);
+	assert.ok(!compMock3.requests[0].body.input.some((s: any) => s.type === "thought"),
+		"kept assistant message across compaction must drop thought signature when credentials change");
+	sc3.dispose();
+	await credentials.modify("google", async () => ({ type: "api_key", key: "proj-key-1" }));
+
+	// Process 6c: turn_end checks branch membership via O(1) leaf/parent walk without calling getBranch().
+	let turnEndHandler: ((event: any, ctx: any) => any) | undefined;
+	await google({
+		registerProvider() {},
+		on(event: string, handler: any) { if (event === "turn_end") turnEndHandler = handler; },
+	} as unknown as ExtensionAPI);
+	assert.ok(turnEndHandler);
+	const probeMsg = await stream(model, hello, { apiKey: "offline", sessionId: "o1-check", fetch: async () => reply("o1-turn") }).result();
+	let getBranchCalls = 0;
+	const o1Result = turnEndHandler({ message: probeMsg, messageEntryId: "leaf-1", entries: [] }, {
+		sessionManager: {
+			getSessionId: () => "o1-check",
+			getLeafId: () => "leaf-1",
+			getEntry: (id: string) => id === "leaf-1" ? { id: "leaf-1", parentId: null } : undefined,
+			getBranch: () => { getBranchCalls++; return []; },
+		},
+	});
+	assert.equal(getBranchCalls, 0, "turn_end must not scan full getBranch() when getLeafId/getEntry are available");
+	assert.equal(o1Result?.entries?.length, 1);
+	assert.equal(o1Result.entries[0].data.messageEntryId, "leaf-1");
+
+	// Process 7: restart right after toolUse + toolResult resumes with previous_interaction_id and sends toolResult exactly once.
+	clearGoogleInteractionState();
+	const toolDir = await tempDir(t);
+	const smTool = SessionManager.create(toolDir, toolDir);
+	const runToolSession = async (sm: SessionManager) => {
+		const modelRuntime = await ModelRuntime.create({ credentials, modelsPath: null, modelsStore: new InMemoryModelsStore(), refreshOnCreate: false });
+		const loader = new DefaultResourceLoader({
+			cwd: toolDir, agentDir: toolDir, settingsManager,
+			noExtensions: true, noSkills: true, noPromptTemplates: true, noThemes: true, noContextFiles: true,
+			extensionFactories: [google, pi => {
+				pi.registerTool({
+					name: "ping", label: "Ping", description: "Ping", parameters: Type.Object({ value: Type.String() }),
+					async execute(_id, { value }) { return { content: [text("pong " + value)], details: undefined }; },
+				});
+			}],
+		});
+		await loader.reload();
+		const { session } = await createAgentSession({
+			cwd: toolDir, agentDir: toolDir, model, modelRuntime, settingsManager, sessionManager: sm, resourceLoader: loader, tools: ["ping"],
+		});
+		await session.bindExtensions({ onError: error => { throw new Error(String(error)); } });
+		return session;
+	};
+	const toolMock1 = transport((_body, n) => n === 1
+		? sse(completed("tool-turn-1", [call("p-1", "ping", { value: "ok" })], "requires_action"))
+		: googleError(500, "simulated crash before second turn"));
+	t.mock.method(globalThis, "fetch", toolMock1.fetch);
+	const st1 = await runToolSession(smTool);
+	await st1.prompt("Run ping");
+	const toolSessionFile = smTool.getSessionFile()!;
+	st1.dispose();
+	clearGoogleInteractionState();
+
+	// Reopen and continue from the pending toolResult without duplicating it.
+	const toolMock2 = transport(() => reply("tool-turn-2"));
+	t.mock.method(globalThis, "fetch", toolMock2.fetch);
+	const smTool2 = SessionManager.open(toolSessionFile);
+	// Drop the failed error assistant entry so the branch ends right at the persisted toolResult + anchor.
+	const errEntry = [...smTool2.getBranch()].reverse().find(e => e.type === "message" && e.message.role === "assistant" && e.message.stopReason === "error");
+	if (errEntry?.parentId) smTool2.branch(errEntry.parentId);
+	const st2 = await runToolSession(smTool2);
+	await st2.agent.continue();
+	assert.equal(toolMock2.requests.length, 1);
+	assert.equal(toolMock2.requests[0].body.previous_interaction_id, "tool-turn-1");
+	assert.deepEqual(toolMock2.requests[0].body.input, [{ type: "function_result", call_id: "p-1", name: "ping", result: [text("pong ok")] }]);
+	st2.dispose();
+
+	// Process 7b: /tree selecting a toolUse assistant node directly (anchor sits AFTER toolResult) AND forking off a signed
+	// assistant node onto a sibling branch both recover originHash and continuation after cold restart.
+	clearGoogleInteractionState();
+	const smTool3 = SessionManager.open(toolSessionFile);
+	const toolAssistantEntry = smTool3.getBranch().find(e => e.type === "message" && e.message.role === "assistant" && e.message.responseId === "tool-turn-1")!;
+	smTool3.branch(toolAssistantEntry.id);
+	const toolMock3 = transport(() => reply("tool-from-assistant"));
+	t.mock.method(globalThis, "fetch", toolMock3.fetch);
+	const st3 = await runToolSession(smTool3);
+	await st3.prompt("Branch right off toolUse assistant");
+	assert.equal(toolMock3.requests[0].body.previous_interaction_id, "tool-turn-1");
+	st3.dispose();
+
+	// Fork off firstAssistantEntry on sessionFile onto a sibling branch, persist a new turn, cold-restart with a DIFFERENT
+	// credential on the SAME model (neon): sibling anchor's originHash MUST still strip the old thought signature!
+	clearGoogleInteractionState();
+	const smFork = SessionManager.open(sessionFile);
+	const forkParent = smFork.getBranch().find(e => e.type === "message" && e.message.role === "assistant" && e.message.responseId === "p1-turn-1")!;
+	smFork.branch(forkParent.id);
+	const forkMock1 = transport(() => reply("fork-reply"));
+	t.mock.method(globalThis, "fetch", forkMock1.fetch);
+	const sf1 = await openSession(smFork, neon);
+	await sf1.prompt("Sibling branch prompt");
+	sf1.dispose();
+
+	clearGoogleInteractionState();
+	await credentials.modify("google", async () => ({ type: "api_key", key: "proj-key-fork-other" }));
+	const forkMock2 = transport(() => reply("fork-other-cred"));
+	t.mock.method(globalThis, "fetch", forkMock2.fetch);
+	const smForkReopen = SessionManager.open(sessionFile);
+	const forkLeaf = smForkReopen.getEntries().find(e => e.type === "message" && e.message.role === "assistant" && e.message.responseId === "fork-reply")!;
+	smForkReopen.branch(forkLeaf.id);
+	const sf2 = await openSession(smForkReopen, neon);
+	await sf2.prompt("Cold restart on forked branch with new key");
+	assert.equal(forkMock2.requests[0].body.previous_interaction_id, undefined);
+	assert.ok(!forkMock2.requests[0].body.input.some((s: any) => s.type === "thought"),
+		"forked branch cold restart must restore ancestor originHash from sibling anchor and strip cross-credential thought signatures");
+	sf2.dispose();
+	await credentials.modify("google", async () => ({ type: "api_key", key: "proj-key-1" }));
+
+	// Unit check: restoreGoogleInteractionHistory respects "off" state and linear scaling on alternating folds.
+	clearGoogleInteractionState();
+	const offMock = transport((_body, n) => n === 2 ? googleError(400, 'Unknown field "previous_interaction_id"') : reply("off-" + n));
+	const offOpts = { apiKey: "offline", sessionId: "stay-off", fetch: offMock.fetch };
+	const o1 = await stream(model, hello, offOpts).result();
+	await stream(model, context(user("hello"), o1, user("two")), offOpts).result();
+	restoreGoogleInteractionHistory("stay-off", [{ type: "custom", customType: GOOGLE_INTERACTION_ENTRY_TYPE, data: { v: 1, interactionId: "x", prefixStepCount: 1, prefixHash: "a".repeat(64), toolsHash: "b".repeat(64), toolsStable: true, statefulTools: false, originHash: "c".repeat(64), responseFingerprint: "d".repeat(64) } }], [o1], { force: true });
+	await stream(model, context(user("hello"), o1, user("three")), offOpts).result();
+	assert.equal(offMock.requests.at(-1)!.body.store, false);
+
+	// Linear-time stress check: 60 alternating tool_search redefinitions plan cleanly without quadratic blowup.
+	const alternating: Message[] = [{ role: "system", content: "Base", toolsAdded: [tool], timestamp: 0 }];
+	for (let i = 0; i < 60; i++) {
+		alternating.push(user(`u-${i}`), assistant([text(`a-${i}`)]), {
+			role: "system", content: "",
+			toolsRemoved: i > 0 ? [{ name: "tool_search" }] : undefined,
+			toolsAdded: [{ name: "tool_search", description: `desc-${i}`, parameters: { type: "object", properties: {} } }],
+			timestamp: i,
+		});
+	}
+	alternating.push(user("final"));
+	const started = performance.now();
+	const stressBody = await payload({ messages: alternating });
+	assert.ok(performance.now() - started < 2000, "planner must remain linear on repeated folds");
+	assert.equal(stressBody.tools.find((t: any) => t.name === "tool_search")?.description, "desc-59");
 });

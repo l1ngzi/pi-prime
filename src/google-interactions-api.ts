@@ -1,13 +1,13 @@
-import { createHash, randomUUID } from "node:crypto";
+import { createHash, randomUUID, type Hash } from "node:crypto";
 import { setTimeout as sleep } from "node:timers/promises";
 import { isDeepStrictEqual } from "node:util";
 import {
-	appendAssistantMessageDiagnostic, calculateCost, clampThinkingLevel, collapseSystemMessages, createAssistantMessageEventStream,
-	getCurrentTools, getIdentityHeaders, getInitialSystemMessage, getSystemMessageText, isContextOverflow, isRetryableAssistantError,
-	registerSessionResourceCleanup, ToolCallArgumentsStream, withoutInitialSystemMessage,
+	appendAssistantMessageDiagnostic, calculateCost, clampThinkingLevel, contentText, createAssistantMessageEventStream,
+	getCurrentTools, getIdentityHeaders, getToolStateChanges, isContextOverflow, isRetryableAssistantError,
+	registerSessionResourceCleanup, renderSystemMessageUpdate, ToolCallArgumentsStream,
 	type Api, type AssistantMessage, type AssistantMessageEventStream, type GoogleCompat, type GoogleOptions, type ImageContent, type Message,
-	type Model, type ModelThinkingLevel, type SimpleStreamOptions, type StreamFunction, type StreamOptions,
-	type TextContent, type ThinkingContent, type Tool, type ToolCall, type TranscriptContext, type Usage,
+	type Model, type ModelThinkingLevel, type SimpleStreamOptions, type StreamFunction, type StreamOptions, type SystemMessage,
+	type TextContent, type ThinkingContent, type Tool, type ToolCall, type ToolResultMessage, type TranscriptContext, type Usage,
 } from "@earendil-works/pi-ai";
 
 export const GOOGLE_INTERACTIONS_API = "google-interactions" as const;
@@ -33,12 +33,18 @@ type RequestOptions = Omit<GoogleInteractionsOptions, "thinking"> & {
 type WireText = { type: "text"; text: string };
 type WireImage = { type: "image"; mime_type: string; data: string };
 type Subcontent = WireText | WireImage;
+type WireFunctionTool = { type: "function"; name: string; description: string; parameters: unknown };
+type WireToolSearchTool = { type: "tool_search"; execution: "client"; name: string; description: string; parameters: unknown };
+type WireTool = WireFunctionTool | WireToolSearchTool;
+type WireToolRef = { type: "function"; name: string };
+type FunctionResultItem = Subcontent | WireFunctionTool;
 type Step =
+	| { type: "system_input"; content?: WireText[]; added_tools?: WireFunctionTool[]; removed_tools?: WireToolRef[] }
 	| { type: "user_input"; content: Subcontent[] }
 	| { type: "model_output"; content: WireText[] }
 	| { type: "thought"; signature: string; summary?: WireText[] }
 	| { type: "function_call"; id: string; name: string; arguments: ToolCall["arguments"] }
-	| { type: "function_result"; call_id: string; name: string; is_error?: true; result: Subcontent[] };
+	| { type: "function_result"; call_id: string; name: string; is_error?: true; result: FunctionResultItem[] };
 
 function isRecord(value: unknown): value is Record<string, unknown> {
 	return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -70,43 +76,68 @@ function geminiMajorVersion(model: ChatModel): number | undefined {
 	return version ? Number(version[1]) : undefined;
 }
 
+const CLIENT_TOOL_SEARCH_MODELS = new Set([
+	"gemini-4-carbon",
+	"gemini-4-neon",
+	"gemini-4-hydrogen",
+	"gemini-4-argon",
+	"gemini-3.8-flash",
+	"gemini-3.6-flash",
+]);
+const SYSTEM_INPUT_MODELS = new Set([
+	"gemini-4-carbon",
+	"gemini-4-neon",
+	"gemini-4-hydrogen",
+]);
+const isAgentModel = (modelId: string) => /^deep-research-|^antigravity-/i.test(modelId);
+const normalizedModelKey = (modelId: string) => modelId.trim().replace(/^models\//i, "").toLowerCase();
+const supportsClientToolSearch = (model: ChatModel) => !isAgentModel(model.id) && CLIENT_TOOL_SEARCH_MODELS.has(normalizedModelKey(model.id));
+const supportsSystemInput = (model: ChatModel) => !isAgentModel(model.id) && SYSTEM_INPUT_MODELS.has(normalizedModelKey(model.id));
+
 const MAX_ORIGIN_ENTRIES = 10_000;
 const AMBIGUOUS_ORIGIN = Symbol("ambiguous_origin");
-const messageEndpoints = new WeakMap<AssistantMessage, string>();
-const responseEndpoints = new Map<string, string | typeof AMBIGUOUS_ORIGIN>();
+const messageOrigins = new WeakMap<AssistantMessage, string>();
+const responseOrigins = new Map<string, string | typeof AMBIGUOUS_ORIGIN>();
 function responseFingerprint(message: Pick<AssistantMessage, "provider" | "api" | "model" | "responseId" | "timestamp" | "content">): string {
 	return createHash("sha256").update(JSON.stringify([
 		message.provider, message.api, message.model, message.responseId ?? "", message.timestamp, message.content,
 	])).digest("hex");
 }
 
-function rememberOriginEndpoint(message: AssistantMessage, href: string): void {
-	messageEndpoints.set(message, href);
-	const key = responseFingerprint(message);
-	const existing = responseEndpoints.get(key);
-	const next = existing === undefined || existing === href ? href : AMBIGUOUS_ORIGIN;
-	responseEndpoints.delete(key);
-	responseEndpoints.set(key, next);
-	if (responseEndpoints.size > MAX_ORIGIN_ENTRIES) responseEndpoints.delete(responseEndpoints.keys().next().value!);
+function recordResponseOrigin(key: string, origin: string): void {
+	const existing = responseOrigins.get(key);
+	const next = existing === undefined || existing === origin ? origin : AMBIGUOUS_ORIGIN;
+	responseOrigins.delete(key);
+	responseOrigins.set(key, next);
+	if (responseOrigins.size > MAX_ORIGIN_ENTRIES) responseOrigins.delete(responseOrigins.keys().next().value!);
 }
 
-function sameInteractionOrigin(model: ChatModel, targetHref: string, message: AssistantMessage): boolean {
+function rememberOrigin(message: AssistantMessage, origin: string): void {
+	messageOrigins.set(message, origin);
+	recordResponseOrigin(responseFingerprint(message), origin);
+}
+
+function sameInteractionOrigin(model: ChatModel, targetOrigin: string, message: AssistantMessage): boolean {
 	if (message.provider !== model.provider || message.api !== model.api) return false;
-	const direct = messageEndpoints.get(message);
-	if (direct !== undefined) return direct === targetHref;
-	const recorded = responseEndpoints.get(responseFingerprint(message));
+	const direct = messageOrigins.get(message);
+	if (direct !== undefined) return direct === targetOrigin;
+	const recorded = responseOrigins.get(responseFingerprint(message));
 	if (recorded === AMBIGUOUS_ORIGIN) return false;
-	return recorded !== undefined ? recorded === targetHref : message.model === model.id;
+	return recorded !== undefined ? recorded === targetOrigin : message.model === model.id;
 }
 
-function assistantSteps(model: ChatModel, targetHref: string, message: AssistantMessage, normalizeId: (id: string) => string): Step[] {
-	const same = sameInteractionOrigin(model, targetHref, message);
+function validThoughtSignature(signature: string | undefined): signature is string {
+	return Boolean(signature && signature.length % 4 === 0 && /^[A-Za-z0-9+/_-]+={0,2}$/.test(signature));
+}
+
+function assistantSteps(model: ChatModel, targetOrigin: string, message: AssistantMessage, normalizeId: (id: string) => string): Step[] {
+	const same = sameInteractionOrigin(model, targetOrigin, message);
 	const steps: Step[] = [];
 	for (const block of message.content ?? []) {
 		switch (block.type) {
 			case "thinking": {
 				const signature = block.thinkingSignature;
-				if (!same || !signature || signature.length % 4 !== 0 || !/^[A-Za-z0-9+/_-]+={0,2}$/.test(signature)) break;
+				if (!same || !validThoughtSignature(signature)) break;
 				const summary = wireText(block.thinking ?? "");
 				steps.push({ type: "thought", signature, ...(summary.text && { summary: [summary] }) });
 				break;
@@ -127,7 +158,29 @@ function assistantSteps(model: ChatModel, targetHref: string, message: Assistant
 	return steps;
 }
 
-function transcriptSteps(model: ChatModel, targetHref: string, messages: Message[]): Step[] {
+function messageHasUserWireContent(message: Extract<Message, { role: "user" }>, vision: boolean): boolean {
+	if (typeof message.content === "string") return cleanText(message.content).length > 0;
+	return subcontent(message.content ?? [], vision, "(image omitted: model does not support images)")
+		.some(part => part.type === "image" || part.text.length > 0);
+}
+
+function messageHasAssistantWireContent(model: ChatModel, targetOrigin: string, message: AssistantMessage): boolean {
+	if (message.stopReason === "error" || message.stopReason === "aborted") return false;
+	const same = sameInteractionOrigin(model, targetOrigin, message);
+	for (const block of message.content ?? []) {
+		if (block.type === "toolCall") return true;
+		if (block.type === "text" && cleanText(block.text).length > 0) return true;
+		if (block.type === "thinking" && same && validThoughtSignature(block.thinkingSignature)) return true;
+	}
+	return false;
+}
+
+interface TranscriptEmitOptions {
+	systemInputByUserIdx?: ReadonlyMap<number, Extract<Step, { type: "system_input" }>>;
+	injectedByResultIdx?: ReadonlyMap<number, WireFunctionTool[]>;
+}
+
+function transcriptSteps(model: ChatModel, targetOrigin: string, messages: Message[], emit: TranscriptEmitOptions = {}): Step[] {
 	const vision = model.input.includes("image");
 	const inlineImages = (geminiMajorVersion(model) ?? 3) >= 3;
 	const steps: Step[] = [], deferredImages: WireImage[] = [];
@@ -161,7 +214,8 @@ function transcriptSteps(model: ChatModel, targetHref: string, messages: Message
 			deferredImages.length = 0;
 		}
 	}
-	for (const message of messages) {
+	for (let idx = 0; idx < messages.length; idx++) {
+		const message = messages[idx];
 		if (message.role === "system") continue;
 		if (message.role === "toolResult") {
 			const id = pending.has(message.toolCallId) ? message.toolCallId : aliases.get(message.toolCallId) ?? message.toolCallId;
@@ -169,13 +223,15 @@ function transcriptSteps(model: ChatModel, targetHref: string, messages: Message
 			const content = subcontent(message.content ?? [], vision, "(tool image omitted: model does not support images)");
 			const images = content.filter((part): part is WireImage => part.type === "image");
 			const text = content.filter((part): part is WireText => part.type === "text").map(part => part.text).join("\n");
-			const result: Subcontent[] = [];
+			const result: FunctionResultItem[] = [];
 			if (text || !images.length) result.push(wireText(text));
 			if (inlineImages) result.push(...images);
 			else if (images.length) {
 				if (!text) result.push(wireText("(see attached image)"));
 				deferredImages.push(...images);
 			}
+			const injected = emit.injectedByResultIdx?.get(idx);
+			if (injected?.length) result.push(...injected);
 			steps.push({ type: "function_result", call_id: id, name: message.toolName, ...(message.isError && { is_error: true }), result });
 			continue;
 		}
@@ -183,9 +239,13 @@ function transcriptSteps(model: ChatModel, targetHref: string, messages: Message
 		if (message.role === "user") {
 			const content = typeof message.content === "string" ? [wireText(message.content)]
 				: subcontent(message.content ?? [], vision, "(image omitted: model does not support images)");
-			if (content.some(part => part.type === "image" || part.text)) steps.push({ type: "user_input", content });
+			if (content.some(part => part.type === "image" || part.text)) {
+				const systemInput = emit.systemInputByUserIdx?.get(idx);
+				if (systemInput) steps.push(systemInput);
+				steps.push({ type: "user_input", content });
+			}
 		} else if (message.stopReason !== "error" && message.stopReason !== "aborted") {
-			for (const step of assistantSteps(model, targetHref, message, normalizeId)) {
+			for (const step of assistantSteps(model, targetOrigin, message, normalizeId)) {
 				steps.push(step);
 				if (step.type === "function_call") pending.set(step.id, step.name);
 			}
@@ -344,27 +404,320 @@ function budgetLevel(budget?: number): GoogleInteractionsThinkingLevel {
 	return budget <= 8192 ? "medium" : "high";
 }
 
-function requestFields(model: ChatModel, messages: Message[], options: RequestOptions, simpleLevel?: ModelThinkingLevel) {
-	const initial = getInitialSystemMessage(messages);
-	const instruction = initial && cleanText(getSystemMessageText(initial));
-	const supported = (model.compat as GoogleCompat | undefined)?.supportsStrictMode ?? (geminiMajorVersion(model) ?? 0) >= 3;
-	let validated = false;
-	const tools = getCurrentTools(messages).map(tool => {
-		const { parameters, strict } = toolParameters(tool, supported);
-		validated ||= strict;
-		return { type: "function", name: tool.name, description: tool.description, parameters };
-	});
+function toWireFunctionTool(tool: Tool, strictSupported: boolean): WireFunctionTool {
+	return { type: "function", name: tool.name, description: tool.description, parameters: toolParameters(tool, strictSupported).parameters };
+}
+
+function systemStateText(contentParts: readonly string[], sections: ReadonlyMap<string, string>): string {
+	const parts = [contentParts.join("\n\n"), ...sections.values()].filter(part => part.length > 0);
+	return cleanText(parts.join("\n\n"));
+}
+
+function loadedToolNames(message: ToolResultMessage): Set<string> | undefined {
+	if (!isRecord(message.details) || !Array.isArray(message.details.loaded)) return undefined;
+	if (!message.details.loaded.every((name): name is string => typeof name === "string")) return undefined;
+	return new Set(message.details.loaded);
+}
+
+interface FeatureCaps {
+	clientToolSearch: boolean;
+	systemInput: boolean;
+}
+
+interface PlannedTranscript {
+	baselineInstruction: string;
+	baselineTools: WireTool[];
+	effectiveTools: Tool[];
+	effectiveValidated: boolean;
+	fullSteps: Step[];
+	usedClientToolSearch: boolean;
+	usedSystemInput: boolean;
+	usesIncrementalTools: boolean;
+}
+
+function planTranscript(model: ChatModel, targetOrigin: string, rawMessages: readonly Message[], options: RequestOptions,
+	caps: FeatureCaps): PlannedTranscript {
+	const messages: Message[] = rawMessages.map(message =>
+		message.content == null ? { ...message, content: message.role === "system" ? "" : [] } as Message : message);
+	const strictSupported = (model.compat as GoogleCompat | undefined)?.supportsStrictMode ?? (geminiMajorVersion(model) ?? 0) >= 3;
+	const effectiveTools = getCurrentTools(messages);
+	let effectiveValidated = false;
+	for (const tool of effectiveTools) {
+		if (toolParameters(tool, strictSupported).strict) { effectiveValidated = true; break; }
+	}
+	const effectiveToolChoice = effectiveTools.length && (options.toolChoice || effectiveValidated)
+		? (options.toolChoice === "none" || options.toolChoice === "any" ? options.toolChoice : effectiveValidated ? "validated" : "auto")
+		: undefined;
+	// Google's tool_choice (validated/none/any) only governs initial top-level function tools,
+	// so keep top-level declarations folded whenever strict or explicit tool_choice applies.
+	const restrictiveChoice = effectiveToolChoice === "validated" || effectiveToolChoice === "none" || effectiveToolChoice === "any";
+	const allowClientToolSearch = caps.clientToolSearch && !restrictiveChoice;
+	const allowSystemInput = caps.systemInput && !restrictiveChoice;
+	const vision = model.input.includes("image");
+
+	const cumContent: string[] = [];
+	const cumSections = new Map<string, string>();
+	const cumTools = new Map<string, Tool>();
+	const applySystemMessage = (message: SystemMessage) => {
+		const text = contentText(message.content);
+		if (text.length > 0) cumContent.push(text);
+		for (const [name, value] of Object.entries(message.sections ?? {})) {
+			if (value === null) cumSections.delete(name);
+			else cumSections.set(name, value);
+		}
+		for (const removed of message.toolsRemoved ?? []) cumTools.delete(removed.name);
+		for (const added of message.toolsAdded ?? []) cumTools.set(added.name, added);
+	};
+
+	if (!allowClientToolSearch && !allowSystemInput) {
+		for (const message of messages) if (message.role === "system") applySystemMessage(message);
+		const baselineTools = [...cumTools.values()].map(tool => toWireFunctionTool(tool, strictSupported));
+		return {
+			baselineInstruction: systemStateText(cumContent, cumSections),
+			baselineTools,
+			effectiveTools,
+			effectiveValidated,
+			fullSteps: transcriptSteps(model, targetOrigin, messages),
+			usedClientToolSearch: false,
+			usedSystemInput: false,
+			usesIncrementalTools: false,
+		};
+	}
+
+	type ToolProvenance = "initial" | "tool_search_decl" | "loaded_via_tool_search" | "added_via_system_input";
+	let baseContent: string[] = [];
+	let baseSections = new Map<string, string>();
+	let baseTools = new Map<string, Tool>();
+	let initialToolNames = new Set<string>();
+	const provenance = new Map<string, ToolProvenance>();
+	const injectedByResultIdx = new Map<number, WireFunctionTool[]>();
+	const systemInputByUserIdx = new Map<number, Extract<Step, { type: "system_input" }>>();
+
+	let lastWireKind: "none" | "user" | "assistant" | "toolResultBatch" = "none";
+	let lastAssistantToolSearchCallIds = new Set<string>();
+	let lastToolResultBatch: Array<{ idx: number; msg: ToolResultMessage }> = [];
+	const pendingCallIds = new Set<string>();
+
+	const resetFold = () => {
+		baseContent = [...cumContent];
+		baseSections = new Map(cumSections);
+		baseTools = new Map(cumTools);
+		initialToolNames = new Set(baseTools.keys());
+		provenance.clear();
+		for (const name of baseTools.keys()) {
+			provenance.set(name, allowClientToolSearch && name === "tool_search" ? "tool_search_decl" : "initial");
+		}
+		injectedByResultIdx.clear();
+		systemInputByUserIdx.clear();
+		lastAssistantToolSearchCallIds = new Set();
+		lastToolResultBatch = [];
+	};
+
+	const isWireEmitting = (message: Message): boolean => {
+		if (message.role === "system") return false;
+		if (message.role === "toolResult") return true;
+		if (message.role === "user") return messageHasUserWireContent(message, vision);
+		return messageHasAssistantWireContent(model, targetOrigin, message);
+	};
+
+	for (let idx = 0; idx < messages.length;) {
+		const message = messages[idx];
+		if (message.role !== "system") {
+			if (isWireEmitting(message)) {
+				if (message.role === "user") {
+					pendingCallIds.clear();
+					lastWireKind = "user";
+					lastToolResultBatch = [];
+					lastAssistantToolSearchCallIds = new Set();
+				} else if (message.role === "assistant") {
+					pendingCallIds.clear();
+					lastWireKind = "assistant";
+					lastToolResultBatch = [];
+					lastAssistantToolSearchCallIds = new Set();
+					for (const block of message.content ?? []) {
+						if (block.type !== "toolCall") continue;
+						pendingCallIds.add(block.id);
+						if (allowClientToolSearch && provenance.get("tool_search") === "tool_search_decl" && block.name === "tool_search") {
+							lastAssistantToolSearchCallIds.add(block.id);
+						}
+					}
+				} else {
+					pendingCallIds.delete(message.toolCallId);
+					if (lastWireKind !== "toolResultBatch") {
+						lastWireKind = "toolResultBatch";
+						lastToolResultBatch = [];
+					}
+					lastToolResultBatch.push({ idx, msg: message });
+				}
+			}
+			idx++;
+			continue;
+		}
+
+		// Collect every SystemMessage until the next wire-emitting step (skipping empty users
+		// and error/aborted/empty assistants so two runs can never target the same user_input).
+		const bundle: SystemMessage[] = [];
+		let cursor = idx;
+		while (cursor < messages.length && !isWireEmitting(messages[cursor])) {
+			if (messages[cursor].role === "system") bundle.push(messages[cursor] as SystemMessage);
+			cursor++;
+		}
+		const nextWireIdx = cursor < messages.length ? cursor : -1;
+		const nextWireRole = nextWireIdx >= 0 ? messages[nextWireIdx].role : undefined;
+
+		const prevSections = new Map(cumSections);
+		const prevTools = [...cumTools.values()];
+		const addedTexts: string[] = [];
+		for (const sys of bundle) {
+			const text = contentText(sys.content);
+			if (text.length > 0) addedTexts.push(text);
+			applySystemMessage(sys);
+		}
+		idx = cursor;
+
+		// Leading system messages before the very first wire-emitting turn always form the baseline.
+		if (lastWireKind === "none") {
+			resetFold();
+			continue;
+		}
+
+		const sectionDiff: Record<string, string | null> = {};
+		for (const [name, value] of cumSections) {
+			if (prevSections.get(name) !== value) sectionDiff[name] = value;
+		}
+		for (const name of prevSections.keys()) {
+			if (!cumSections.has(name)) sectionDiff[name] = null;
+		}
+		const promptUpdate = cleanText(renderSystemMessageUpdate({
+			role: "system",
+			content: addedTexts.join("\n\n"),
+			...(Object.keys(sectionDiff).length > 0 ? { sections: sectionDiff } : {}),
+			timestamp: 0,
+		}));
+		const toolChanges = getToolStateChanges(prevTools, [...cumTools.values()]);
+		if (!promptUpdate && !toolChanges.toolsAdded.length && !toolChanges.toolsRemoved.length) {
+			continue;
+		}
+
+		// Route 1: Client-side tool_search delivery into the matching function_result.result.
+		let attributed: Map<number, Tool[]> | undefined;
+		if (allowClientToolSearch
+			&& provenance.get("tool_search") === "tool_search_decl"
+			&& !promptUpdate
+			&& toolChanges.toolsRemoved.length === 0
+			&& toolChanges.toolsAdded.length > 0
+			&& lastWireKind === "toolResultBatch"
+			&& lastAssistantToolSearchCallIds.size > 0
+			&& toolChanges.toolsAdded.every(tool => tool.name !== "tool_search" && !initialToolNames.has(tool.name) && !provenance.has(tool.name))) {
+			const searchResults = lastToolResultBatch.filter(({ msg }) =>
+				!msg.isError && msg.toolName === "tool_search" && lastAssistantToolSearchCallIds.has(msg.toolCallId));
+			if (searchResults.length === 1) {
+				const only = searchResults[0];
+				const loaded = loadedToolNames(only.msg);
+				const valid = loaded !== undefined
+					? toolChanges.toolsAdded.every(tool => loaded.has(tool.name))
+					: lastToolResultBatch.length === 1;
+				if (valid) attributed = new Map([[only.idx, toolChanges.toolsAdded]]);
+			} else if (searchResults.length > 1) {
+				const loadedByResult = searchResults.map(entry => ({ idx: entry.idx, loaded: loadedToolNames(entry.msg) }));
+				if (loadedByResult.every(entry => entry.loaded !== undefined)) {
+					const map = new Map<number, Tool[]>();
+					let ok = true;
+					for (const tool of toolChanges.toolsAdded) {
+						const owner = loadedByResult.find(entry => entry.loaded!.has(tool.name));
+						if (!owner) { ok = false; break; }
+						const list = map.get(owner.idx) ?? [];
+						list.push(tool);
+						map.set(owner.idx, list);
+					}
+					if (ok) attributed = map;
+				}
+			}
+		}
+		if (attributed) {
+			for (const [resIdx, tools] of attributed) {
+				const existing = injectedByResultIdx.get(resIdx) ?? [];
+				for (const tool of tools) {
+					existing.push(toWireFunctionTool(tool, strictSupported));
+					provenance.set(tool.name, "loaded_via_tool_search");
+				}
+				injectedByResultIdx.set(resIdx, existing);
+			}
+			continue;
+		}
+
+		// Route 2: Mid-conversation system_input directly before a real user_input.
+		// Google rejects system_input during a function-calling loop (returning function_result),
+		// so require no preceding toolResult batch and no unclosed tool calls that would synthesize one.
+		const canEmitSystemInput = allowSystemInput
+			&& lastWireKind !== "toolResultBatch"
+			&& pendingCallIds.size === 0
+			&& nextWireRole === "user"
+			&& nextWireIdx >= 0
+			&& toolChanges.toolsRemoved.every(removed => {
+				const origin = provenance.get(removed.name);
+				return origin === "initial" || origin === "added_via_system_input";
+			})
+			&& toolChanges.toolsAdded.every(added =>
+				added.name !== "tool_search"
+				&& !initialToolNames.has(added.name)
+				&& provenance.get(added.name) !== "loaded_via_tool_search");
+		if (canEmitSystemInput) {
+			const step: Extract<Step, { type: "system_input" }> = {
+				type: "system_input",
+				...(promptUpdate && { content: [wireText(promptUpdate)] }),
+				...(toolChanges.toolsRemoved.length > 0 && {
+					removed_tools: toolChanges.toolsRemoved.map(removed => ({ type: "function" as const, name: removed.name })),
+				}),
+				...(toolChanges.toolsAdded.length > 0 && {
+					added_tools: toolChanges.toolsAdded.map(added => toWireFunctionTool(added, strictSupported)),
+				}),
+			};
+			systemInputByUserIdx.set(nextWireIdx, step);
+			for (const removed of toolChanges.toolsRemoved) provenance.delete(removed.name);
+			for (const added of toolChanges.toolsAdded) provenance.set(added.name, "added_via_system_input");
+			continue;
+		}
+
+		// Route 3: Unrepresentable change -> fold cumulative baseline to here in O(active_tools).
+		resetFold();
+	}
+
+	const baselineTools: WireTool[] = [...baseTools.values()].map(tool =>
+		allowClientToolSearch && tool.name === "tool_search"
+			? { type: "tool_search", execution: "client", name: tool.name, description: tool.description, parameters: toolParameters(tool, strictSupported).parameters }
+			: toWireFunctionTool(tool, strictSupported));
+	const fullSteps = transcriptSteps(model, targetOrigin, messages, { systemInputByUserIdx, injectedByResultIdx });
+	const usedClientToolSearch = baselineTools.some(tool => tool.type === "tool_search");
+	const usedSystemInput = systemInputByUserIdx.size > 0;
+	const usesIncrementalTools = injectedByResultIdx.size > 0
+		|| [...systemInputByUserIdx.values()].some(step => Boolean(step.added_tools?.length || step.removed_tools?.length));
+	return {
+		baselineInstruction: systemStateText(baseContent, baseSections),
+		baselineTools,
+		effectiveTools,
+		effectiveValidated,
+		fullSteps,
+		usedClientToolSearch,
+		usedSystemInput,
+		usesIncrementalTools,
+	};
+}
+
+function requestFields(model: ChatModel, plan: PlannedTranscript, options: RequestOptions, simpleLevel?: ModelThinkingLevel) {
+	const instruction = plan.baselineInstruction;
+	const tools = plan.baselineTools;
 	const tier = options.serviceTier ?? options.samplingParams?.service_tier;
 	const common = { stream: true, ...(instruction && { system_instruction: instruction }), ...(tools.length > 0 && { tools }),
 		...(typeof tier === "string" && { service_tier: tier }) };
-	if (/^deep-research-|^antigravity-/i.test(model.id)) {
+	if (isAgentModel(model.id)) {
 		return { ...common, agent: model.id, background: true, agent_config: { type: "deep-research", thinking_summaries: options.thinkingSummaries ?? "auto" } };
 	}
 	const config: Record<string, unknown> = {};
 	if (options.maxTokens !== undefined) config.max_output_tokens = options.maxTokens;
 	if (options.temperature !== undefined) config.temperature = options.temperature;
-	if (tools.length && (options.toolChoice || validated)) {
-		config.tool_choice = options.toolChoice === "none" || options.toolChoice === "any" ? options.toolChoice : validated ? "validated" : "auto";
+	if (plan.effectiveTools.length && (options.toolChoice || plan.effectiveValidated)) {
+		config.tool_choice = options.toolChoice === "none" || options.toolChoice === "any" ? options.toolChoice : plan.effectiveValidated ? "validated" : "auto";
 	}
 	if (model.reasoning && options.thinking) {
 		const { enabled, level, budgetTokens } = options.thinking;
@@ -683,6 +1036,10 @@ interface Snapshot {
 	signature?: string;
 	summary?: Subcontent[];
 	content?: Subcontent[];
+	is_error?: boolean;
+	result?: unknown;
+	added_tools?: unknown[];
+	removed_tools?: unknown[];
 }
 
 interface HydrationSummary {
@@ -1440,29 +1797,212 @@ class InteractionStream {
 	}
 }
 
-interface Continuation { interactionId: string; prefixStepCount: number; prefixHash: string }
+export const GOOGLE_INTERACTION_ENTRY_TYPE = "pi-prime:google-interaction" as const;
+
+export interface PersistedGoogleInteraction {
+	v: 1;
+	interactionId: string;
+	prefixStepCount: number;
+	prefixHash: string;
+	toolsHash: string;
+	toolsStable: boolean;
+	statefulTools: boolean;
+	originHash: string;
+	responseFingerprint: string;
+	messageEntryId?: string;
+}
+
+interface Continuation {
+	interactionId: string;
+	prefixStepCount: number;
+	prefixHash: string;
+	toolsHash: string;
+	toolsStable: boolean;
+	statefulTools: boolean;
+}
 // `loan` is the link this slot's turn claimed; an older failed turn must not displace it.
 interface SessionState { previous?: Continuation; loan?: Continuation }
+interface PendingPersist { epoch: string; entry: PersistedGoogleInteraction }
+interface DisabledFeatures { clientToolSearch?: boolean; systemInput?: boolean }
+
 const MAX_CONTINUATION_ENTRIES = 10_000;
 const sessions = new Map<string, SessionState | "off">();
-// Bumped by cleanup so turns that began earlier cannot hand links back afterwards.
+const pendingPersist = new Map<string, PendingPersist>();
+const disabledFeatures = new Map<string, DisabledFeatures>();
+// Bumped by cleanup and branch switches so turns that began earlier cannot publish or hand links back afterwards.
 let globalEpoch = 0;
 let nextSessionEpoch = 0;
 const sessionEpochs = new Map<string, number>();
 const epochOf = (sessionId: string) => `${globalEpoch}:${sessionEpochs.get(sessionId) ?? 0}`;
+
+function bumpSessionEpoch(sessionId: string): string {
+	sessionEpochs.delete(sessionId);
+	sessionEpochs.set(sessionId, ++nextSessionEpoch);
+	if (sessionEpochs.size > MAX_CONTINUATION_ENTRIES) sessionEpochs.delete(sessionEpochs.keys().next().value!);
+	const prefix = `${sessionId}\0`;
+	for (const key of pendingPersist.keys()) {
+		if (key.startsWith(prefix)) pendingPersist.delete(key);
+	}
+	return epochOf(sessionId);
+}
 
 export function clearGoogleInteractionState(sessionId?: string): void {
 	if (sessionId === undefined) {
 		globalEpoch++;
 		sessions.clear();
 		sessionEpochs.clear();
-		responseEndpoints.clear();
+		responseOrigins.clear();
+		pendingPersist.clear();
+		disabledFeatures.clear();
 		return;
 	}
 	sessions.delete(sessionId);
-	sessionEpochs.delete(sessionId);
-	sessionEpochs.set(sessionId, ++nextSessionEpoch);
-	if (sessionEpochs.size > MAX_CONTINUATION_ENTRIES) sessionEpochs.delete(sessionEpochs.keys().next().value!);
+	bumpSessionEpoch(sessionId);
+}
+
+const SHA256_HEX = /^[0-9a-f]{64}$/;
+const SAFE_INTERACTION_ID = /^[^\s/\\?#%]{1,256}$/;
+
+function isValidPersistedGoogleInteraction(value: unknown): value is PersistedGoogleInteraction {
+	if (!isRecord(value) || value.v !== 1) return false;
+	if (typeof value.interactionId !== "string" || !SAFE_INTERACTION_ID.test(value.interactionId)
+		|| value.interactionId === "." || value.interactionId === "..") return false;
+	if (typeof value.prefixStepCount !== "number" || !Number.isSafeInteger(value.prefixStepCount) || value.prefixStepCount <= 0) return false;
+	if (typeof value.prefixHash !== "string" || !SHA256_HEX.test(value.prefixHash)) return false;
+	if (typeof value.toolsHash !== "string" || !SHA256_HEX.test(value.toolsHash)) return false;
+	if (typeof value.originHash !== "string" || !SHA256_HEX.test(value.originHash)) return false;
+	if (typeof value.responseFingerprint !== "string" || !SHA256_HEX.test(value.responseFingerprint)) return false;
+	if (typeof value.toolsStable !== "boolean" || typeof value.statefulTools !== "boolean") return false;
+	if (value.messageEntryId !== undefined && (typeof value.messageEntryId !== "string" || !value.messageEntryId)) return false;
+	return true;
+}
+
+function recordPendingPersist(sessionId: string, epoch: string, entry: PersistedGoogleInteraction): void {
+	const key = `${sessionId}\0${entry.interactionId}`;
+	pendingPersist.delete(key);
+	pendingPersist.set(key, { epoch, entry });
+	if (pendingPersist.size > MAX_CONTINUATION_ENTRIES) pendingPersist.delete(pendingPersist.keys().next().value!);
+}
+
+export function takePublishedGoogleInteraction(sessionId: string, message: AssistantMessage, messageEntryId?: string): PersistedGoogleInteraction | undefined {
+	if (!sessionId || message.api !== GOOGLE_INTERACTIONS_API || !message.responseId) return undefined;
+	const key = `${sessionId}\0${message.responseId}`;
+	const pending = pendingPersist.get(key);
+	if (!pending) return undefined;
+	pendingPersist.delete(key);
+	if (pending.epoch !== epochOf(sessionId)) return undefined;
+	if (pending.entry.responseFingerprint !== responseFingerprint(message)) return undefined;
+	return messageEntryId ? { ...pending.entry, messageEntryId } : pending.entry;
+}
+
+export function restoreGoogleInteractionHistory(sessionId: string, branchEntries: readonly unknown[], projectedMessages: readonly unknown[],
+	options: { force?: boolean; sessionEntries?: readonly unknown[] } = {}): void {
+	if (!sessionId) return;
+	const force = options.force === true;
+	const existing = sessions.get(sessionId);
+	// Never re-enable continuation on a session whose endpoint already rejected continuation fields.
+	if (!force && existing !== undefined) return;
+
+	// Build an index of projected Google Interactions assistant messages on this branch.
+	const projectedFingerprints = new Map<string, Set<string>>();
+	for (const raw of projectedMessages) {
+		if (!isRecord(raw) || raw.role !== "assistant" || raw.api !== GOOGLE_INTERACTIONS_API || typeof raw.responseId !== "string" || !raw.responseId) continue;
+		const fp = responseFingerprint(raw as unknown as AssistantMessage);
+		const ids = projectedFingerprints.get(raw.responseId) ?? new Set<string>();
+		ids.add(fp);
+		projectedFingerprints.set(raw.responseId, ids);
+	}
+
+	const branchEntryIds = new Set<string>();
+	let compactionStartIdx = 0;
+	for (let i = 0; i < branchEntries.length; i++) {
+		const entry = branchEntries[i];
+		if (!isRecord(entry)) continue;
+		if (typeof entry.id === "string" && entry.id) branchEntryIds.add(entry.id);
+		if (entry.type === "compaction") compactionStartIdx = i + 1;
+	}
+
+	const isMatchedAnchor = (data: PersistedGoogleInteraction): boolean => {
+		if (data.messageEntryId !== undefined && branchEntryIds.size > 0 && !branchEntryIds.has(data.messageEntryId)) return false;
+		return Boolean(projectedFingerprints.get(data.interactionId)?.has(data.responseFingerprint));
+	};
+
+	// Index all valid anchors in the session file (including anchors recorded on sibling branches
+	// after forking off an assistant node, or after toolResults when /tree selects an assistant or
+	// intermediate toolResult). Every matched anchor restores originHash for its projected assistant.
+	const anchorsByMessageId = new Map<string, PersistedGoogleInteraction>();
+	const anchorsByResponseKey = new Map<string, PersistedGoogleInteraction>();
+	const scanEntries = options.sessionEntries ?? branchEntries;
+	const seenEntries = new Set<unknown>();
+	const indexAnchor = (entry: unknown) => {
+		if (seenEntries.has(entry)) return;
+		seenEntries.add(entry);
+		if (!isRecord(entry) || entry.type !== "custom" || entry.customType !== GOOGLE_INTERACTION_ENTRY_TYPE) return;
+		if (!isValidPersistedGoogleInteraction(entry.data)) return;
+		const data = entry.data;
+		if (!isMatchedAnchor(data)) return;
+		recordResponseOrigin(data.responseFingerprint, data.originHash);
+		if (data.messageEntryId !== undefined) anchorsByMessageId.set(data.messageEntryId, data);
+		anchorsByResponseKey.set(`${data.interactionId}\0${data.responseFingerprint}`, data);
+	};
+	for (const entry of scanEntries) indexAnchor(entry);
+	for (const entry of branchEntries) indexAnchor(entry);
+
+	// Select the newest eligible continuation anchor strictly after the latest compaction boundary,
+	// matching both inline custom entries on the branch and anchors bound to post-compaction assistant
+	// entries on the active branch (so /tree on an assistant, intermediate toolResult, or forked branch
+	// still reuses that assistant's verified server-side interaction).
+	let latest: PersistedGoogleInteraction | undefined;
+	for (let i = compactionStartIdx; i < branchEntries.length; i++) {
+		const entry = branchEntries[i];
+		if (!isRecord(entry)) continue;
+		if (entry.type === "custom" && entry.customType === GOOGLE_INTERACTION_ENTRY_TYPE && isValidPersistedGoogleInteraction(entry.data)) {
+			if (isMatchedAnchor(entry.data)) latest = entry.data;
+			continue;
+		}
+		if (entry.type === "message" && isRecord(entry.message) && entry.message.role === "assistant"
+			&& entry.message.api === GOOGLE_INTERACTIONS_API && typeof entry.message.responseId === "string" && entry.message.responseId) {
+			const fp = responseFingerprint(entry.message as unknown as AssistantMessage);
+			if (!projectedFingerprints.get(entry.message.responseId)?.has(fp)) continue;
+			const byId = typeof entry.id === "string" && entry.id ? anchorsByMessageId.get(entry.id) : undefined;
+			const matched = byId && byId.interactionId === entry.message.responseId && byId.responseFingerprint === fp
+				? byId
+				: anchorsByResponseKey.get(`${entry.message.responseId}\0${fp}`);
+			if (matched) latest = matched;
+		}
+	}
+
+	if (existing === "off") {
+		if (force) bumpSessionEpoch(sessionId);
+		return;
+	}
+	if (force) {
+		bumpSessionEpoch(sessionId);
+		if (latest) {
+			sessions.delete(sessionId);
+			sessions.set(sessionId, { previous: {
+				interactionId: latest.interactionId,
+				prefixStepCount: latest.prefixStepCount,
+				prefixHash: latest.prefixHash,
+				toolsHash: latest.toolsHash,
+				toolsStable: latest.toolsStable,
+				statefulTools: latest.statefulTools,
+			} });
+			if (sessions.size > MAX_CONTINUATION_ENTRIES) sessions.delete(sessions.keys().next().value!);
+		} else {
+			sessions.delete(sessionId);
+		}
+	} else if (latest) {
+		sessions.set(sessionId, { previous: {
+			interactionId: latest.interactionId,
+			prefixStepCount: latest.prefixStepCount,
+			prefixHash: latest.prefixHash,
+			toolsHash: latest.toolsHash,
+			toolsStable: latest.toolsStable,
+			statefulTools: latest.statefulTools,
+		} });
+		if (sessions.size > MAX_CONTINUATION_ENTRIES) sessions.delete(sessions.keys().next().value!);
+	}
 }
 
 /** Whether an error says the referenced previous interaction cannot be continued. */
@@ -1482,27 +2022,76 @@ function headerIdentity(headers: Headers): [string, string][] {
 	return pairs.sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0);
 }
 
-function prefixHash(model: ChatModel, url: URL, headers: Headers, steps: Step[]): string {
-	// Google carries turns forward across models and agents on the same Interactions endpoint
-	// and credential/header scope. Model selection, tools, instructions and generation settings belong to each request.
-	return createHash("sha256").update(JSON.stringify([model.provider, url.href, model.api, headerIdentity(headers), steps])).digest("hex");
+function originDigest(url: URL, headers: Headers): string {
+	return createHash("sha256").update(JSON.stringify([url.href, headerIdentity(headers)])).digest("hex");
 }
 
-function beginContinuation(model: ChatModel, url: URL, headers: Headers, steps: Step[], options: RequestOptions) {
+function featureScopeKey(model: ChatModel, origin: string): string {
+	return `${model.provider}\0${model.api}\0${origin}\0${normalizedModelKey(model.id)}`;
+}
+
+function getDisabledFeatures(model: ChatModel, origin: string): DisabledFeatures | undefined {
+	return disabledFeatures.get(featureScopeKey(model, origin));
+}
+
+function markFeatureDisabled(model: ChatModel, origin: string, feature: "clientToolSearch" | "systemInput"): void {
+	const key = featureScopeKey(model, origin);
+	const current = disabledFeatures.get(key) ?? {};
+	disabledFeatures.delete(key);
+	disabledFeatures.set(key, { ...current, [feature]: true });
+	if (disabledFeatures.size > MAX_CONTINUATION_ENTRIES) disabledFeatures.delete(disabledFeatures.keys().next().value!);
+}
+
+function hashWireTools(tools: readonly WireTool[]): string {
+	return createHash("sha256").update(JSON.stringify(tools)).digest("hex");
+}
+
+function createPrefixHasher(model: ChatModel, url: URL, headers: Headers): Hash {
+	const hash = createHash("sha256");
+	const header = JSON.stringify([model.provider, url.href, model.api, headerIdentity(headers)]);
+	hash.update(`v2:${header.length}:${header}\n`);
+	return hash;
+}
+
+function feedStep(hash: Hash, step: Step): void {
+	const encoded = JSON.stringify(step);
+	hash.update(`${encoded.length}:${encoded}\n`);
+}
+
+function buildStepHash(model: ChatModel, url: URL, headers: Headers, steps: readonly Step[], splitAt?: number): { full: Hash; prefixDigest?: string } {
+	const hash = createPrefixHasher(model, url, headers);
+	let prefixDigest: string | undefined;
+	for (let i = 0; i < steps.length; i++) {
+		if (splitAt !== undefined && i === splitAt) prefixDigest = hash.copy().digest("hex");
+		feedStep(hash, steps[i]);
+	}
+	if (splitAt !== undefined && splitAt === steps.length) prefixDigest = hash.copy().digest("hex");
+	return { full: hash, prefixDigest };
+}
+
+function beginContinuation(model: ChatModel, url: URL, headers: Headers, steps: readonly Step[], toolsHash: string,
+	usesIncrementalTools: boolean, options: RequestOptions) {
 	const id = options.sessionId;
-	if (!id || options.cacheRetention === "none" || options.disableContinuation || options.store === false) return;
+	if (!id || options.cacheRetention === "none" || options.disableContinuation || options.store === false) {
+		return { session: undefined, previous: undefined, hasher: createPrefixHasher(model, url, headers) };
+	}
 	const saved = sessions.get(id);
-	if (saved === "off") return;
+	if (saved === "off") {
+		return { session: undefined, previous: undefined, hasher: createPrefixHasher(model, url, headers) };
+	}
 	const candidate = saved?.previous;
-	const previous = candidate && steps.length > candidate.prefixStepCount
-		&& prefixHash(model, url, headers, steps.slice(0, candidate.prefixStepCount)) === candidate.prefixHash ? candidate : undefined;
+	const checkToolsContract = Boolean(candidate && (candidate.statefulTools || usesIncrementalTools));
+	const toolsCompatible = !checkToolsContract || (candidate!.toolsStable && candidate!.toolsHash === toolsHash);
+	const splitAt = candidate && toolsCompatible && steps.length > candidate.prefixStepCount ? candidate.prefixStepCount : undefined;
+	const { full: hasher, prefixDigest } = buildStepHash(model, url, headers, steps, splitAt);
+	const previous = splitAt !== undefined && prefixDigest === candidate!.prefixHash ? candidate : undefined;
 	// Claim a matching ID synchronously. Check the slot's identity before publishing
 	// so overlapping requests and requests finishing after cleanup cannot revive it.
 	const slot: SessionState = previous ? { loan: previous } : { previous: candidate };
 	sessions.delete(id);
 	sessions.set(id, slot);
 	if (sessions.size > MAX_CONTINUATION_ENTRIES) sessions.delete(sessions.keys().next().value!);
-	return { id, slot, previous };
+	return { session: { id, slot, previous }, previous, hasher };
 }
 
 function isUnsupportedContinuationField(message: string): boolean {
@@ -1511,6 +2100,36 @@ function isUnsupportedContinuationField(message: string): boolean {
 	if (!/(?:unsupported|not supported|not allowed)/i.test(message) || !/\b(?:previous_interaction_id|store)\b/i.test(message)) return false;
 	if (/\bstore\b/i.test(message)) return true;
 	return !/\b(?:switch\w*|mix\w*|cross[- ]model|different\s+(?:model|agent)|between\s+(?:models|agents)|from\s+(?:model|agent)|with\s+(?:model|agent)|modality)\b/i.test(message);
+}
+
+function unsupportedFeatureReason(error: unknown, output: AssistantMessage, usedClientToolSearch: boolean,
+	usedSystemInput: boolean): "clientToolSearch" | "systemInput" | undefined {
+	if (!(error instanceof InteractionError) || isContextOverflow({ ...output, stopReason: "error", errorMessage: error.message })) return;
+	if (error.status !== undefined && error.status !== 400) return;
+	const code = error.code?.toLowerCase() ?? "";
+	if (/^(401|403|429|unauthenticated|unauthorized|permission_denied|resource_exhausted|rate_limit_exceeded|too_many_requests|context_length_exceeded)$/.test(code)) return;
+	const message = error.message;
+	if (usedSystemInput && (
+		/(?:unknown|unrecognized|unexpected|unsupported|not supported|not allowed|invalid)(?:\s+(?:step|input|message))?\s+(?:type|kind|value)\s*[:=]?\s*["'`]?\bsystem_input\b(?![.\[])/i.test(message)
+		|| /(?:unknown|unrecognized|unexpected|unsupported|not supported|not allowed)(?:\s+(?:step|input|message))?\s*[:=]?\s*["'`]?\bsystem_input\b(?![.\[])/i.test(message)
+		|| /["'`]?\bsystem_input\b(?![.\[])["'`]?\s*(?:step\s*)?(?:is\s+)?(?:unknown|unrecognized|unexpected|unsupported|not supported|not allowed)/i.test(message)
+		|| /(?:unknown|unrecognized|unexpected|cannot find|unsupported|not supported|not allowed)\s+(?:field|name|property|parameter)?\s*[:=]?\s*["'`]?\b(?:added_tools|removed_tools)\b(?![.\[])/i.test(message)
+		|| /["'`]?\b(?:added_tools|removed_tools)\b(?![.\[])["'`]?\s*(?:field\s*)?(?:is\s+)?(?:unknown|unrecognized|unexpected|unsupported|not supported|not allowed)/i.test(message)
+	)) {
+		return "systemInput";
+	}
+	if (usedClientToolSearch && !/\b(?:parameters|properties)\b[^.\n]{0,30}\btool_search\b|\btool_search\b[^.\n]{0,30}\b(?:parameters|properties)\b/i.test(message) && (
+		/(?:unknown|unrecognized|unexpected|unsupported|not supported|not allowed|invalid)(?:\s+(?:tool|declaration))?\s+(?:type|kind|value)\s*[:=]?\s*["'`]?\b(?:tool_search|tool\s+retrieval)\b(?![.\[])/i.test(message)
+		|| /(?:unknown|unrecognized|unexpected|unsupported|not supported|not allowed)(?:\s+(?:tool|declaration))?\s*[:=]?\s*["'`]?\b(?:tool_search|tool\s+retrieval)\b(?![.\[])/i.test(message)
+		|| /["'`]?\b(?:tool_search|tool\s+retrieval)\b(?![.\[])["'`]?\s*(?:tool\s*)?(?:is\s+)?(?:unknown|unrecognized|unexpected|unsupported|not supported|not allowed)/i.test(message)
+		|| (/(?:\btool_search\b|\btools\[\d+\](?!\w))/i.test(message) && (
+			/(?:unknown|unrecognized|unexpected|cannot find|unsupported|not supported|not allowed)\s+(?:field|name|property|parameter|value)?\s*[:=]?\s*["'`]?\bexecution\b(?![.\[])/i.test(message)
+			|| /["'`]?\bexecution\b(?![.\[])["'`]?\s*(?:field\s*)?(?:is\s+)?(?:unknown|unrecognized|unexpected|unsupported|not supported|not allowed)/i.test(message)
+		))
+		|| (/\bfunction_result\b/i.test(message) && /(?:unsupported|not supported|not allowed|unknown|invalid)(?:\s+(?:content|result|part|item))?(?:\s+(?:type|kind))?\s*[:=]?\s*["'`]?\bfunction\b(?![.\[])/i.test(message))
+	)) {
+		return "clientToolSearch";
+	}
 }
 
 function fallbackReason(error: unknown, output: AssistantMessage): "unsupported_fields" | "invalid_interaction" | undefined {
@@ -1551,21 +2170,130 @@ function stepText(parts?: Subcontent[]): string {
 	return (parts ?? []).map(part => part.type === "text" ? part.text : "").join("");
 }
 
+function stepImages(parts?: unknown): WireImage[] {
+	if (!Array.isArray(parts)) return [];
+	return parts.filter((part): part is WireImage =>
+		isRecord(part) && part.type === "image" && typeof part.mime_type === "string" && typeof part.data === "string");
+}
+
+function wireFunctionItems(items: unknown): WireFunctionTool[] {
+	if (!Array.isArray(items)) return [];
+	return items.filter((item): item is WireFunctionTool =>
+		isRecord(item) && item.type === "function" && typeof item.name === "string");
+}
+
+function sameFunctionLists(sent: readonly WireFunctionTool[], wire: readonly WireFunctionTool[]): boolean {
+	if (sent.length !== wire.length) return false;
+	return sent.every((fn, i) => {
+		const other = wire[i];
+		if (other.name !== fn.name) return false;
+		if (other.description !== undefined && fn.description !== undefined && other.description !== fn.description) return false;
+		if (other.parameters !== undefined && fn.parameters !== undefined
+			&& canonicalJson(other.parameters) !== canonicalJson(fn.parameters)) return false;
+		return true;
+	});
+}
+
+function sameToolRefLists(sent: unknown, wire: unknown): boolean {
+	const extract = (list: unknown): string[] | undefined => {
+		if (list === undefined) return [];
+		if (!Array.isArray(list)) return undefined;
+		const names: string[] = [];
+		for (const item of list) {
+			if (!isRecord(item) || typeof item.name !== "string") return undefined;
+			names.push(item.name);
+		}
+		return names;
+	};
+	const a = extract(sent), b = extract(wire);
+	return Boolean(a && b && a.length === b.length && a.every((name, i) => name === b[i]));
+}
+
 function sameInputStep(sent: Record<string, unknown>, wire: Snapshot | undefined): boolean {
 	if (!wire || wire.type !== sent.type) return false;
 	switch (wire.type) {
-		case "user_input":
+		case "system_input": {
+			const sentText = stepText(Array.isArray(sent.content) ? sent.content as Subcontent[] : undefined);
+			const wireTextVal = stepText(wire.content);
+			if (sentText !== wireTextVal) return false;
+			if (!sameToolRefLists(sent.removed_tools, wire.removed_tools)) return false;
+			const sentAdded = wireFunctionItems(sent.added_tools);
+			const wireAdded = wireFunctionItems(wire.added_tools);
+			return sameFunctionLists(sentAdded, wireAdded);
+		}
+		case "user_input": {
+			if (stepText(wire.content) !== stepText(Array.isArray(sent.content) ? sent.content as Subcontent[] : undefined)) return false;
+			const sentImgs = stepImages(sent.content);
+			const wireImgs = stepImages(wire.content);
+			if (wireImgs.length > 0 && (wireImgs.length !== sentImgs.length
+				|| wireImgs.some((img, i) => img.mime_type !== sentImgs[i].mime_type || (img.data && sentImgs[i].data && img.data !== sentImgs[i].data)))) {
+				return false;
+			}
+			return true;
+		}
 		case "model_output": return stepText(wire.content) === stepText(Array.isArray(sent.content) ? sent.content as Subcontent[] : undefined);
-		case "function_call": return wire.id === sent.id;
-		case "function_result": return wire.call_id === sent.call_id;
+		case "function_call": {
+			if (wire.id !== sent.id) return false;
+			if (wire.name !== undefined && wire.name !== sent.name) return false;
+			if (wire.arguments !== undefined && sent.arguments !== undefined) {
+				const parsedWire = parseArgumentRecord(wire.arguments);
+				const parsedSent = parseArgumentRecord(sent.arguments);
+				if (parsedWire && parsedSent && canonicalJson(parsedWire) !== canonicalJson(parsedSent)) return false;
+			}
+			return true;
+		}
+		case "function_result": {
+			if (wire.call_id !== sent.call_id) return false;
+			if (wire.name !== undefined && wire.name !== sent.name) return false;
+			if (wire.is_error !== undefined && Boolean(wire.is_error) !== Boolean(sent.is_error)) return false;
+			const sentFns = wireFunctionItems(sent.result);
+			const sentText = stepText(Array.isArray(sent.result) ? sent.result as Subcontent[] : undefined);
+			const sentImgs = stepImages(sent.result);
+			if (Array.isArray(wire.result)) {
+				const wireFns = wireFunctionItems(wire.result);
+				if (!sameFunctionLists(sentFns, wireFns)) return false;
+				if (stepText(wire.result as Subcontent[]) !== sentText) return false;
+				const wireImgs = stepImages(wire.result);
+				if (wireImgs.length > 0 && (wireImgs.length !== sentImgs.length
+					|| wireImgs.some((img, i) => img.mime_type !== sentImgs[i].mime_type || (img.data && sentImgs[i].data && img.data !== sentImgs[i].data)))) {
+					return false;
+				}
+			} else if (typeof wire.result === "string") {
+				if (sentFns.length > 0 || sentImgs.length > 0 || wire.result !== sentText) return false;
+			} else if (wire.result !== undefined) {
+				if (sentFns.length > 0) return false;
+			}
+			return true;
+		}
 		case "thought": return wire.signature === sent.signature;
-		default: return true;
+		default: return false;
 	}
 }
 
 interface ExtractedOutputSteps {
 	steps: Snapshot[];
 	incompleteInputEcho: boolean;
+}
+
+const isTurnInputStep = (step: { type?: unknown }): boolean =>
+	step.type === "system_input" || step.type === "user_input" || step.type === "function_result";
+
+function matchesSentTail(sentTail: readonly Record<string, unknown>[], echoedPrefix: readonly Snapshot[]): boolean {
+	if (echoedPrefix.length < sentTail.length) return false;
+	const tailSlice = echoedPrefix.slice(echoedPrefix.length - sentTail.length);
+	if (sentTail.every((step, i) => sameInputStep(step, tailSlice[i]))) return true;
+	// Allow reordered parallel function_result echoes only when every sent result matches 1:1.
+	if (sentTail.length > 1 && sentTail.every(step => step.type === "function_result")
+		&& tailSlice.every(step => step.type === "function_result")) {
+		const used = new Set<number>();
+		return sentTail.every(sentStep => {
+			const matchIdx = tailSlice.findIndex((wireStep, idx) => !used.has(idx) && sameInputStep(sentStep, wireStep));
+			if (matchIdx < 0) return false;
+			used.add(matchIdx);
+			return true;
+		});
+	}
+	return false;
 }
 
 /**
@@ -1577,7 +2305,8 @@ function outputStepsFromInteraction(steps: Snapshot[], sentInput: unknown): Extr
 	const sent = Array.isArray(sentInput) ? sentInput.filter(isRecord)
 		: typeof sentInput === "string" && sentInput ? [{ type: "user_input", content: [{ type: "text", text: sentInput }] }] : [];
 	if (sent.length > 0) {
-		if (steps.length >= sent.length && sent.every((step, i) => sameInputStep(step, steps[i]))) {
+		if (steps.length >= sent.length && sent.every((step, i) => sameInputStep(step, steps[i]))
+			&& !steps.slice(sent.length).some(step => isTurnInputStep(step))) {
 			return { steps: steps.slice(sent.length), incompleteInputEcho: false };
 		}
 		if (steps.length > 0 && steps.length < sent.length && steps.every((step, i) => sameInputStep(sent[i], step))) {
@@ -1588,17 +2317,16 @@ function outputStepsFromInteraction(steps: Snapshot[], sentInput: unknown): Extr
 	let start = 0;
 	for (let i = 0; i < steps.length; i++) {
 		const step = steps[i];
-		if (step.type === "user_input" || step.type === "function_result"
-			|| (step.type === "function_call" && step.id && sentCallIds.has(step.id))) {
+		if (isTurnInputStep(step) || (step.type === "function_call" && step.id && sentCallIds.has(step.id))) {
 			start = i + 1;
 		}
 	}
 	if (start > 0 && sent.length > 0) {
-		const lastSent = sent.at(-1)!;
-		if ((lastSent.type === "user_input" || lastSent.type === "function_result")
-			&& !sameInputStep(lastSent, steps[start - 1])) {
-			const sawLastSent = steps.slice(0, start).some(step => sameInputStep(lastSent, step));
-			if (!sawLastSent) return { steps: [], incompleteInputEcho: true };
+		let tailStart = sent.length;
+		while (tailStart > 0 && isTurnInputStep(sent[tailStart - 1])) tailStart--;
+		const sentTail = sent.slice(tailStart);
+		if (sentTail.length > 0 && !matchesSentTail(sentTail, steps.slice(0, start))) {
+			return { steps: [], incompleteInputEcho: true };
 		}
 	}
 	return { steps: steps.slice(start), incompleteInputEcho: false };
@@ -1757,23 +2485,34 @@ function streamInteraction(model: ChatModel, context: TranscriptContext, options
 		try {
 			options.signal?.throwIfAborted();
 			const url = endpoint(model), headers = simpleHeaders ?? requestHeaders(model, options);
-			const messages = collapseSystemMessages({ ...context, messages: context.messages.map(message =>
-				message.content == null ? { ...message, content: [] } : message) }).messages;
-			const fullSteps = transcriptSteps(model, url.href, withoutInitialSystemMessage(messages));
-			const fields = requestFields(model, messages, options, simpleLevel);
-			const requiredToolParams = new Map<string, string[]>();
-			for (const tool of getCurrentTools(messages)) {
-				const required = isRecord(tool.parameters) && Array.isArray(tool.parameters.required)
-					? tool.parameters.required.filter((key): key is string => typeof key === "string") : [];
-				if (required.length) requiredToolParams.set(tool.name, required);
-			}
+			const origin = originDigest(url, headers);
+			const disabled = getDisabledFeatures(model, origin);
+			let caps: FeatureCaps = {
+				clientToolSearch: supportsClientToolSearch(model) && !disabled?.clientToolSearch,
+				systemInput: supportsSystemInput(model) && !disabled?.systemInput,
+			};
+			const buildRequestState = (nextCaps: FeatureCaps) => {
+				const plan = planTranscript(model, origin, context.messages, options, nextCaps);
+				const fields = requestFields(model, plan, options, simpleLevel);
+				const toolsHash = hashWireTools(plan.baselineTools);
+				const requiredToolParams = new Map<string, string[]>();
+				for (const tool of plan.effectiveTools) {
+					const required = isRecord(tool.parameters) && Array.isArray(tool.parameters.required)
+						? tool.parameters.required.filter((key): key is string => typeof key === "string") : [];
+					if (required.length) requiredToolParams.set(tool.name, required);
+				}
+				return { plan, fields, toolsHash, requiredToolParams };
+			};
+			let state = buildRequestState(caps);
 			const lifecycle = { started: false };
-			let session = beginContinuation(model, url, headers, fullSteps, options);
-			let previous = session?.previous;
+			let { session, previous, hasher } = beginContinuation(model, url, headers, state.plan.fullSteps, state.toolsHash,
+				state.plan.usesIncrementalTools, options);
 			// A failed turn must not cost the chain: hand the claimed link back unless a turn
 			// published a newer one, cleanup ran, or the server rejected it. An overlapping
 			// newer turn may own the slot by then; it can still use the link.
 			let claimed = previous, published = false;
+			let retriedContinuation = false;
+			const retriedFeatures = new Set<"clientToolSearch" | "systemInput">();
 			const epoch = session && epochOf(session.id);
 			const restore = () => {
 				if (published || !claimed || !session || epochOf(session.id) !== epoch) return;
@@ -1785,11 +2524,11 @@ function streamInteraction(model: ChatModel, context: TranscriptContext, options
 			try {
 				for (;;) {
 					options.signal?.throwIfAborted();
-					const store = Boolean(session) || "agent" in fields;
+					const store = Boolean(session) || "agent" in state.fields;
 					// Background interactions outlive their connection, so a dropped stream
 					// can be re-attached instead of re-sending and re-generating the turn.
-					const request = { ...fields, store, ...(store && !("agent" in fields) && url.hostname === OFFICIAL_HOST && { background: true }),
-						input: previous ? fullSteps.slice(previous.prefixStepCount) : fullSteps,
+					const request = { ...state.fields, store, ...(store && !("agent" in state.fields) && url.hostname === OFFICIAL_HOST && { background: true }),
+						input: previous ? state.plan.fullSteps.slice(previous.prefixStepCount) : state.plan.fullSteps,
 						...(previous && { previous_interaction_id: previous.interactionId }) };
 					let payload: unknown = request;
 					if (options.onPayload) {
@@ -1801,41 +2540,85 @@ function streamInteraction(model: ChatModel, context: TranscriptContext, options
 					const background = isRecord(payload) && payload.background === true;
 					const continued = isRecord(payload) && Boolean(payload.previous_interaction_id);
 					const sentInput = isRecord(payload) ? payload.input : undefined;
+					const payloadMatchesPlan = isRecord(payload)
+						&& payload.store === true
+						&& payload.previous_interaction_id === request.previous_interaction_id
+						&& isDeepStrictEqual(payload.input, request.input)
+						&& isDeepStrictEqual(payload.tools, request.tools)
+						&& payload.system_instruction === request.system_instruction;
 					let reader: InteractionStream | undefined;
 					try {
 						const response = await openResponse(model, url, headers, payload, options, !background);
-						reader = new InteractionStream(model, events, output, lifecycle, background, requiredToolParams);
+						reader = new InteractionStream(model, events, output, lifecycle, background, state.requiredToolParams);
 						stopReason = await readInteraction(model, url, headers, response, reader, output, background, sentInput, options);
 					} catch (error) {
 						// Unless Google reported an outcome, the interaction is still running and billing.
 						if (background && output.responseId && reader && !reader.settled) cancelInteraction(url, output.responseId, headers, options);
 						if (continued && !reader?.hydrating && (reader?.rejectedContinuation || fallbackReason(error, output))) claimed = undefined;
-						if (!previous || output.content.length || options.signal?.aborted || !continued || reader?.hydrating || !isRecord(payload)) throw error;
-						const reason = fallbackReason(error, output);
-						if (!reason) throw error;
-						appendAssistantMessageDiagnostic(output, { type: "google_interaction_fallback", timestamp: Date.now(),
-							error: { message: errorText(error) }, details: { reason, previousInteractionId: String(payload.previous_interaction_id) } });
-						if (reason === "unsupported_fields") {
-							if (session && sessions.get(session.id) === session.slot) sessions.set(session.id, "off");
-							session = undefined;
+						if (!retriedContinuation && previous && !output.content.length && !options.signal?.aborted && continued && !reader?.hydrating && isRecord(payload)) {
+							const reason = fallbackReason(error, output);
+							if (reason) {
+								appendAssistantMessageDiagnostic(output, { type: "google_interaction_fallback", timestamp: Date.now(),
+									error: { message: errorText(error) }, details: { reason, previousInteractionId: String(payload.previous_interaction_id) } });
+								if (reason === "unsupported_fields") {
+									if (session && sessions.get(session.id) === session.slot) sessions.set(session.id, "off");
+									session = undefined;
+								}
+								claimed = previous = undefined;
+								retriedContinuation = true;
+								delete output.responseId;
+								delete output.rawStopReason;
+								delete output.errorMessage;
+								output.usage = usageFor(model);
+								output.stopReason = "pending";
+								continue;
+							}
 						}
-						claimed = previous = undefined;
-						delete output.responseId;
-						delete output.rawStopReason;
-						delete output.errorMessage;
-						output.usage = usageFor(model);
-						output.stopReason = "pending";
-						continue;
+						if (!output.responseId && !output.content.length && !options.signal?.aborted && !reader?.hydrating) {
+							const rejectedFeature = unsupportedFeatureReason(error, output, state.plan.usedClientToolSearch, state.plan.usedSystemInput);
+							if (rejectedFeature && !retriedFeatures.has(rejectedFeature)) {
+								appendAssistantMessageDiagnostic(output, { type: "google_interaction_feature_fallback", timestamp: Date.now(),
+									error: { message: errorText(error) }, details: { feature: rejectedFeature } });
+								markFeatureDisabled(model, origin, rejectedFeature);
+								caps = { ...caps, [rejectedFeature]: false };
+								state = buildRequestState(caps);
+								hasher = buildStepHash(model, url, headers, state.plan.fullSteps).full;
+								previous = undefined;
+								retriedFeatures.add(rejectedFeature);
+								delete output.responseId;
+								delete output.rawStopReason;
+								delete output.errorMessage;
+								output.usage = usageFor(model);
+								output.stopReason = "pending";
+								continue;
+							}
+						}
+						throw error;
 					}
-					rememberOriginEndpoint(output, url.href);
+					rememberOrigin(output, origin);
 					if (continued && reader?.rejectedContinuation) claimed = undefined;
-					if (session && sessions.get(session.id) === session.slot && isRecord(payload) && payload.store === true
-						&& payload.previous_interaction_id === request.previous_interaction_id && isDeepStrictEqual(payload.input, request.input)
+					if (session && sessions.get(session.id) === session.slot && epochOf(session.id) === epoch && payloadMatchesPlan
 						&& output.responseId && (stopReason === "stop" || stopReason === "toolUse")) {
 						// Only steps actually returned by Google belong to the saved prefix. The
 						// tool results for an assistant function_call are input to the next turn.
-						const prefix = [...fullSteps, ...assistantSteps(model, url.href, output, id => id)];
-						session.slot.previous = { interactionId: output.responseId, prefixStepCount: prefix.length, prefixHash: prefixHash(model, url, headers, prefix) };
+						const outSteps = assistantSteps(model, origin, output, id => id);
+						const nextHash = hasher.copy();
+						for (const step of outSteps) feedStep(nextHash, step);
+						const nextContinuation: Continuation = {
+							interactionId: output.responseId,
+							prefixStepCount: state.plan.fullSteps.length + outSteps.length,
+							prefixHash: nextHash.digest("hex"),
+							toolsHash: state.toolsHash,
+							toolsStable: previous ? previous.toolsStable && previous.toolsHash === state.toolsHash : true,
+							statefulTools: previous ? previous.statefulTools || state.plan.usesIncrementalTools : state.plan.usesIncrementalTools,
+						};
+						session.slot.previous = nextContinuation;
+						recordPendingPersist(session.id, epoch!, {
+							v: 1,
+							...nextContinuation,
+							originHash: origin,
+							responseFingerprint: responseFingerprint(output),
+						});
 						published = true;
 					}
 					break;

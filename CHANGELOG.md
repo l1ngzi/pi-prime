@@ -1,5 +1,18 @@
 # Changelog
 
+## [0.1.17] - 2026-12-08
+
+- **Google Interactions API prompt-cache preservation (`google-interactions-api.ts`, `google.ts`)**:
+  - Replaced unconditional `collapseSystemMessages()` with a linear 2-pass incremental transcript planner (`planTranscript`) that keeps top-level `tools` and `system_instruction` frozen on supported models so mid-conversation tool discovery and system updates do not invalidate the Gemini 4 implicit prompt cache:
+    - **Client-side `tool_search` retrieval** (`gemini-4-carbon`, `gemini-4-neon`, `gemini-4-hydrogen`, `gemini-4-argon`, `gemini-3.8-flash`, `gemini-3.6-flash`): declares `tool_search` as `{"type": "tool_search", "execution": "client", ...}` and injects newly loaded `Function` declarations directly into the unambiguously matched `tool_search` `function_result.result` without mutating top-level `tools`, folding cleanly whenever attribution is ambiguous or a loaded tool is later removed.
+    - **Mid-conversation `system_input` steps** (`gemini-4-carbon`, `gemini-4-neon`, `gemini-4-hydrogen`): emits merged text/section updates (`renderSystemMessageUpdate`) and custom-function `added_tools` / `removed_tools` directly before a real `user_input` (never during a `function_result` loop or on Turn 1, and folding whenever an initial top-level tool is re-declared or strict/explicit `tool_choice` applies).
+    - **Chain-root baseline tools contract & scoped feature fallback**: binds the baseline top-level `tools` digest (`toolsHash` / `toolsStable` / `statefulTools`) into continuations so incremental tool changes only continue chains with a verified matching root tool list, hashes prefixes in a single streaming pass with `crypto.Hash.copy()`, and falls back per-feature on explicit pre-creation HTTP 400 rejections scoped to `(provider, api, origin, model)` without poisoning subsequent requests on parameter/schema errors.
+  - **Branch-safe continuation persistence across `/resume` and process restarts (`google.ts`, `google-interactions-api.ts`)**:
+    - Persists secret-free continuation anchors (`pi-prime:google-interaction` custom entries carrying `interactionId`, `prefixStepCount`, SHA-256 `prefixHash`/`toolsHash`/`originHash`/`responseFingerprint`, and `messageEntryId`) via Pi's `turn_end` boundary hook using an `O(1)` leaf-to-parent branch check.
+    - Restores matching continuation anchors and `originHash` on `session_start`, `session_tree`, `session_compact`, and first `before_agent_start` (including `/tree` directly onto an assistant or intermediate `toolResult` node, forked sibling branches, and assistant messages retained across compaction via `firstKeptEntryId`), while verifying every entry against `buildSessionProjection()` and `prefixHash` so `context_edit`, credential/endpoint changes, or server expiry fail closed cleanly.
+  - **Hardened `GET /interactions/{id}` snapshot echo matching (`google-interactions-api.ts`)**:
+    - Validates full trailing turn input groups (`system_input` text/`added_tools`/`removed_tools`, `user_input` text/images, and parallel `function_result` text/images/`Function` declarations) and prevents cumulative multi-turn `GET` snapshots whose first step repeats the current prompt from leaking earlier turns into hydration output.
+
 ## [0.1.16] - 2026-12-05
 
 - **Fast ordered Windows traversal & `$MFT` early-stop (`fs/tree.rs`, `fs/ntfs_mft.rs`, `fs/platform.rs`, `fs-types.ts`)**:
