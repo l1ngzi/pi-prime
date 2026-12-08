@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.1.18] - 2026-12-08
+
+- **Model selector `editor.onSubmit` interop fix (`model-selector.ts`)** (#1):
+  - Fixed `RangeError: Maximum call stack size exceeded` when co-loaded with extensions that define an accessor property (`get`/`set`) on `editor.onSubmit` (such as `pi-queue-steer-factory`), regardless of extension load order.
+  - Preserved plain writable data-property semantics on stock editors while using a temporary configurable accessor for own/prototype accessors (with exact descriptor identity restoration, immutable per-target saved wrappers, live setter forwarding without self-delegation cycles, and flag preservation), and falling back to `submitValue` interception on non-configurable accessors without wrapping `handleInput` in a `Proxy` so `#private` fields and bound `handleInput` methods keep working cleanly.
+
 ## [0.1.17] - 2026-12-08
 
 - **Google Interactions API prompt-cache preservation (`google-interactions-api.ts`, `google.ts`)**:

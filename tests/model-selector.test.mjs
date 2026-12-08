@@ -383,3 +383,631 @@ test('invalid preferences are not overwritten by a favorite operation', async ()
   assert.deepEqual(result.notices, []);
   assert.deepEqual(result.selections, []);
 });
+
+function installOnSubmitAccessor(editor, { configurable = true } = {}) {
+  let innerSubmit = editor.onSubmit;
+  let setterCalls = 0;
+  const wrappedEvents = [];
+  const queueSteerWrapped = function (text) {
+    wrappedEvents.push(text);
+    innerSubmit?.call(this, text);
+  };
+  Object.defineProperty(editor, 'onSubmit', {
+    configurable,
+    enumerable: true,
+    get() { return queueSteerWrapped; },
+    set(fn) {
+      setterCalls++;
+      innerSubmit = fn;
+    },
+  });
+  return {
+    queueSteerWrapped,
+    wrappedEvents,
+    getInner: () => innerSubmit,
+    getSetterCalls: () => setterCalls,
+  };
+}
+
+async function runEditorInteropTest(setup) {
+  const dir = mkdtempSync(join(tmpdir(), 'pi-prime-model-selector-interop-'));
+  const original = process.env.PI_CODING_AGENT_DIR;
+  process.env.PI_CODING_AGENT_DIR = dir;
+  try {
+    writeFileSync(join(dir, 'pi-prime-models.json'), JSON.stringify({ favorites: ['alpha/a'], order: [] }));
+    writeFileSync(join(dir, 'settings.json'), JSON.stringify(initialSettings));
+    const loaded = await loadExtensions([path], process.cwd());
+    assert.deepEqual(loaded.errors, []);
+    const tui = new TuiMainScreen({ rows: 35, columns: 100 });
+    tui.requestRender = tui.requestImmediateRender = () => {};
+    const plain = text => text;
+    const editorTheme = {
+      borderColor: plain,
+      selectList: {
+        selectedPrefix: plain, selectedText: plain, description: plain, scrollInfo: plain, noMatch: plain,
+      },
+    };
+    const defaultEditor = new CustomEditor(tui, editorTheme, keybindings);
+    const autocompleteProvider = new CombinedAutocompleteProvider([{ name: 'model' }, { name: 'settings' }], dir);
+    defaultEditor.setAutocompleteProvider(autocompleteProvider);
+    const nativeSubmissions = [];
+    const nativeSubmit = text => nativeSubmissions.push(text);
+    defaultEditor.onSubmit = nativeSubmit;
+    const interactive = Object.assign(Object.create(InteractiveMode.prototype), {
+      ui: tui, editor: defaultEditor, defaultEditor, editorContainer: new Container(), keybindings, autocompleteProvider,
+      extensionTerminalInputSubscriptions: new Set(), extensionDialogs: [], programStatus: { setBlocked() {} },
+    });
+    interactive.editorContainer.addChild(defaultEditor);
+    tui.addChild(interactive.editorContainer);
+    tui.setFocus(defaultEditor);
+    const nativeUI = interactive.createExtensionUIContext();
+    const notices = [];
+    let selectorOpens = 0;
+    const ctx = {
+      mode: 'tui',
+      cwd: dir,
+      scopedModels: [],
+      model: models[0],
+      thinkingLevel: 'low',
+      modelRegistry: { getAvailable: () => models },
+      ui: {
+        ...nativeUI,
+        notify: message => notices.push(message),
+        custom: async factory => {
+          let component;
+          let closed = false;
+          const result = nativeUI.custom((ui, _theme, kb, done) => {
+            component = factory(ui, { fg: (_color, text) => text }, kb, value => {
+              closed = true;
+              done(value);
+            });
+            return component;
+          });
+          await Promise.resolve();
+          assert.ok(component, 'selector component must mount');
+          component.handleInput('\x1b');
+          const resolved = await result;
+          assert.ok(closed, 'selector must close via done()');
+          selectorOpens++;
+          return resolved;
+        },
+      },
+    };
+    const [start] = loaded.extensions[0].handlers.get('session_start');
+    const [shutdown] = loaded.extensions[0].handlers.get('session_shutdown');
+    await setup({
+      start: () => start({}, ctx),
+      shutdown: () => shutdown({}, ctx),
+      interactive,
+      nativeUI,
+      nativeSubmit,
+      nativeSubmissions,
+      send: data => tui.handleTerminalInput(data),
+      getSelectorOpens: () => selectorOpens,
+    });
+    assert.deepEqual(notices, []);
+    await shutdown({}, ctx);
+  } finally {
+    if (original === undefined) delete process.env.PI_CODING_AGENT_DIR; else process.env.PI_CODING_AGENT_DIR = original;
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+for (const order of ['before', 'after']) {
+  test(`editor.onSubmit accessor installed ${order} pi-prime does not recurse and preserves /model interception`, async () => {
+    await runEditorInteropTest(async ({ start, interactive, nativeUI, nativeSubmit, nativeSubmissions, send, getSelectorOpens }) => {
+      let accessor;
+      if (order === 'before') {
+        nativeUI.setEditorComponent((tui, theme, kb) => {
+          const editor = new CustomEditor(tui, theme, kb);
+          accessor = installOnSubmitAccessor(editor);
+          return editor;
+        });
+        await start();
+      } else {
+        await start();
+        const primeFactory = nativeUI.getEditorComponent();
+        nativeUI.setEditorComponent((tui, theme, kb) => {
+          const editor = primeFactory(tui, theme, kb);
+          accessor = installOnSubmitAccessor(editor);
+          return editor;
+        });
+      }
+
+      const initialSetterCalls = accessor.getSetterCalls();
+      assert.equal(interactive.editor.onSubmit, accessor.queueSteerWrapped);
+      assert.equal(accessor.getInner(), nativeSubmit);
+
+      // Typing multiple characters and submitting normal prompts must never call the accessor setter or recurse.
+      send('hello');
+      send('\r');
+      send('/settings');
+      send('\r');
+      assert.equal(accessor.getSetterCalls(), initialSetterCalls);
+      assert.deepEqual(accessor.wrappedEvents, ['hello', '/settings']);
+      assert.deepEqual(nativeSubmissions, ['hello', '/settings']);
+      assert.equal(interactive.editor.onSubmit, accessor.queueSteerWrapped);
+      assert.equal(accessor.getInner(), nativeSubmit);
+
+      // Submitting /model directly and via autocomplete opens the selector without invoking the accessor wrapper.
+      nativeSubmissions.length = 0;
+      accessor.wrappedEvents.length = 0;
+      interactive.editor.setText('/model');
+      send('\r');
+      await new Promise(resolve => setImmediate(resolve));
+      assert.equal(getSelectorOpens(), 1);
+      interactive.editor.setText('');
+      send('/mo');
+      await new Promise(resolve => setImmediate(resolve));
+      assert.ok(interactive.editor.isShowingAutocomplete());
+      send('\r');
+      await new Promise(resolve => setImmediate(resolve));
+      assert.equal(getSelectorOpens(), 2);
+      assert.deepEqual(accessor.wrappedEvents, []);
+      assert.deepEqual(nativeSubmissions, []);
+      assert.equal(accessor.getSetterCalls(), initialSetterCalls);
+      const desc = Object.getOwnPropertyDescriptor(interactive.editor, 'onSubmit');
+      assert.equal(typeof desc?.get, 'function');
+      assert.equal(typeof desc?.set, 'function');
+
+      // Reassigning editor.onSubmit inside the submit callback must survive restore.
+      const replacementSubmissions = [];
+      const replacement = text => replacementSubmissions.push(text);
+      interactive.editor.onSubmit = text => {
+        nativeSubmissions.push(`first:${text}`);
+        interactive.editor.onSubmit = replacement;
+      };
+      send('swap');
+      send('\r');
+      send('after-swap');
+      send('\r');
+      assert.deepEqual(nativeSubmissions, ['first:swap']);
+      assert.deepEqual(replacementSubmissions, ['after-swap']);
+      assert.equal(accessor.getInner(), replacement);
+    });
+  });
+}
+
+test('prototype onSubmit accessor is restored via delete without leaving an own shadowing property', async () => {
+  await runEditorInteropTest(async ({ start, interactive, nativeUI, nativeSubmit, nativeSubmissions, send, getSelectorOpens }) => {
+    let setterCalls = 0;
+    const protoEvents = [];
+    const reassigned = [];
+    const nextSubmit = text => reassigned.push(text);
+    class ProtoAccessorEditor extends CustomEditor {
+      _innerSubmit;
+      _wrapped;
+      constructor(tui, theme, kb) {
+        super(tui, theme, kb);
+        delete this.onSubmit;
+        this._wrapped = text => {
+          protoEvents.push(text);
+          this._innerSubmit?.call(this, text);
+        };
+      }
+      get onSubmit() { return this._wrapped; }
+      set onSubmit(fn) {
+        setterCalls++;
+        this._innerSubmit = fn;
+      }
+      handleInput(data) {
+        if (data === '!') {
+          this.onSubmit = nextSubmit;
+          return;
+        }
+        super.handleInput(data);
+      }
+    }
+
+    nativeUI.setEditorComponent((tui, theme, kb) => new ProtoAccessorEditor(tui, theme, kb));
+    await start();
+    const initialSetterCalls = setterCalls;
+    assert.equal(Object.getOwnPropertyDescriptor(interactive.editor, 'onSubmit'), undefined);
+
+    send('hello prototype');
+    send('\r');
+    assert.equal(setterCalls, initialSetterCalls);
+    assert.equal(Object.getOwnPropertyDescriptor(interactive.editor, 'onSubmit'), undefined);
+    assert.deepEqual(protoEvents, ['hello prototype']);
+    assert.deepEqual(nativeSubmissions, ['hello prototype']);
+
+    interactive.editor.setText('/model');
+    send('\r');
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(getSelectorOpens(), 1);
+    assert.equal(Object.getOwnPropertyDescriptor(interactive.editor, 'onSubmit'), undefined);
+
+    // If inner handleInput reassigns editor.onSubmit while shadowed, restore deletes the shadow and forwards to the prototype setter.
+    send('!');
+    assert.equal(Object.getOwnPropertyDescriptor(interactive.editor, 'onSubmit'), undefined);
+    assert.equal(interactive.editor._innerSubmit, nextSubmit);
+    assert.equal(setterCalls, initialSetterCalls + 1);
+    send('after');
+    send('\r');
+    assert.deepEqual(reassigned, ['after']);
+    assert.notEqual(interactive.editor._innerSubmit, nativeSubmit);
+  });
+});
+
+test('non-configurable onSubmit accessors (wrapping and pass-through, including #private fields and bound handleInput) intercept /model without recursion', async () => {
+  for (const kind of ['wrapping', 'passthrough']) {
+    for (const bound of [false, true]) {
+      await runEditorInteropTest(async ({ start, interactive, nativeUI, nativeSubmissions, send, getSelectorOpens }) => {
+        class PrivateCustomEditor extends CustomEditor {
+          #keystrokes = 0;
+          handleInput(data) {
+            this.#keystrokes++;
+            super.handleInput(data);
+          }
+          get keystrokes() { return this.#keystrokes; }
+        }
+        let accessor;
+        let slot;
+        nativeUI.setEditorComponent((tui, theme, kb) => {
+          const editor = new PrivateCustomEditor(tui, theme, kb);
+          if (bound) editor.handleInput = editor.handleInput.bind(editor);
+          if (kind === 'wrapping') {
+            accessor = installOnSubmitAccessor(editor, { configurable: false });
+          } else {
+            slot = editor.onSubmit;
+            Object.defineProperty(editor, 'onSubmit', {
+              configurable: false,
+              enumerable: true,
+              get() { return slot; },
+              set(fn) { slot = fn; },
+            });
+          }
+          return editor;
+        });
+        await start();
+        const initialSetterCalls = accessor?.getSetterCalls() ?? 0;
+
+        send('still works');
+        send('\r');
+        assert.ok(interactive.editor.keystrokes >= 2);
+        assert.deepEqual(nativeSubmissions, ['still works']);
+        if (accessor) {
+          assert.equal(accessor.getSetterCalls(), initialSetterCalls);
+          assert.deepEqual(accessor.wrappedEvents, ['still works']);
+        }
+
+        // Direct /model submission must open the selector without invoking native submit.
+        nativeSubmissions.length = 0;
+        if (accessor) accessor.wrappedEvents.length = 0;
+        interactive.editor.setText('/model');
+        send('\r');
+        await new Promise(resolve => setImmediate(resolve));
+        assert.equal(getSelectorOpens(), 1);
+        assert.deepEqual(nativeSubmissions, []);
+        if (accessor) assert.deepEqual(accessor.wrappedEvents, []);
+
+        // Autocomplete /mo + Enter must also open the selector.
+        interactive.editor.setText('');
+        send('/mo');
+        await new Promise(resolve => setImmediate(resolve));
+        assert.ok(interactive.editor.isShowingAutocomplete());
+        send('\r');
+        await new Promise(resolve => setImmediate(resolve));
+        assert.equal(getSelectorOpens(), 2);
+        assert.deepEqual(nativeSubmissions, []);
+
+        // Ctrl+L still opens the selector.
+        send('\x0c');
+        await new Promise(resolve => setImmediate(resolve));
+        assert.equal(getSelectorOpens(), 3);
+        if (accessor) assert.equal(accessor.getSetterCalls(), initialSetterCalls);
+      });
+    }
+  }
+});
+
+test('new onSubmit accessor or data descriptor defined during handleInput preserves exact attributes and avoids recursion', async () => {
+  await runEditorInteropTest(async ({ start, interactive, nativeUI, send }) => {
+    const installed = [];
+    nativeUI.setEditorComponent((tui, theme, kb) => {
+      const editor = new CustomEditor(tui, theme, kb);
+      const baseHandleInput = editor.handleInput.bind(editor);
+      editor.handleInput = data => {
+        if (data === '@') {
+          Object.defineProperty(editor, 'onSubmit', {
+            configurable: true,
+            enumerable: true,
+            get() { return text => installed.push(text); },
+            set() {},
+          });
+          return;
+        }
+        baseHandleInput(data);
+      };
+      return editor;
+    });
+    await start();
+
+    send('@');
+    const desc = Object.getOwnPropertyDescriptor(interactive.editor, 'onSubmit');
+    assert.equal(typeof desc?.get, 'function');
+    send('via-new-accessor');
+    send('\r');
+    assert.deepEqual(installed, ['via-new-accessor']);
+  });
+
+  // Replacing with a configurable read-only non-enumerable data descriptor wrapping previous onSubmit
+  // must preserve exact descriptor flags and must not create a recursion loop across all prior descriptor kinds.
+  for (const prior of ['accessor', 'data', 'getter-only']) {
+    await runEditorInteropTest(async ({ start, interactive, nativeUI, nativeSubmissions, send }) => {
+      let accessor;
+      let entries = 0;
+      const getterOnlyCalls = [];
+      const replacementCalls = [];
+      nativeUI.setEditorComponent((tui, theme, kb) => {
+        const editor = new CustomEditor(tui, theme, kb);
+        if (prior === 'accessor') {
+          accessor = installOnSubmitAccessor(editor);
+        }
+        const baseHandleInput = editor.handleInput.bind(editor);
+        editor.handleInput = data => {
+          if (data === '#') {
+            const previous = editor.onSubmit;
+            Object.defineProperty(editor, 'onSubmit', {
+              configurable: true,
+              enumerable: false,
+              writable: false,
+              value(text) {
+                if (++entries > 2) throw new Error('unexpected callback re-entry');
+                replacementCalls.push(text);
+                previous?.call(this, text);
+              },
+            });
+            return;
+          }
+          baseHandleInput(data);
+        };
+        return editor;
+      });
+      await start();
+      if (prior === 'getter-only') {
+        const fixed = text => getterOnlyCalls.push(text);
+        Object.defineProperty(interactive.editor, 'onSubmit', {
+          configurable: true,
+          enumerable: true,
+          get() { return fixed; },
+        });
+      }
+      const setterCallsBefore = accessor?.getSetterCalls() ?? 0;
+
+      send('#');
+      const desc = Object.getOwnPropertyDescriptor(interactive.editor, 'onSubmit');
+      assert.equal(desc?.get, undefined);
+      assert.equal(desc?.set, undefined);
+      assert.equal(desc?.configurable, true);
+      assert.equal(desc?.writable, false);
+      assert.equal(desc?.enumerable, false);
+      if (accessor) assert.equal(accessor.getSetterCalls(), setterCallsBefore);
+
+      send('after-define');
+      send('\r');
+      assert.deepEqual(replacementCalls, ['after-define']);
+      if (prior === 'getter-only') assert.deepEqual(getterOnlyCalls, ['after-define']);
+      else assert.deepEqual(nativeSubmissions, ['after-define']);
+    });
+  }
+});
+
+test('re-asserting an accessor wrapper during handleInput does not self-delegate or recurse', async () => {
+  await runEditorInteropTest(async ({ start, interactive, nativeUI, nativeSubmit, nativeSubmissions, send }) => {
+    let accessor;
+    nativeUI.setEditorComponent((tui, theme, kb) => {
+      const editor = new CustomEditor(tui, theme, kb);
+      accessor = installOnSubmitAccessor(editor);
+      const baseHandleInput = editor.handleInput.bind(editor);
+      editor.handleInput = data => {
+        if (data === '~') {
+          if (editor.onSubmit !== accessor.queueSteerWrapped) {
+            editor.onSubmit = accessor.queueSteerWrapped;
+          }
+          return;
+        }
+        baseHandleInput(data);
+      };
+      return editor;
+    });
+    await start();
+    const initialSetterCalls = accessor.getSetterCalls();
+
+    send('~');
+    assert.equal(accessor.getSetterCalls(), initialSetterCalls);
+    assert.equal(accessor.getInner(), nativeSubmit);
+
+    send('after-ensure');
+    send('\r');
+    assert.deepEqual(accessor.wrappedEvents, ['after-ensure']);
+    assert.deepEqual(nativeSubmissions, ['after-ensure']);
+  });
+});
+
+test('live setter forwarding and multiple submits within one handleInput keep queueing and /model interception', async () => {
+  await runEditorInteropTest(async ({ start, interactive, nativeUI, nativeSubmissions, send, getSelectorOpens }) => {
+    const queued = [];
+    const direct = [];
+    let busy = true;
+    let delegate;
+    const gate = text => (busy ? queued.push(text) : delegate?.(text));
+
+    nativeUI.setEditorComponent((tui, theme, kb) => {
+      const editor = new CustomEditor(tui, theme, kb);
+      Object.defineProperty(editor, 'onSubmit', {
+        configurable: true,
+        enumerable: true,
+        get() { return gate; },
+        set(fn) { delegate = fn; },
+      });
+      const baseHandleInput = editor.handleInput.bind(editor);
+      editor.handleInput = data => {
+        if (data === '^') {
+          // Update onSubmit and immediately submit inside the same handleInput: must still go through gate.
+          editor.onSubmit = text => direct.push(text);
+          editor.onSubmit('queued-first');
+          return;
+        }
+        if (data === '&') {
+          // Batch two submits inside a single handleInput: second /model must still be intercepted.
+          editor.onSubmit('batch-normal');
+          editor.onSubmit('/model');
+          return;
+        }
+        baseHandleInput(data);
+      };
+      return editor;
+    });
+    await start();
+
+    send('^');
+    assert.deepEqual(queued, ['queued-first']);
+    assert.deepEqual(direct, []);
+
+    busy = false;
+    send('&');
+    await new Promise(resolve => setImmediate(resolve));
+    assert.deepEqual(direct, ['batch-normal']);
+    assert.equal(getSelectorOpens(), 1);
+    assert.deepEqual(nativeSubmissions, []);
+  });
+});
+
+test('wrapping previous onSubmit via ordinary assignment during handleInput does not recurse across data or pass-through accessors', async () => {
+  for (const kind of ['data', 'passthrough-accessor']) {
+    await runEditorInteropTest(async ({ start, interactive, nativeUI, nativeSubmissions, send }) => {
+      let visits = 0;
+      let slot;
+      nativeUI.setEditorComponent((tui, theme, kb) => {
+        const editor = new CustomEditor(tui, theme, kb);
+        if (kind === 'passthrough-accessor') {
+          slot = editor.onSubmit;
+          Object.defineProperty(editor, 'onSubmit', {
+            configurable: true,
+            enumerable: true,
+            get() { return slot; },
+            set(fn) { slot = fn; },
+          });
+        }
+        const baseHandleInput = editor.handleInput.bind(editor);
+        editor.handleInput = data => {
+          if (data === '$') {
+            const previous = editor.onSubmit;
+            editor.onSubmit = text => {
+              if (++visits > 2) throw new Error('unexpected re-entry');
+              previous?.call(editor, text);
+            };
+            return;
+          }
+          baseHandleInput(data);
+        };
+        return editor;
+      });
+      await start();
+
+      send('$');
+      send('ordinary prompt');
+      send('\r');
+      assert.equal(visits, 1);
+      assert.deepEqual(nativeSubmissions, ['ordinary prompt']);
+    });
+  }
+});
+
+test('value-only defineProperty on data onSubmit preserves writable:true and flag-only mutations preserve enumerable/configurable', async () => {
+  // Value-only Object.defineProperty({ value }) on plain writable data property keeps writable: true.
+  await runEditorInteropTest(async ({ start, interactive, nativeUI, send }) => {
+    const first = [];
+    const second = [];
+    nativeUI.setEditorComponent((tui, theme, kb) => {
+      const editor = new CustomEditor(tui, theme, kb);
+      const baseHandleInput = editor.handleInput.bind(editor);
+      editor.handleInput = data => {
+        if (data === '%') {
+          Object.defineProperty(editor, 'onSubmit', { value: text => first.push(text) });
+          return;
+        }
+        baseHandleInput(data);
+      };
+      return editor;
+    });
+    await start();
+
+    send('%');
+    assert.equal(Object.getOwnPropertyDescriptor(interactive.editor, 'onSubmit')?.writable, true);
+    send('one');
+    send('\r');
+    assert.deepEqual(first, ['one']);
+
+    interactive.editor.onSubmit = text => second.push(text);
+    send('two');
+    send('\r');
+    assert.deepEqual(second, ['two']);
+  });
+
+  // Flag-only defineProperty({ enumerable: false }) and ({ configurable: false }) preserve flags without breaking later host writes.
+  for (const kind of ['data', 'passthrough-accessor']) {
+    for (const flag of ['enumerable', 'configurable']) {
+      await runEditorInteropTest(async ({ start, interactive, nativeUI, send }) => {
+        let slot;
+        const later = [];
+        nativeUI.setEditorComponent((tui, theme, kb) => {
+          const editor = new CustomEditor(tui, theme, kb);
+          if (kind === 'passthrough-accessor') {
+            slot = editor.onSubmit;
+            Object.defineProperty(editor, 'onSubmit', {
+              configurable: true,
+              enumerable: true,
+              get() { return slot; },
+              set(fn) { slot = fn; },
+            });
+          }
+          const baseHandleInput = editor.handleInput.bind(editor);
+          editor.handleInput = data => {
+            if (data === '*') {
+              Object.defineProperty(editor, 'onSubmit', { [flag]: false });
+              return;
+            }
+            baseHandleInput(data);
+          };
+          return editor;
+        });
+        await start();
+
+        send('*');
+        const desc = Object.getOwnPropertyDescriptor(interactive.editor, 'onSubmit');
+        assert.equal(desc?.[flag], false);
+        interactive.editor.onSubmit = text => later.push(text);
+        send('after-flag');
+        send('\r');
+        assert.deepEqual(later, ['after-flag']);
+      });
+    }
+  }
+});
+
+test('downstream submit handler synchronously expanding an alias to /model opens the selector', async () => {
+  for (const kind of ['data', 'accessor']) {
+    await runEditorInteropTest(async ({ start, interactive, nativeUI, nativeSubmissions, send, getSelectorOpens }) => {
+      nativeUI.setEditorComponent((tui, theme, kb) => {
+        const editor = new CustomEditor(tui, theme, kb);
+        if (kind === 'accessor') installOnSubmitAccessor(editor);
+        return editor;
+      });
+      await start();
+
+      const inner = text => {
+        if (text === 'alias') interactive.editor.onSubmit('/model');
+        else nativeSubmissions.push(text);
+      };
+      interactive.editor.onSubmit = inner;
+
+      send('alias');
+      send('\r');
+      await new Promise(resolve => setImmediate(resolve));
+      assert.equal(getSelectorOpens(), 1);
+      assert.deepEqual(nativeSubmissions, []);
+    });
+  }
+});
