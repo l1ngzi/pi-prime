@@ -1,5 +1,21 @@
 # Changelog
 
+## [0.1.21] - 2026-12-10
+
+- **Bounded `codemode` foreground waits with resumable background handles (`src/codemode.ts`)**:
+  - Added a default `12000` ms foreground wait budget (`yield_time_ms`, up to `300000` ms, `0` starts in background) for every `codemode` invocation while keeping `timeout_ms` as the script-wide execution deadline (including worker queue wait time). Scripts running past `yield_time_ms`—such as polling loops around `exec_command` / `write_stdin`—continue in the background and return a `job_id` handle with two-line grammar-compatible wait/cancel directives (`// @options: {"job_id": "...", "yield_time_ms": 12000}\n// wait` and `"cancel": true\n// cancel`).
+  - Handled `job_id` wait and cancel directly on the host with zero QuickJS worker consumption so `mode: "only"` sessions can always collect or cancel background scripts even when all workers are busy.
+  - Added synchronous atomic worker slot reservation across foreground and background scripts with 1-for-1 FIFO wakeup, branch/session epoch isolation (`session_start` / `session_tree` / `session_shutdown`) that wakes suspended waiters immediately and hides prior-branch previews from new-branch busy notices, deferred per-job `store()` commits flushed only on successful collection, once-only delivery of late unawaited or evicted nested-tool `usage`, active-collector eviction protection, and removable waiter sets so repeated timed-out polls do not retain `AbortSignal` instances.
+- **Cross-tool non-blocking I/O and lock-budget guards (`src/terminal/runtime.ts`, `src/terminal/index.ts`, `src/terminal/fast-path.ts`, `src/file-contract.ts`, `src/read.ts`, `src/write.ts`, `src/edit.ts`)**:
+  - Acquired the initial session lock in `TerminalRuntime.exec()` before publishing `session_id` through `update()`, enforced monotonic lock-wait deadlines and post-handoff/post-`update()` deadline re-checks in `TerminalRuntime.write()`, and added abort propagation to `waitReady()` and `terminal_sessions` close.
+  - Changed Windows fast-path `noMatchMessage` caching to store only resolved diagnostic strings so concurrent callers keep independent `AbortSignal`s and timeouts.
+  - Hardened `read`, `write`, and `edit` against blocking special files and devices: POSIX opens with `O_NONBLOCK | O_NOCTTY` (without pre-`fstat` `O_TRUNC`) and validates the open descriptor via `fstat`, re-checks `AbortSignal` before truncation, and propagates `close()` flush errors; Windows `parseWindowsPath()` rejects device namespaces (`\\.\`, `\\?\pipe`, `\\?\mailslot`, `\\?\GLOBALROOT`, `\\?\Device`) and UNC pipe/mailslot/`IPC$` shares while allowing valid DNS hostnames (such as `\\aux.example.test\docs\notes.txt`) and `CONIN$.log`/`CONOUT$.log`; `edit` verifies `(dev, ino, size, mtimeNs)` on the open write handle before truncating so external atomic saves are never overwritten; and `read` walks PNG chunks past the 4100-byte sniff buffer (and past 1024 chunks, failing closed at the cap) so valid APNGs with large metadata are not misclassified as static PNGs.
+- **Brotli-compressed GitHub Release binaries (`.github/workflows/release.yml`, `scripts/install-native.mjs`)**:
+  - Compressed all 6 platform native helper binaries with Brotli quality 11 (`*.br`, cutting download payload by ~73%, from ~5.72 MiB to ~1.52 MiB on Windows x64) with round-trip verification during CI build.
+  - Updated `install-native.mjs` to prefer `<asset>.br` from `SHA256SUMS.txt` (falling back to raw `<asset>` for custom mirrors), request `Accept-Encoding: identity`, verify SHA-256 strictly before decompressing with a `32 MiB` `maxOutputLength` cap, and fail closed without falling back to Cargo on tampered, corrupt, empty, or oversized payloads.
+- **README & public benchmark presentation (`README.md`, `README.zh-CN.md`, `docs/assets/`)**:
+  - Refreshed the English and Chinese READMEs with Swiss editorial visual cover art, Light/Dark 2× Retina Frontier Harness Pareto and 3-OS public CI comparison charts, and a concise 6-layer overview using absolute raw GitHub URLs for GitHub, npm, and pi.dev rendering.
+
 ## [0.1.20] - 2026-12-09
 
 - **Compact delta-varint `TrigramIndex` with exact capacity accounting (`src/terminal/native/src/fs/trigram.rs`)**:

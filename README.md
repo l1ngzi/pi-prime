@@ -86,7 +86,7 @@ Measured on public GitHub Actions runners (`windows-latest`, `ubuntu-latest`, `m
 |---|---|
 | **Persistent Terminal** | Native Rust ConPTY / PTY sessions survive `/reload`; common read-only search/list/disk commands and simple external CLIs transparently accelerate through Rust (plus Windows `$MFT` + USN) without adding tools or changing prompts. |
 | **Lossless File I/O** | Strict UTF-8 validation, UTF-16/NUL binary guards, exact-match edits preserving mixed EOLs and UTF-8 BOMs, Windows reserved-name checks, and image `autoResize`. |
-| **Adaptive Code Mode & Tool Search** | Drop-in replacement for built-in `codemode` & `tool-search`: routes GPT models to `codemode: only`, keeps native tools for other models, adds QuickJS line-mapped errors and nested-call recovery logs. |
+| **Adaptive Code Mode & Tool Search** | Drop-in replacement for built-in `codemode` & `tool-search`: routes GPT models to `codemode: only`, keeps native tools for other models, bounds foreground waits (12 s default) with resumable background `job_id` handles, and adds QuickJS line-mapped errors and nested-call recovery logs. |
 | **Lean Compaction & Constraint Memory** | Compact handoffs preserve goal, decisions, and next step; user instructions persist per branch and recall via `session_recall({constraints:true})`, `{entryId}`, or BM25 `{query}`. |
 | **Providers & Prompt Caching** | cgroup-aware CPU/memory hints, OpenRouter Claude inline-tool & transient `402` retry fixes, and Gemini Interactions API support keeping `tools`/`system_instruction` frozen across `tool_search`, mid-turn `system_input`, `/resume`, and dropped streams. |
 | **TUI & Live Secret Redaction** | Upgraded `/model` (`Ctrl+L`) with global search, favorites, reordering, and per-model thinking persistence, live `≈ tok/s` footer, and display-only secret redaction (keys, JWTs, PEMs, credentials) without mutating model inputs or logs. |
@@ -105,7 +105,7 @@ Measured on public GitHub Actions runners (`windows-latest`, `ubuntu-latest`, `m
 ## Install & Configuration
 
 - **Requirements**: `@earendil-works/pi-coding-agent` `1.5.x–1.8.x` · Node.js `>=22.19.0` · PowerShell 7 (`pwsh`) on Windows or `bash` on Linux/macOS *(Rust/Cargo optional — prebuilt binaries ship for all 6 platforms with `SHA256SUMS.txt` verification)*.
-- **Try once without editing settings**: `pi -e npm:pi-prime` · **Pin a release tag**: `pi install git:github.com/l1ngzi/pi-prime@v0.1.20`.
+- **Try once without editing settings**: `pi -e npm:pi-prime` · **Pin a release tag**: `pi install git:github.com/l1ngzi/pi-prime@v0.1.21`.
 - **Silence replaced built-in notice**: Disable `codemode` and `tool-search` under **Built-in** in `pi config` (or add `"-builtin:codemode", "-builtin:tool-search"` to `extensions` in `~/.pi/agent/settings.json`).
 
 <details>
