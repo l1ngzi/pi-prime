@@ -1,0 +1,395 @@
+name: Public Benchmark
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Published npm version of pi-prime to benchmark"
+        required: false
+        default: "0.1.19"
+        type: string
+
+jobs:
+  benchmark:
+    name: Benchmark (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Ensure ripgrep is available (Linux)
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          if ! command -v rg >/dev/null 2>&1; then
+            sudo apt-get update -qq && sudo apt-get install -y -qq ripgrep
+          fi
+          rg --version | head -n1
+
+      - name: Ensure ripgrep is available (macOS)
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          if ! command -v rg >/dev/null 2>&1; then
+            brew install ripgrep
+          fi
+          rg --version | head -n1
+
+      - name: Ensure ripgrep and pwsh are available (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          if (-not (Get-Command rg -ErrorAction SilentlyContinue)) {
+            choco install ripgrep -y --no-progress
+          }
+          pwsh --version
+          rg --version | Select-Object -First 1
+
+      - name: Install published pi-prime from npm
+        shell: bash
+        env:
+          BENCH_VERSION: ${{ inputs.version || '0.1.19' }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/bench-pkg"
+          cd "$RUNNER_TEMP/bench-pkg"
+          npm init -y >/dev/null
+          npm install "pi-prime@${BENCH_VERSION}" @earendil-works/pi-tui --omit=dev --legacy-peer-deps
+          # Copy pi-prime outside node_modules so Node 22 --experimental-transform-types loads it directly
+          cp -a "$RUNNER_TEMP/bench-pkg/node_modules/pi-prime" "$RUNNER_TEMP/pi-prime-pkg"
+          mkdir -p "$RUNNER_TEMP/pi-prime-pkg/node_modules/@earendil-works"
+          cp -a "$RUNNER_TEMP/bench-pkg/node_modules/@earendil-works/pi-tui" "$RUNNER_TEMP/pi-prime-pkg/node_modules/@earendil-works/pi-tui"
+          ls -lh "$RUNNER_TEMP/pi-prime-pkg/bin/"
+
+      - name: Clone public benchmark corpus (microsoft/vscode)
+        shell: bash
+        run: |
+          git clone --depth=1 https://github.com/microsoft/vscode.git "$RUNNER_TEMP/vscode"
+          cd "$RUNNER_TEMP/vscode"
+          echo "Commit: $(git rev-parse --short HEAD)"
+          echo "Tracked files: $(git ls-files | wc -l)"
+
+      - name: Run standardized benchmark suite
+        shell: bash
+        env:
+          BENCH_VERSION: ${{ inputs.version || '0.1.19' }}
+          RUNNER_OS_NAME: ${{ runner.os }}
+        run: |
+          cat <<'EOF' > "$RUNNER_TEMP/run-bench.mjs"
+          import { spawn } from "node:child_process";
+          import { appendFileSync } from "node:fs";
+          import { cpus, platform, arch } from "node:os";
+          import { join } from "node:path";
+          import { performance } from "node:perf_hooks";
+          import { pathToFileURL } from "node:url";
+
+          const tempDir = process.env.RUNNER_TEMP;
+          const pkgRoot = join(tempDir, "pi-prime-pkg");
+          const repoDir = join(tempDir, "vscode");
+          const isWin = process.platform === "win32";
+
+          const { TerminalRuntime } = await import(pathToFileURL(join(pkgRoot, "src/terminal/runtime.ts")).href);
+          const { redactSecrets } = await import(pathToFileURL(join(pkgRoot, "src/tui-redaction.ts")).href);
+
+          function median(values) {
+            const sorted = [...values].sort((a, b) => a - b);
+            const mid = Math.floor(sorted.length / 2);
+            return sorted.length % 2 ? sorted[mid] : (sorted[mid - 1] + sorted[mid]) / 2;
+          }
+
+          function lineCount(text) {
+            const trimmed = (text || "").trim();
+            return trimmed ? trimmed.split(/\r?\n/).length : 0;
+          }
+
+          function runShell(cmd, cwd = repoDir) {
+            return new Promise((resolve, reject) => {
+              const t0 = performance.now();
+              const exe = isWin ? "pwsh" : "bash";
+              const args = isWin ? ["-NoLogo", "-NoProfile", "-Command", cmd] : ["-lc", cmd];
+              const child = spawn(exe, args, { cwd, stdio: ["ignore", "pipe", "pipe"] });
+              const chunks = [];
+              child.stdout.on("data", c => chunks.push(c));
+              child.stderr.on("data", c => chunks.push(c));
+              child.on("error", reject);
+              child.on("close", code => {
+                resolve({
+                  ms: performance.now() - t0,
+                  code: code ?? -1,
+                  out: Buffer.concat(chunks).toString("utf8"),
+                });
+              });
+            });
+          }
+
+          async function runPrime(rt, cmd, { fastPath = true, cwd = repoDir } = {}) {
+            process.env.PI_PRIME_FAST_PATH = fastPath ? "1" : "0";
+            const t0 = performance.now();
+            const res = await rt.exec({ cmd, cwd, yield_time_ms: 120_000, max_output_tokens: 64_000 });
+            return {
+              ms: performance.now() - t0,
+              code: res.exit_code ?? -1,
+              out: res.output ?? "",
+            };
+          }
+
+          // Collect corpus metadata & warm OS page cache fairly for both baselines and pi-prime
+          const commit = (await runShell("git rev-parse --short HEAD")).out.trim();
+          const tracked = (await runShell(isWin ? "(git ls-files).Count" : "git ls-files | wc -l")).out.trim();
+          await runShell(isWin ? "Get-ChildItem src -Recurse -File -Name | Out-Null" : "find src -type f >/dev/null 2>&1");
+          await runShell("rg -l 'registerAction2' src >/dev/null 2>&1 || true");
+
+          const rt = new TerminalRuntime();
+          try {
+            await runPrime(rt, isWin ? "git --version" : "true");
+
+            const shellCases = isWin
+              ? [
+                  {
+                    name: "gci_src_names",
+                    label: "List source files (Get-ChildItem -Recurse -File -Name)",
+                    cmd: "Get-ChildItem src -Recurse -File -Name",
+                    iters: 5,
+                  },
+                  {
+                    name: "gci_group_ext",
+                    label: "Repo extension stats (GCI | Group-Object | Sort | Top 10)",
+                    cmd: "Get-ChildItem -Recurse -File | Group-Object Extension -NoElement | Sort-Object Count -Descending | Select-Object -First 10",
+                    iters: 5,
+                  },
+                  {
+                    name: "gci_select_string",
+                    label: "Recursive code search (GCI *.ts | Select-String)",
+                    cmd: "Get-ChildItem src -Recurse -File -Filter *.ts | Select-String -Pattern 'registerAction2' -SimpleMatch",
+                    iters: 5,
+                  },
+                  {
+                    name: "gci_format_table",
+                    label: "Typed table render (GCI | Select Parent,Name,LastWriteTime -First 40 | Format-Table)",
+                    cmd: "Get-ChildItem src -Recurse -File | Select-Object Parent, Name, LastWriteTime -First 40 | Format-Table -AutoSize",
+                    iters: 5,
+                  },
+                  {
+                    name: "cmd_dir_s_b",
+                    label: "Windows dir listing (cmd /c dir /s /b src\\*.ts)",
+                    cmd: "cmd /c dir /s /b src\\*.ts",
+                    iters: 5,
+                  },
+                  {
+                    name: "rg_files_src",
+                    label: "File discovery (rg --files src)",
+                    cmd: "rg --files src",
+                    iters: 5,
+                  },
+                  {
+                    name: "rg_n_warm_trigram",
+                    label: "Grep via warm trigram index (rg -n 'registerAction2' src)",
+                    cmd: "rg -n 'registerAction2' src",
+                    iters: 5,
+                    warmTrigram: true,
+                  },
+                  {
+                    name: "rg_l_warm_trigram",
+                    label: "File-match via warm trigram index (rg -l 'DisposableStore' src)",
+                    cmd: "rg -l 'DisposableStore' src",
+                    iters: 5,
+                    warmTrigram: true,
+                  },
+                ]
+              : [
+                  {
+                    name: "grep_rn_ts",
+                    label: "Recursive code search (grep -rn 'registerAction2' src --include='*.ts')",
+                    cmd: "grep -rn 'registerAction2' src --include='*.ts'",
+                    iters: 5,
+                  },
+                  {
+                    name: "grep_rn_count",
+                    label: "Count matches (grep -rn 'DisposableStore' src --include='*.ts' | wc -l)",
+                    cmd: "grep -rn 'DisposableStore' src --include='*.ts' | wc -l",
+                    iters: 5,
+                  },
+                  {
+                    name: "find_sort_head",
+                    label: "Sorted file discovery (find src -type f -name '*.ts' | sort | head -n 20)",
+                    cmd: "find src -type f -name '*.ts' | sort | head -n 20",
+                    iters: 5,
+                  },
+                  {
+                    name: "du_top10",
+                    label: "Subsystem disk usage (du -sh src/* | sort -hr | head -n 10)",
+                    cmd: "du -sh src/* | sort -hr | head -n 10",
+                    iters: 5,
+                  },
+                  {
+                    name: "rg_n_warm_trigram",
+                    label: "Grep via warm trigram index (rg -n 'registerAction2' src)",
+                    cmd: "rg -n 'registerAction2' src",
+                    iters: 5,
+                    warmTrigram: true,
+                  },
+                  {
+                    name: "rg_l_warm_trigram",
+                    label: "File-match via warm trigram index (rg -l 'DisposableStore' src)",
+                    cmd: "rg -l 'DisposableStore' src",
+                    iters: 5,
+                    warmTrigram: true,
+                  },
+                ];
+
+            const shellResults = [];
+            let trigramWarmed = false;
+
+            for (const c of shellCases) {
+              if (c.warmTrigram && !trigramWarmed) {
+                // Trigger background workspace trigram index build and wait until warm
+                await runPrime(rt, "rg -l 'registerAction2' src");
+                for (let i = 0; i < 30; i++) {
+                  await new Promise(r => setTimeout(r, 400));
+                  const probe = await runPrime(rt, "rg -l 'registerAction2' src");
+                  if (probe.ms < 25) break;
+                }
+                trigramWarmed = true;
+              }
+
+              const baseTimes = [];
+              let baseSample = null;
+              for (let i = 0; i < c.iters; i++) {
+                const r = await runShell(c.cmd);
+                baseTimes.push(r.ms);
+                if (!baseSample) baseSample = r;
+              }
+
+              const firstPrime = await runPrime(rt, c.cmd);
+              const primeTimes = [];
+              let primeSample = firstPrime;
+              for (let i = 0; i < c.iters; i++) {
+                const r = await runPrime(rt, c.cmd);
+                primeTimes.push(r.ms);
+                primeSample = r;
+              }
+
+              const baseMed = median(baseTimes);
+              const primeMed = median(primeTimes);
+              const parity =
+                baseSample.code === primeSample.code &&
+                lineCount(baseSample.out) === lineCount(primeSample.out);
+
+              shellResults.push({
+                name: c.name,
+                label: c.label,
+                baseline_ms: Number(baseMed.toFixed(2)),
+                prime_first_ms: Number(firstPrime.ms.toFixed(2)),
+                prime_ms: Number(primeMed.toFixed(2)),
+                speedup: Number((baseMed / primeMed).toFixed(1)),
+                baseline_lines: lineCount(baseSample.out),
+                prime_lines: lineCount(primeSample.out),
+                parity,
+                exact_text: baseSample.out.trim() === primeSample.out.trim(),
+              });
+            }
+
+            // Direct-exec benchmark: 20 sequential CLI calls bypassing pwsh/bash
+            const N_DIRECT = 20;
+            const directCmd = "git rev-parse --short HEAD";
+            const viaShellTimes = [];
+            for (let i = 0; i < N_DIRECT; i++) {
+              const r = await runPrime(rt, directCmd, { fastPath: false });
+              viaShellTimes.push(r.ms);
+            }
+            const directTimes = [];
+            for (let i = 0; i < N_DIRECT; i++) {
+              const r = await runPrime(rt, directCmd, { fastPath: true });
+              directTimes.push(r.ms);
+            }
+            const viaShellMed = median(viaShellTimes);
+            const directMed = median(directTimes);
+
+            // Progress-bar \r folding benchmark
+            const progressCmd = isWin
+              ? `node -e "for(let i=1;i<=5000;i++){process.stdout.write(String.fromCharCode(13)+'Compiling crate '+i+'/5000 ['+'#'.repeat(i%40)+'] '+(i/50).toFixed(1)+'%');} process.stdout.write(String.fromCharCode(10)+'Finished release build in 12.4s'+String.fromCharCode(10));"`
+              : `node -e 'for(let i=1;i<=5000;i++){process.stdout.write("\\rCompiling crate "+i+"/5000 ["+"#".repeat(i%40)+"] "+(i/50).toFixed(1)+"%");} process.stdout.write("\\nFinished release build in 12.4s\\n");'`;
+            const rawProgress = await runShell(progressCmd);
+            const primeProgress = await runPrime(rt, progressCmd);
+            const rawBytes = Buffer.byteLength(rawProgress.out, "utf8");
+            const foldedBytes = Buffer.byteLength(primeProgress.out, "utf8");
+
+            // TUI Secret Redaction throughput & zero-leak check
+            const payload = Array.from({ length: 200 }, (_, i) => [
+              `OPENAI_API_KEY=sk-proj-fakekey${String(i).padStart(4, "0")}ABCDEFGHIJKLMNOPQRSTUVWXYZ123456`,
+              `Authorization: Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiJ1c2Vy${i}fQ.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c`,
+              `normal_code_${i}: const value = computeHash(buffer, offset);`,
+            ].join("\n")).join("\n");
+            const payloadBytes = Buffer.byteLength(payload, "utf8");
+            const tRed0 = performance.now();
+            let redacted = "";
+            for (let i = 0; i < 50; i++) redacted = redactSecrets(payload);
+            const redMs = (performance.now() - tRed0) / 50;
+            const zeroLeaks = !redacted.includes("sk-proj-fakekey") && !redacted.includes("eyJhbGciOiJIUzI1NiIs");
+
+            const report = {
+              env: {
+                runner: process.env.RUNNER_OS_NAME,
+                platform: `${platform()}-${arch()}`,
+                cpus: cpus().length,
+                node: process.version,
+                pi_prime: process.env.BENCH_VERSION,
+                corpus: `microsoft/vscode@${commit} (${tracked} tracked files)`,
+              },
+              shell_fast_path: shellResults,
+              direct_exec: {
+                cmd: directCmd,
+                iters: N_DIRECT,
+                via_shell_median_ms: Number(viaShellMed.toFixed(2)),
+                direct_median_ms: Number(directMed.toFixed(2)),
+                speedup: Number((viaShellMed / directMed).toFixed(1)),
+              },
+              progress_folding: {
+                raw_bytes: rawBytes,
+                raw_est_tokens: Math.ceil(rawBytes / 4),
+                folded_bytes: foldedBytes,
+                folded_est_tokens: Math.ceil(foldedBytes / 4),
+                reduction_pct: Number(((1 - foldedBytes / rawBytes) * 100).toFixed(2)),
+              },
+              tui_redaction: {
+                payload_kb: Number((payloadBytes / 1024).toFixed(1)),
+                avg_ms: Number(redMs.toFixed(2)),
+                throughput_mb_s: Number(((payloadBytes / (1024 * 1024)) / (redMs / 1000)).toFixed(1)),
+                zero_leaks: zeroLeaks,
+              },
+            };
+
+            console.log(JSON.stringify(report, null, 2));
+
+            if (process.env.GITHUB_STEP_SUMMARY) {
+              const shellName = isWin ? "pwsh" : "bash";
+              const rows = shellResults
+                .map(r => `| ${r.label} | ${r.baseline_ms} ms | **${r.prime_ms} ms** | **${r.speedup}×** | ${r.parity ? "✅" : "⚠️"} (${r.prime_lines} lines) |`)
+                .join("\n");
+              const md = [
+                `## pi-prime@${report.env.pi_prime} — ${report.env.runner} (\`${report.env.platform}\`, ${report.env.cpus} vCPU)`,
+                `Corpus: \`${report.env.corpus}\` · Node \`${report.env.node}\``,
+                "",
+                `### Transparent Shell Fast-Path (median of 5 runs, same shell commands)`,
+                `| Workload | Baseline (${shellName}) | pi-prime | Speedup | Parity |`,
+                `|---|---:|---:|---:|:---:|`,
+                rows,
+                "",
+                `### Runtime Overhead & Guardrails`,
+                `- **Direct-Exec (\`git rev-parse --short HEAD\`, median of ${N_DIRECT})**: ${viaShellMed.toFixed(2)} ms (${shellName}) → **${directMed.toFixed(2)} ms** (**${report.direct_exec.speedup}×**)`,
+                `- **Progress-bar \`\\r\` folding (5000 redraws)**: ${rawBytes} B (~${report.progress_folding.raw_est_tokens} tokens) → **${foldedBytes} B (~${report.progress_folding.folded_est_tokens} tokens)** (**-${report.progress_folding.reduction_pct}%**)`,
+                `- **Live TUI secret redaction (${report.tui_redaction.payload_kb} KB, 200 keys + 200 JWTs)**: **${report.tui_redaction.avg_ms} ms** (${report.tui_redaction.throughput_mb_s} MB/s), zero leaks: ${zeroLeaks ? "✅" : "❌"}`,
+                "",
+              ].join("\n");
+              appendFileSync(process.env.GITHUB_STEP_SUMMARY, md);
+            }
+          } finally {
+            await rt.dispose();
+          }
+          EOF
+          node --experimental-transform-types "$RUNNER_TEMP/run-bench.mjs"
