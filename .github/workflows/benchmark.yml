@@ -80,7 +80,7 @@ jobs:
         run: |
           cat <<'EOF' > "$RUNNER_TEMP/run-bench.mjs"
           import { spawn } from "node:child_process";
-          import { appendFileSync } from "node:fs";
+          import { appendFileSync, readFileSync } from "node:fs";
           import { cpus, platform, arch } from "node:os";
           import { join } from "node:path";
           import { performance } from "node:perf_hooks";
@@ -133,6 +133,7 @@ jobs:
               ms: performance.now() - t0,
               code: res.exit_code ?? -1,
               out: res.output ?? "",
+              fullPath: res.full_output_path ?? null,
             };
           }
 
@@ -185,15 +186,15 @@ jobs:
                     iters: 5,
                   },
                   {
-                    name: "rg_n_warm_trigram",
-                    label: "Grep via warm trigram index (rg -n 'registerAction2' src)",
-                    cmd: "rg -n 'registerAction2' src",
+                    name: "rg_n_targeted_trigram",
+                    label: "Targeted grep via warm trigram (rg -n 'workbench.action.toggleDevTools' src)",
+                    cmd: "rg -n 'workbench.action.toggleDevTools' src",
                     iters: 5,
                     warmTrigram: true,
                   },
                   {
                     name: "rg_l_warm_trigram",
-                    label: "File-match via warm trigram index (rg -l 'DisposableStore' src)",
+                    label: "Ubiquitous grep via warm trigram (rg -l 'DisposableStore' src)",
                     cmd: "rg -l 'DisposableStore' src",
                     iters: 5,
                     warmTrigram: true,
@@ -225,15 +226,15 @@ jobs:
                     iters: 5,
                   },
                   {
-                    name: "rg_n_warm_trigram",
-                    label: "Grep via warm trigram index (rg -n 'registerAction2' src)",
-                    cmd: "rg -n 'registerAction2' src",
+                    name: "rg_n_targeted_trigram",
+                    label: "Targeted grep via warm trigram (rg -n 'workbench.action.toggleDevTools' src)",
+                    cmd: "rg -n 'workbench.action.toggleDevTools' src",
                     iters: 5,
                     warmTrigram: true,
                   },
                   {
                     name: "rg_l_warm_trigram",
-                    label: "File-match via warm trigram index (rg -l 'DisposableStore' src)",
+                    label: "Ubiquitous grep via warm trigram (rg -l 'DisposableStore' src)",
                     cmd: "rg -l 'DisposableStore' src",
                     iters: 5,
                     warmTrigram: true,
@@ -274,9 +275,10 @@ jobs:
 
               const baseMed = median(baseTimes);
               const primeMed = median(primeTimes);
+              const primeFullOut = primeSample.fullPath ? readFileSync(primeSample.fullPath, "utf8") : primeSample.out;
               const parity =
                 baseSample.code === primeSample.code &&
-                lineCount(baseSample.out) === lineCount(primeSample.out);
+                lineCount(baseSample.out) === lineCount(primeFullOut);
 
               shellResults.push({
                 name: c.name,
@@ -286,9 +288,10 @@ jobs:
                 prime_ms: Number(primeMed.toFixed(2)),
                 speedup: Number((baseMed / primeMed).toFixed(1)),
                 baseline_lines: lineCount(baseSample.out),
-                prime_lines: lineCount(primeSample.out),
+                prime_lines: lineCount(primeFullOut),
+                spilled: Boolean(primeSample.fullPath),
                 parity,
-                exact_text: baseSample.out.trim() === primeSample.out.trim(),
+                exact_text: baseSample.out.trim() === primeFullOut.trim(),
               });
             }
 
