@@ -2557,3 +2557,95 @@ test("PowerShell multiline continuations, parameter prefixes, FilterScript, Valu
     assert.deepEqual([actual.output, actual.exit_code], [baseline.output, baseline.exit_code], cmd);
   }
 });
+
+test("unordered head early_stop and omit_metadata pushdown semantics", async (t) => {
+  const cwd = await fixture(t);
+  await mkdir(join(cwd, ".git"), { recursive: true });
+  await mkdir(join(cwd, "dirA"), { recursive: true });
+  await mkdir(join(cwd, "dirB"), { recursive: true });
+  for (let i = 0; i < 4; i++) {
+    await writeFile(join(cwd, "dirA", `a${i}.ts`), `a${i}`);
+    await writeFile(join(cwd, "dirB", `b${i}.ts`), `b${i}`);
+  }
+  const fs = new FsRuntime();
+  t.after(() => fs.dispose());
+  const calls: { path: string; options: Record<string, unknown> }[] = [];
+  const ctx = {
+    fs: () => ({
+      treeQuery: (path: string, options: Record<string, unknown>, signal?: AbortSignal) => {
+        calls.push({ path, options: { ...options } });
+        return fs.treeQuery(path, options, signal);
+      },
+      du: fs.du.bind(fs),
+      shellGrep: fs.shellGrep.bind(fs),
+    }),
+    outputDirectory: cwd,
+    allocLogId: () => 1,
+    retainLog: () => {},
+  };
+
+  const take = (n: number) => (win ? `Select-Object -First ${n}` : `head -n ${n}`);
+
+  if (hasBinary("rg")) {
+    calls.length = 0;
+    const rgHead = await tryExecuteFastPath(`rg --files | ${take(3)}`, cwd, ctx);
+    assert.ok(rgHead);
+    assert.equal(rgHead.exit_code, 0);
+    assert.equal(rgHead.output.trim().split(/\r?\n/).length, 3);
+    assert.equal(calls.at(-1)?.options.early_stop, true);
+    assert.equal(calls.at(-1)?.options.omit_metadata, true);
+
+    calls.length = 0;
+    const rgSorted = await tryExecuteFastPath(`rg --files --sort path | ${take(3)}`, cwd, ctx);
+    assert.ok(rgSorted);
+    assert.equal(calls.at(-1)?.options.early_stop, undefined);
+    assert.equal(calls.at(-1)?.options.omit_metadata, true);
+
+    // Multi-target early stop: dirA alone has 4 files, so dirB is never queried for first 2.
+    calls.length = 0;
+    const rgMulti = await tryExecuteFastPath(`rg --files dirA dirB | ${take(2)}`, cwd, ctx);
+    assert.ok(rgMulti);
+    assert.equal(rgMulti.exit_code, 0);
+    assert.equal(rgMulti.output.trim().split(/\r?\n/).length, 2);
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0].options.early_stop, true);
+  }
+
+  if (hasBinary("fd")) {
+    calls.length = 0;
+    const fdHead = await tryExecuteFastPath(`fd -t f | ${take(3)}`, cwd, ctx);
+    assert.ok(fdHead);
+    assert.equal(fdHead.exit_code, 0);
+    assert.equal(fdHead.output.trim().split(/\r?\n/).length, 3);
+    assert.equal(calls.at(-1)?.options.early_stop, true);
+    assert.equal(calls.at(-1)?.options.omit_metadata, true);
+
+    calls.length = 0;
+    const fdMax = await tryExecuteFastPath("fd -t f --max-results 2", cwd, ctx);
+    assert.ok(fdMax);
+    assert.equal(fdMax.exit_code, 0);
+    assert.equal(fdMax.output.trim().split(/\r?\n/).length, 2);
+    assert.equal(calls.at(-1)?.options.early_stop, true);
+    assert.equal(calls.at(-1)?.options.omit_metadata, true);
+  }
+
+  if (!win || hasBinary("head")) {
+    calls.length = 0;
+    const findHead = await tryExecuteFastPath("find dirA -type f | head -n 2", cwd, ctx);
+    assert.ok(findHead);
+    assert.equal(findHead.exit_code, 0);
+    assert.equal(findHead.output.trim().split(/\r?\n/).length, 2);
+    assert.equal(calls.at(-1)?.options.early_stop, true);
+    assert.equal(calls.at(-1)?.options.omit_metadata, true);
+  }
+
+  calls.length = 0;
+  const gciNames = await tryExecuteFastPath("Get-ChildItem dirA -Recurse -File -Name", cwd, ctx);
+  assert.ok(gciNames);
+  assert.equal(calls.at(-1)?.options.omit_metadata, true);
+
+  calls.length = 0;
+  const gciMeta = await tryExecuteFastPath("Get-ChildItem dirA -Recurse -File | Select-Object Name, Length", cwd, ctx);
+  assert.ok(gciMeta);
+  assert.equal(calls.at(-1)?.options.omit_metadata, undefined);
+});

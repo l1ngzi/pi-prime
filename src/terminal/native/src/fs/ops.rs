@@ -467,6 +467,7 @@ pub fn grep(
             path: target.clone().into(),
             dir: false,
             file: true,
+            is_hidden: false,
             stamp: None,
         };
         (vec![entry], false, platform::DIRECTORY_BACKEND) // An explicitly named file can be ignored.

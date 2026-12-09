@@ -6,7 +6,7 @@ use rayon::prelude::*;
 use regex::bytes::{Regex, RegexBuilder};
 use serde::{Deserialize, Serialize};
 use std::cell::RefCell;
-use std::collections::{HashMap, VecDeque};
+use std::collections::VecDeque;
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -751,6 +751,8 @@ struct FusedGrep<'a> {
     inline_dirs: AtomicUsize,
     overflow: AtomicBool,
     total_bytes: AtomicUsize,
+    matched_files: AtomicUsize,
+    total_matches: AtomicUsize,
     used_index: AtomicBool,
     matched: Mutex<Vec<(String, FileRows)>>,
 }
@@ -766,6 +768,10 @@ impl<'a> FusedGrep<'a> {
             return Ok(());
         }
         ensure!(!non_unicode, "Non-Unicode path");
+        if f.count > 0 {
+            self.matched_files.fetch_add(1, Relaxed);
+            self.total_matches.fetch_add(f.count, Relaxed);
+        }
         if f.truncated {
             self.overflow.store(true, Relaxed);
         }
@@ -775,11 +781,13 @@ impl<'a> FusedGrep<'a> {
         {
             self.overflow.store(true, Relaxed);
         }
+        if f.rows.is_empty() {
+            return Ok(());
+        }
         let mut guard = self.matched.lock().unwrap();
         if let Some(limit) = self.opts.limit
             && limit > 0
             && guard.len() >= limit
-            && !f.rows.is_empty()
         {
             // Keep at most `limit` lexicographically smallest matching files so memory stays
             // bounded while preserving exact deterministic order for the first `limit` rows.
@@ -824,6 +832,7 @@ impl<'a> FusedGrep<'a> {
             dir_path,
             Some(plan),
             usize::MAX,
+            !self.opts.include_hidden,
             |e| {
                 e.file
                     && e.path.starts_with(dir_path)
@@ -838,38 +847,11 @@ impl<'a> FusedGrep<'a> {
             return Ok(false);
         };
         self.used_index.store(true, Relaxed);
-        let mut hidden = HashMap::<PathBuf, bool>::new();
         for e in entries {
             if self.overflow.load(Relaxed) {
                 break;
             }
             let rel = e.path.strip_prefix(self.root)?;
-            if !self.opts.include_hidden {
-                if rel
-                    .components()
-                    .any(|c| c.as_os_str().as_encoded_bytes().starts_with(b"."))
-                {
-                    continue;
-                }
-                if cfg!(windows) {
-                    let mut skip = false;
-                    for ancestor in rel.ancestors().take_while(|p| !p.as_os_str().is_empty()) {
-                        if !hidden.contains_key(ancestor) {
-                            hidden.insert(
-                                ancestor.to_owned(),
-                                platform::entry_info(&self.root.join(ancestor))?.is_hidden,
-                            );
-                        }
-                        if hidden[ancestor] {
-                            skip = true;
-                            break;
-                        }
-                    }
-                    if skip {
-                        continue;
-                    }
-                }
-            }
             let non_unicode = rel.to_str().is_none();
             let label = lossy_normalized(rel);
             self.scan_file(&e.path, label, non_unicode, None, cancel)?;
@@ -881,14 +863,16 @@ impl<'a> FusedGrep<'a> {
         &self,
         dir: WalkDir,
         cancel: &AtomicBool,
-    ) -> Result<(Vec<(PathBuf, String, bool, u64)>, Vec<WalkDir>)> {
+    ) -> Result<(Vec<(PathBuf, String, bool, Option<u64>)>, Vec<WalkDir>)> {
         check_cancel(cancel)?;
         if self.overflow.load(Relaxed) {
             return Ok((Vec::new(), Vec::new()));
         }
         let WalkDir { rel, depth, rules } = dir;
         let dir_path = self.root.join(&rel);
-        let items = match platform::scan_dir_entries(&dir_path, true) {
+        // Windows NtQueryDirectoryFile returns logical_size in the directory buffer for free;
+        // on Unix avoid per-entry lstat syscalls and let `scan()` fstat only matched files.
+        let items = match platform::scan_dir_entries_fast(&dir_path, cfg!(windows)) {
             Err(_) if self.opts.ignore_errors && depth > 0 => return Ok((Vec::new(), Vec::new())),
             result => result?,
         };
@@ -954,7 +938,7 @@ impl<'a> FusedGrep<'a> {
                         dir_path.join(&info.name),
                         label,
                         non_unicode,
-                        info.logical_size,
+                        cfg!(windows).then_some(info.logical_size),
                     ));
                 }
             }
@@ -966,9 +950,9 @@ impl<'a> FusedGrep<'a> {
         let (files, subdirs) = self.visit_dir(dir, cancel)?;
         let (r1, r2) = rayon::join(
             || {
-                files.into_par_iter().try_for_each(|(p, label, nu, sz)| {
-                    self.scan_file(&p, label, nu, Some(sz), cancel)
-                })
+                files
+                    .into_par_iter()
+                    .try_for_each(|(p, label, nu, sz)| self.scan_file(&p, label, nu, sz, cancel))
             },
             || {
                 subdirs
@@ -1007,7 +991,7 @@ impl<'a> FusedGrep<'a> {
             }
             let (files, subdirs) = self.visit_dir(dir, cancel)?;
             for (p, label, nu, sz) in files {
-                self.scan_file(&p, label, nu, Some(sz), cancel)?;
+                self.scan_file(&p, label, nu, sz, cancel)?;
                 if self.overflow.load(Relaxed) {
                     break;
                 }
@@ -1022,6 +1006,8 @@ impl<'a> FusedGrep<'a> {
             matched.into_iter().map(|(_, f)| f),
             self.opts,
         );
+        out.matched_files = self.matched_files.load(Relaxed);
+        out.total_matches = self.total_matches.load(Relaxed);
         out.truncated |= self.overflow.load(Relaxed);
         Ok(out)
     }
@@ -1042,7 +1028,11 @@ fn scan_bounded_batches(
         ..Default::default()
     };
     let mut bytes = 0usize;
-    let batch_size = (pool.current_num_threads() * 4).max(16);
+    let batch_size = if o.limit.is_some() {
+        (pool.current_num_threads() * 4).max(16)
+    } else {
+        (pool.current_num_threads() * 32).max(128)
+    };
     for batch in files.chunks(batch_size) {
         check_cancel(cancel)?;
         let scanned: Vec<_> = pool.install(|| {
@@ -1072,7 +1062,9 @@ fn scan_bounded_batches(
                 out.rows.push(row);
             }
         }
-        if out.truncated || (o.limit.is_some_and(|n| out.rows.len() >= n) && o.mode == "lines") {
+        if out.truncated
+            || (o.limit.is_some_and(|n| n > 0 && out.rows.len() >= n) && o.mode == "lines")
+        {
             break;
         }
     }
@@ -1169,49 +1161,24 @@ pub fn shell_grep(
 
     if trigram_eligible && (!o.require_git || root_in_git) {
         let plan = trigram::plan_query(pattern, o.literal, o.ignore_case);
-        let (entries, indexed, backend) = manager.candidates(
+        if let Some((entries, backend)) = manager.warm_candidates_or_start(
             &root,
             path,
             Some(&plan),
             usize::MAX,
+            !o.include_hidden,
             |e| e.file && e.path.strip_prefix(&root).is_ok_and(&accepts),
             true,
             cancel,
-        )?;
-        let mut files: Vec<(PathBuf, String, Option<u64>)> = Vec::new();
-        let mut hidden = HashMap::new();
-        for e in entries {
-            let rel = e.path.strip_prefix(&root)?;
-            if !o.include_hidden {
-                if rel
-                    .components()
-                    .any(|c| c.as_os_str().as_encoded_bytes().starts_with(b"."))
-                {
-                    continue;
-                }
-                if cfg!(windows) {
-                    let mut skip = false;
-                    for ancestor in rel.ancestors().take_while(|p| !p.as_os_str().is_empty()) {
-                        if !hidden.contains_key(ancestor) {
-                            hidden.insert(
-                                ancestor.to_owned(),
-                                platform::entry_info(&root.join(ancestor))?.is_hidden,
-                            );
-                        }
-                        if hidden[ancestor] {
-                            skip = true;
-                            break;
-                        }
-                    }
-                    if skip {
-                        continue;
-                    }
-                }
+        )? {
+            let mut files: Vec<(PathBuf, String, Option<u64>)> = Vec::with_capacity(entries.len());
+            for e in entries {
+                let rel = e.path.strip_prefix(&root)?;
+                files.push((e.path.to_path_buf(), normalized(rel)?.into_owned(), None));
             }
-            files.push((e.path.to_path_buf(), normalized(rel)?.into_owned(), None));
+            files.sort_unstable_by(|a, b| a.1.cmp(&b.1));
+            return scan_bounded_batches(pool, backend, true, &files, o, &matcher, cancel);
         }
-        files.sort_unstable_by(|a, b| a.1.cmp(&b.1));
-        return scan_bounded_batches(pool, backend, indexed, &files, o, &matcher, cancel);
     }
 
     // Piped Get-ChildItem candidates preserve exact shell ordering and metadata filters.
@@ -1266,6 +1233,8 @@ pub fn shell_grep(
         inline_dirs: AtomicUsize::new(0),
         overflow: AtomicBool::new(false),
         total_bytes: AtomicUsize::new(0),
+        matched_files: AtomicUsize::new(0),
+        total_matches: AtomicUsize::new(0),
         used_index: AtomicBool::new(false),
         matched: Mutex::new(Vec::new()),
     }
@@ -1628,5 +1597,60 @@ mod tests {
             assert!(std::time::Instant::now() < end);
             std::thread::yield_now();
         }
+    }
+
+    #[test]
+    fn files_with_matches_limit_preserves_exact_totals() {
+        let t = Temp::new();
+        t.write(".git/info/exclude", "");
+        for i in 0..40 {
+            t.write(&format!("f{i:02}.txt"), "common_match_token\n");
+        }
+        let manager = WorkspaceManager::new().unwrap();
+        let run = AtomicBool::new(false);
+        let opts = ShellGrepOptions {
+            respect_gitignore: true,
+            literal: true,
+            mode: "files_with_matches".into(),
+            limit: Some(1),
+            ..Default::default()
+        };
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(8);
+        loop {
+            let r = shell_grep(&manager, &t.0, "common_match_token", &opts, &run).unwrap();
+            assert_eq!(r.rows.len(), 1);
+            assert!(!r.truncated);
+            assert_eq!(r.matched_files, 40);
+            assert_eq!(r.total_matches, 40);
+            if r.indexed {
+                break;
+            }
+            assert!(std::time::Instant::now() < end);
+            std::thread::yield_now();
+        }
+
+        // files_without_match must not let empty-row matching files consume limit slots.
+        let inv = Temp::new();
+        inv.write("a_match.txt", "needle\n");
+        inv.write("b_match.txt", "needle\n");
+        inv.write("z_unmatched.txt", "nothing here\n");
+        let inv_opts = ShellGrepOptions {
+            literal: true,
+            mode: "files_without_match".into(),
+            limit: Some(1),
+            ..Default::default()
+        };
+        let inv_res = shell_grep(&manager, &inv.0, "needle", &inv_opts, &run).unwrap();
+        assert!(!inv_res.truncated);
+        assert_eq!(inv_res.matched_files, 2);
+        assert_eq!(inv_res.total_matches, 2);
+        assert_eq!(
+            inv_res
+                .rows
+                .iter()
+                .map(|r| r.path.as_str())
+                .collect::<Vec<_>>(),
+            ["z_unmatched.txt"]
+        );
     }
 }

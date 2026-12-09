@@ -10,7 +10,12 @@ interface Context extends Pick<KeybindingHints, "keyHint"> { state: { call?: Box
 
 class Heading implements Component {
   private cache?: { width: number; lines: readonly string[] };
-  constructor(private readonly left: string, private readonly right: string) {}
+  private readonly left: string;
+  private readonly right: string;
+  constructor(left: string, right: string) {
+    this.left = left;
+    this.right = right;
+  }
   render(width: number): readonly string[] {
     if (this.cache?.width !== width) {
       const [first = "", ...rest] = this.left.split("\n");
@@ -26,7 +31,18 @@ class Heading implements Component {
 // Bound visual lines, including the hint: long single-line input and narrow panes stay compact.
 class Preview implements Component {
   private cache?: { width: number; lines: readonly string[] };
-  constructor(private readonly text: string, private readonly limit: number, private readonly keep: "start" | "end", private readonly theme: Theme, private readonly keyHint: Context["keyHint"]) {}
+  private readonly text: string;
+  private readonly limit: number;
+  private readonly keep: "start" | "end";
+  private readonly theme: Theme;
+  private readonly keyHint: Context["keyHint"];
+  constructor(text: string, limit: number, keep: "start" | "end", theme: Theme, keyHint: Context["keyHint"]) {
+    this.text = text;
+    this.limit = limit;
+    this.keep = keep;
+    this.theme = theme;
+    this.keyHint = keyHint;
+  }
   render(width: number): readonly string[] {
     if (this.cache?.width !== width) {
       const { visualLines, skippedCount } = truncateToVisualLines(this.text, this.limit, width, 0, this.keep);

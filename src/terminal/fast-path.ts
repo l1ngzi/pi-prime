@@ -414,7 +414,14 @@ function pushTree(
         stages[0] = { op: "select", expand: stages[0].expand, columns: stages[0].columns };
       else stages.shift();
     }
-  } else if (!single && !postFiltered && !source.sortPath && source.maxResults === undefined && source.style === "gci") {
+  } else if (
+    !single &&
+    !postFiltered &&
+    !source.sortPath &&
+    !source.listing &&
+    source.maxResults === undefined &&
+    (source.style === "gci" || source.style === "rg-files" || source.style === "fd" || source.style === "find")
+  ) {
     const select = stages[0];
     if (
       select?.op === "select" &&
@@ -538,13 +545,22 @@ function pushTree(
     stages.shift();
   }
   if (
-    source.style === "gci" &&
-    o.powershell_order &&
     (o.mode ?? "entries") === "entries" &&
-    (!o.sort_by || o.sort_by === "none") &&
     o.tail === undefined &&
     o.limit !== undefined &&
-    o.limit > 0
+    o.limit > 0 &&
+    !source.listing &&
+    ((source.style === "gci" && o.powershell_order && (!o.sort_by || o.sort_by === "none")) ||
+      ((source.style === "rg-files" || source.style === "fd") &&
+        !o.powershell_order &&
+        !o.directory_order &&
+        !o.sort_directory_names &&
+        (!o.sort_by || o.sort_by === "none")) ||
+      (source.style === "find" &&
+        !o.powershell_order &&
+        !o.directory_order &&
+        !o.sort_directory_names &&
+        o.sort_by === "traversal"))
   ) {
     o.early_stop = true;
   }
@@ -642,6 +658,13 @@ async function tree(
     !source.attrFilter &&
     !source.impossible;
   if (fuse) stages.shift();
+  if (
+    !fuse &&
+    source.strictAfterMs === undefined &&
+    (source.style !== "gci" || source.names || expandFullName || counted || grouped)
+  ) {
+    o.omit_metadata = true;
+  }
   const canSpill =
     plan.targets.length === 1 &&
     !stages.length &&
@@ -717,6 +740,15 @@ async function tree(
     if (multiBudget) {
       remainingBudget = multiBudget.skip + multiBudget.first - rows.length;
       if (remainingBudget <= 0) break;
+    } else if (
+      source.maxResults !== undefined &&
+      !source.attrFilter &&
+      !source.impossible &&
+      source.strictAfterMs === undefined &&
+      plan.targets.length > 1
+    ) {
+      remainingBudget = source.maxResults - rows.length;
+      if (remainingBudget <= 0) break;
     }
     const info = await lstat(t.path);
     supported(!info.isSymbolicLink() || source.style === "find");
@@ -725,12 +757,17 @@ async function tree(
     const options = { ...o, path_prefix: t.display };
     if (remainingBudget !== undefined) {
       options.skip = 0;
-      options.limit = remainingBudget;
-      options.max_collect = Math.max(options.max_collect ?? 0, Math.min(2_000_000, remainingBudget));
+      options.limit = options.limit !== undefined ? Math.min(options.limit, remainingBudget) : remainingBudget;
+      options.max_collect = Math.max(options.max_collect ?? 0, Math.min(2_000_000, options.limit));
       if (
-        source.style === "gci" &&
-        options.powershell_order &&
-        (!options.sort_by || options.sort_by === "none")
+        !source.listing &&
+        ((source.style === "gci" && options.powershell_order && (!options.sort_by || options.sort_by === "none")) ||
+          ((source.style === "rg-files" || source.style === "fd") &&
+            !options.powershell_order &&
+            !options.directory_order &&
+            !options.sort_directory_names &&
+            (!options.sort_by || options.sort_by === "none")) ||
+          (source.style === "find" && options.sort_by === "traversal"))
       ) {
         options.early_stop = true;
       }

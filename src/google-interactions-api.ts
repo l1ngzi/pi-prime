@@ -757,8 +757,15 @@ const MAX_ERROR_BODY_CHARS = 4000;
 const MAX_CAUSE_DEPTH = 5;
 
 class InteractionError extends Error {
-	constructor(message: string, readonly status?: number, readonly code?: string, readonly headers?: Headers) {
+	readonly status?: number;
+	readonly code?: string;
+	readonly headers?: Headers;
+
+	constructor(message: string, status?: number, code?: string, headers?: Headers) {
 		super(message);
+		this.status = status;
+		this.code = code;
+		this.headers = headers;
 	}
 }
 
@@ -926,8 +933,11 @@ interface SseFrame { event?: string; data: string; partial?: boolean }
 // The connection, not the interaction, failed: a background interaction keeps running
 // server-side and can be re-attached. Carries the transport error for reporting.
 class StreamDropped extends Error {
-	constructor(readonly reason: unknown) {
+	readonly reason: unknown;
+
+	constructor(reason: unknown) {
 		super("Google Interactions stream dropped", { cause: reason });
+		this.reason = reason;
 	}
 }
 
@@ -1170,13 +1180,27 @@ class InteractionStream {
 	/** Currently fetching the authoritative snapshot after the stream already settled. */
 	hydrating = false;
 
+	private model: ChatModel;
+	private events: AssistantMessageEventStream;
+	private output: AssistantMessage;
+	private lifecycle: { started: boolean };
+	private strict: boolean;
+	private requiredToolParams: ReadonlyMap<string, string[]>;
+
 	/**
 	 * @param strict Discard an event left unterminated at end of input, as SSE requires,
 	 * so a resumable stream re-reads it instead of applying a possibly cut event.
 	 */
-	constructor(private model: ChatModel, private events: AssistantMessageEventStream, private output: AssistantMessage,
-		private lifecycle: { started: boolean }, private strict = false,
-		private requiredToolParams: ReadonlyMap<string, string[]> = new Map()) {}
+	constructor(model: ChatModel, events: AssistantMessageEventStream, output: AssistantMessage,
+		lifecycle: { started: boolean }, strict = false,
+		requiredToolParams: ReadonlyMap<string, string[]> = new Map()) {
+		this.model = model;
+		this.events = events;
+		this.output = output;
+		this.lifecycle = lifecycle;
+		this.strict = strict;
+		this.requiredToolParams = requiredToolParams;
+	}
 
 	/** Whether re-attaching after `lastEventId` replays only events this stream handles idempotently. */
 	get resumable(): boolean {

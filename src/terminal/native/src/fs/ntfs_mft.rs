@@ -814,6 +814,10 @@ impl VolumeIndex {
                 }
                 continue;
             }
+            if query.unordered_early_stop_reached() {
+                query.note_early_stop_skip();
+                break Ok(());
+            }
             let edge = children[top.next];
             top.next += 1;
             let is_last = top.next == children.len();
@@ -900,6 +904,10 @@ impl VolumeIndex {
             if let Err(e) = check_cancel(cancel) {
                 break Err(e);
             }
+            if query.unordered_early_stop_reached() {
+                query.note_early_stop_skip();
+                break Ok(());
+            }
             if depth >= MAX_RELATIVE_HANDLE_DEPTH {
                 let cur_rel = owned_rel.as_deref().unwrap_or(rel);
                 break self.visit_tree_iterative(
@@ -916,6 +924,10 @@ impl VolumeIndex {
                     && let Err(e) = check_cancel(cancel)
                 {
                     iter_err = Some(e);
+                    break;
+                }
+                if query.unordered_early_stop_reached() {
+                    query.note_early_stop_skip();
                     break;
                 }
                 let Some((child, name)) = self.edge(id, edge) else {
@@ -951,6 +963,10 @@ impl VolumeIndex {
                 break Err(e);
             }
             if subdirs.is_empty() {
+                break Ok(());
+            }
+            if query.unordered_early_stop_reached() {
+                query.note_early_stop_skip();
                 break Ok(());
             }
             if subdirs.len() == 1 {
@@ -1077,6 +1093,10 @@ impl VolumeIndex {
         let info = node.entry(&name, root, self.serial);
         query.record(Path::new(""), &info, 0, &[], || Ok(self.dir_is_empty(root)))?;
         if !node.directory() || opts.max_depth == Some(0) {
+            return Ok(Some(query.finish_with_cancel("mft", cancel)?));
+        }
+        if query.unordered_early_stop_reached() {
+            query.note_early_stop_skip();
             return Ok(Some(query.finish_with_cancel("mft", cancel)?));
         }
         if !query.ordered {

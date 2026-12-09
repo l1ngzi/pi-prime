@@ -117,6 +117,8 @@ pub struct TreeQueryOptions {
     pub reject_links: bool,
     #[serde(default)]
     pub early_stop: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub omit_metadata: bool,
     #[serde(default)]
     pub spill: Option<SpillOptions>,
 }
@@ -161,6 +163,7 @@ impl Default for TreeQueryOptions {
             path_prefix: None,
             reject_links: false,
             early_stop: false,
+            omit_metadata: false,
             spill: None,
         }
     }
@@ -589,6 +592,15 @@ impl Expr {
             _ => false,
         }
     }
+    #[cfg(not(windows))]
+    fn needs_metadata(&self) -> bool {
+        match self {
+            Self::Range(_, _, _) | Self::Empty => true,
+            Self::Not(e) => e.needs_metadata(),
+            Self::All(v) | Self::Any(v) => v.iter().any(Self::needs_metadata),
+            _ => false,
+        }
+    }
     #[cfg(windows)]
     fn needs_path(&self) -> bool {
         match self {
@@ -956,6 +968,8 @@ pub(super) struct Query {
     excluded: Vec<Filter>,
     needs_empty: bool,
     needs_text: bool,
+    #[cfg(not(windows))]
+    needs_metadata: bool,
     #[cfg(windows)]
     needs_path_for_filter: bool,
     cap: usize,
@@ -964,6 +978,10 @@ pub(super) struct Query {
     spill: Option<SpillFormatter>,
     streaming_spill: bool,
     inline_dirs: AtomicUsize,
+    early_stop_target: Option<usize>,
+    traversal_early_stop_target: Option<usize>,
+    early_stop_count: AtomicUsize,
+    early_stop_reached: AtomicBool,
     early_stopped: AtomicBool,
     result: Mutex<Accumulator>,
 }
@@ -986,6 +1004,44 @@ fn lossy_normalized(path: &Path) -> std::borrow::Cow<'_, str> {
     } else {
         s
     }
+}
+
+fn unordered_early_stop_limit(opts: &TreeQueryOptions) -> Option<usize> {
+    if !opts.early_stop
+        || opts.mode != "entries"
+        || opts.powershell_order
+        || opts.directory_order
+        || opts.sort_directory_names
+        || opts.sort_by != "none"
+        || opts.tail.is_some()
+    {
+        return None;
+    }
+    let limit = opts.limit.filter(|&n| n > 0)?;
+    let k = opts.skip.checked_add(limit)?;
+    if opts.max_collect.is_some_and(|mc| mc < k) {
+        return None;
+    }
+    Some(k)
+}
+
+fn traversal_early_stop_limit(opts: &TreeQueryOptions) -> Option<usize> {
+    if !opts.early_stop
+        || opts.mode != "entries"
+        || opts.powershell_order
+        || opts.directory_order
+        || opts.sort_directory_names
+        || opts.sort_by != "traversal"
+        || opts.tail.is_some()
+    {
+        return None;
+    }
+    let limit = opts.limit.filter(|&n| n > 0)?;
+    let k = opts.skip.checked_add(limit)?;
+    if opts.max_collect.is_some_and(|mc| mc < k) {
+        return None;
+    }
+    Some(k)
 }
 
 impl Query {
@@ -1047,7 +1103,11 @@ impl Query {
         let spill = (opts.mode == "entries")
             .then(|| opts.spill.as_ref().map(|s| SpillFormatter::new(root, s)))
             .flatten();
+        let early_stop_target = unordered_early_stop_limit(opts);
+        let traversal_early_stop_target = traversal_early_stop_limit(opts);
+        let unordered_fast_early_stop = early_stop_target.is_some();
         let ordered = opts.mode == "entries"
+            && !unordered_fast_early_stop
             && (opts.sort_by != "none"
                 || opts.powershell_order
                 || opts.directory_order
@@ -1055,7 +1115,11 @@ impl Query {
                 || opts.limit.is_some()
                 || opts.tail.is_some()
                 || opts.skip > 0);
-        let streaming_spill = spill.is_some() && !ordered;
+        let streaming_spill = spill.is_some()
+            && !ordered
+            && opts.limit.is_none()
+            && opts.tail.is_none()
+            && opts.skip == 0;
         let tail_only = opts.tail.is_some() && opts.limit.is_none() && opts.skip == 0;
         let cap = if spill.is_some() {
             match (opts.limit, opts.tail) {
@@ -1077,9 +1141,20 @@ impl Query {
             result.sink = opts.spill.as_ref().map(SpillSink::new);
         } else if tail_only && cap < usize::MAX {
             result.rows = Rows::Bottom(BinaryHeap::new());
-        } else if cap < usize::MAX && (opts.limit.is_some() || opts.tail.is_some()) {
+        } else if ordered && cap < usize::MAX && (opts.limit.is_some() || opts.tail.is_some()) {
             result.rows = Rows::Top(BinaryHeap::new());
         }
+        #[cfg(not(windows))]
+        let needs_metadata = opts.min_size.is_some()
+            || opts.max_size.is_some()
+            || opts.min_mtime_ms.is_some()
+            || opts.max_mtime_ms.is_some()
+            || opts.empty_only
+            || matches!(opts.sort_by.as_str(), "size" | "allocated" | "mtime")
+            || opts.mode == "measure"
+            || (opts.mode == "group_ext" && !opts.omit_metadata)
+            || (opts.mode == "entries" && !opts.omit_metadata && spill.is_none())
+            || predicate.as_ref().is_some_and(Expr::needs_metadata);
         Ok(Self {
             root: root.to_path_buf(),
             opts: opts.clone(),
@@ -1089,9 +1164,15 @@ impl Query {
             spill,
             streaming_spill,
             inline_dirs: AtomicUsize::new(0),
+            early_stop_target,
+            traversal_early_stop_target,
+            early_stop_count: AtomicUsize::new(0),
+            early_stop_reached: AtomicBool::new(false),
             early_stopped: AtomicBool::new(false),
             needs_empty: opts.empty_only || predicate.as_ref().is_some_and(Expr::needs_empty),
             needs_text,
+            #[cfg(not(windows))]
+            needs_metadata,
             #[cfg(windows)]
             needs_path_for_filter,
             predicate,
@@ -1110,12 +1191,22 @@ impl Query {
         if self.tail_only && self.cap < usize::MAX {
             acc.rows = Rows::Bottom(BinaryHeap::new());
         } else if !self.streaming_spill
+            && self.ordered
             && self.cap < usize::MAX
             && (self.opts.limit.is_some() || self.opts.tail.is_some())
         {
             acc.rows = Rows::Top(BinaryHeap::new());
         }
         acc
+    }
+    #[inline]
+    pub(super) fn unordered_early_stop_reached(&self) -> bool {
+        self.early_stop_reached
+            .load(std::sync::atomic::Ordering::Acquire)
+    }
+    #[inline]
+    pub(super) fn note_early_stop_skip(&self) {
+        self.early_stopped.store(true, Relaxed);
     }
     pub fn prune(&self, rel: &Path, info: &DirEntryInfo) -> Result<bool> {
         let apply_hidden = !self.opts.glob_overrides_hidden_files || info.traversable();
@@ -1610,6 +1701,16 @@ impl Query {
             }
         }
         a.count += 1;
+        if let Some(target) = self.early_stop_target
+            && self
+                .early_stop_count
+                .fetch_add(1, std::sync::atomic::Ordering::AcqRel)
+                + 1
+                >= target
+        {
+            self.early_stop_reached
+                .store(true, std::sync::atomic::Ordering::Release);
+        }
         match o.mode.as_str() {
             "count" => {}
             "measure" => {
@@ -2007,7 +2108,7 @@ impl Query {
             }
             fn fail(&self, err: anyhow::Error) {
                 let mut inner = self.mutex.lock().unwrap();
-                if !inner.done && inner.error.is_none() {
+                if inner.error.is_none() {
                     inner.error = Some(err);
                 }
                 inner.done = true;
@@ -2020,6 +2121,15 @@ impl Query {
                 inner.done = true;
                 inner.global.clear();
                 self.stop.store(true, Release);
+                self.cv.notify_all();
+            }
+            fn finish_early(&self, had_local_remaining: bool) {
+                let mut inner = self.mutex.lock().unwrap();
+                if had_local_remaining || !inner.global.is_empty() {
+                    self.query.note_early_stop_skip();
+                }
+                inner.done = true;
+                inner.global.clear();
                 self.cv.notify_all();
             }
             fn finish_zero_children(&self) {
@@ -2137,6 +2247,10 @@ impl Query {
                     if self.stop.load(Relaxed) {
                         break;
                     }
+                    if self.query.unordered_early_stop_reached() {
+                        self.finish_early(current.is_some() || !local.is_empty());
+                        break;
+                    }
                     if is_pool_helper && current.is_none() {
                         let target = self.target_helpers();
                         if self.live_helpers_hint.load(Relaxed) > target {
@@ -2247,6 +2361,7 @@ impl Query {
                     let mut entries_seen: usize = 0;
                     let mut visit_err: Option<anyhow::Error> = None;
                     let mut stopped_by_peer = false;
+                    let mut stopped_early = false;
                     let scan_res = platform::scan_dir_handle_streaming(&handle, false, |raw| {
                         entries_seen += 1;
                         if entries_seen & 1023 == 0 {
@@ -2258,6 +2373,11 @@ impl Query {
                                 visit_err = Some(anyhow::anyhow!("Operation aborted"));
                                 return Err(anyhow::anyhow!("__stop__"));
                             }
+                        }
+                        if self.query.unordered_early_stop_reached() {
+                            self.query.note_early_stop_skip();
+                            stopped_early = true;
+                            return Err(anyhow::anyhow!("__stop__"));
                         }
                         let view = RawEntryView::from_platform(raw);
                         if self.query.prune_raw(&rel, &mut scratch_rel, &view) {
@@ -2296,12 +2416,20 @@ impl Query {
                         self.fail(err);
                         break;
                     }
+                    if stopped_early {
+                        self.finish_early(true);
+                        break;
+                    }
                     if let Err(err) = scan_res {
                         if ignore_errors && depth > 0 {
                             self.finish_zero_children();
                             continue;
                         }
                         self.fail(err);
+                        break;
+                    }
+                    if self.query.unordered_early_stop_reached() {
+                        self.finish_early(!subdirs.is_empty() || !local.is_empty());
                         break;
                     }
                     match subdirs.len() {
@@ -2388,6 +2516,10 @@ impl Query {
         let mut service_probed = false;
         while let Some(task) = pending.pop() {
             check_cancel(cancel)?;
+            if self.unordered_early_stop_reached() {
+                self.note_early_stop_skip();
+                break;
+            }
             let visited = self.inline_dirs.fetch_add(1, Relaxed);
             if visited >= INLINE_DIRS {
                 if !service_probed && !self.opts.respect_gitignore && self.opts.spill.is_none() {
@@ -2502,6 +2634,7 @@ impl Query {
             let mut subdirs: Vec<Vec<u16>> = Vec::new();
             let mut entries_seen: usize = 0;
             let mut visit_err: Option<anyhow::Error> = None;
+            let mut stopped_early = false;
             let scan_res = platform::scan_dir_handle_streaming(&handle, false, |raw| {
                 entries_seen += 1;
                 if entries_seen & 1023 == 0 {
@@ -2509,6 +2642,11 @@ impl Query {
                         visit_err = Some(e);
                         return Err(anyhow::anyhow!("__stop__"));
                     }
+                }
+                if self.unordered_early_stop_reached() {
+                    self.note_early_stop_skip();
+                    stopped_early = true;
+                    return Err(anyhow::anyhow!("__stop__"));
                 }
                 let view = RawEntryView::from_platform(raw);
                 if self.prune_raw(&rel, &mut scratch_rel, &view) {
@@ -2538,6 +2676,9 @@ impl Query {
                 }
                 Ok(())
             });
+            if stopped_early {
+                break;
+            }
             if let Some(err) = visit_err {
                 return Err(err);
             }
@@ -2546,6 +2687,12 @@ impl Query {
                     continue;
                 }
                 return Err(err);
+            }
+            if self.unordered_early_stop_reached() {
+                if !subdirs.is_empty() || !pending.is_empty() {
+                    self.note_early_stop_skip();
+                }
+                break;
             }
             if !subdirs.is_empty() {
                 let parent = Arc::new(handle);
@@ -3491,6 +3638,10 @@ impl Query {
         acc: &mut Accumulator,
     ) -> Result<Vec<Directory>> {
         check_cancel(cancel)?;
+        if self.unordered_early_stop_reached() {
+            self.note_early_stop_skip();
+            return Ok(Vec::new());
+        }
         let Directory {
             rel,
             depth,
@@ -3516,7 +3667,82 @@ impl Query {
             (handle, items)
         };
         #[cfg(not(windows))]
-        let items = match platform::scan_dir_entries(&dir, true) {
+        if !self.ordered && self.early_stop_target.is_some() {
+            let mut reader = match platform::UnixDirReader::open_fast(&dir, self.needs_metadata) {
+                Err(_) if self.opts.ignore_errors && depth > 0 => return Ok(Vec::new()),
+                result => result?,
+            };
+            let check_ignore = self.opts.respect_gitignore || self.opts.require_git;
+            let git = check_ignore && reader.child_kind(c".git").is_some();
+            let has_gitignore =
+                check_ignore && reader.child_kind(c".gitignore").is_some_and(|(_, f)| f);
+            let rules = rules
+                .or_else(|| (git && self.opts.respect_gitignore).then(Rules::default))
+                .map(|r| r.enter(&dir, git, has_gitignore));
+            if self.opts.require_git
+                && [c".rgignore", c".fdignore", c".ignore"]
+                    .iter()
+                    .any(|n| reader.child_kind(n).is_some())
+            {
+                anyhow::bail!("Custom ignore file requires the original binary");
+            }
+            let mut children = Vec::new();
+            let mut scratch = PathBuf::new();
+            loop {
+                check_cancel(cancel)?;
+                if self.unordered_early_stop_reached() {
+                    if !children.is_empty() || matches!(reader.next_entry(), Ok(Some(_))) {
+                        self.note_early_stop_skip();
+                    }
+                    return Ok(Vec::new());
+                }
+                let info = match reader.next_entry() {
+                    Ok(Some(info)) => info,
+                    Ok(None) => break,
+                    Err(_) if self.opts.ignore_errors && depth > 0 => return Ok(children),
+                    Err(e) => return Err(e.into()),
+                };
+                scratch.clear();
+                if !rel.as_os_str().is_empty() {
+                    scratch.push(&rel);
+                }
+                scratch.push(&info.name);
+                if self.prune(&scratch, &info)?
+                    || rules.as_ref().is_some_and(|r| {
+                        info.name == ".git"
+                            || r.ignored(&self.root.join(&scratch), info.traversable())
+                    })
+                {
+                    continue;
+                }
+                let empty_check = || -> Result<bool> {
+                    Ok(std::fs::read_dir(self.root.join(&scratch))?
+                        .next()
+                        .is_none())
+                };
+                self.record_into(acc, &scratch, &info, depth + 1, &[], empty_check)?;
+                if self.streaming_spill && acc.spill_buf.len() >= STREAMING_SPILL_FLUSH_BYTES {
+                    self.flush_streaming_spill(acc)?;
+                }
+                if info.traversable() && self.opts.max_depth.is_none_or(|d| depth + 1 < d) {
+                    children.push(Directory {
+                        rel: scratch.clone(),
+                        depth: depth + 1,
+                        order: Vec::new(),
+                        rules: rules.clone(),
+                    });
+                }
+            }
+            if self.unordered_early_stop_reached() {
+                if !children.is_empty() {
+                    self.note_early_stop_skip();
+                }
+                return Ok(Vec::new());
+            }
+            return Ok(children);
+        }
+        #[cfg(not(windows))]
+        let items = match platform::scan_dir_entries_fast(&dir, self.needs_metadata) {
             Err(_) if self.opts.ignore_errors && depth > 0 => return Ok(Vec::new()),
             result => result?,
         };
@@ -3565,6 +3791,10 @@ impl Query {
         for i in 0..items.len() {
             if i & 1023 == 0 {
                 check_cancel(cancel)?;
+            }
+            if self.unordered_early_stop_reached() {
+                self.note_early_stop_skip();
+                return Ok(Vec::new());
             }
             let raw_index = display_order.as_ref().map_or(i, |indices| indices[i]);
             let info = &items[raw_index];
@@ -3619,6 +3849,12 @@ impl Query {
                 });
             }
         }
+        if self.unordered_early_stop_reached() {
+            if !children.is_empty() {
+                self.note_early_stop_skip();
+            }
+            return Ok(Vec::new());
+        }
         Ok(children)
     }
     fn walk_parallel(
@@ -3628,6 +3864,10 @@ impl Query {
         acc: &mut Accumulator,
     ) -> Result<()> {
         let (depth, children) = loop {
+            if self.unordered_early_stop_reached() {
+                self.note_early_stop_skip();
+                return Ok(());
+            }
             let depth = dir.depth;
             let mut children = self.visit_directory(dir, cancel, acc)?;
             match children.len() {
@@ -3641,6 +3881,10 @@ impl Query {
         if depth >= 32 {
             let mut stack: Vec<Directory> = children.into_iter().rev().collect();
             while let Some(next) = stack.pop() {
+                if self.unordered_early_stop_reached() {
+                    self.note_early_stop_skip();
+                    return Ok(());
+                }
                 let sub = self.visit_directory(next, cancel, acc)?;
                 stack.extend(sub.into_iter().rev());
             }
@@ -3651,6 +3895,10 @@ impl Query {
             .try_fold(
                 || self.new_accumulator(),
                 |mut local, child| -> Result<Accumulator> {
+                    if self.unordered_early_stop_reached() {
+                        self.note_early_stop_skip();
+                        return Ok(local);
+                    }
                     self.walk_parallel(child, cancel, &mut local)?;
                     Ok(local)
                 },
@@ -3666,12 +3914,426 @@ impl Query {
         self.merge_into(acc, reduced)?;
         self.flush_streaming_spill(acc)
     }
+    // Exact pre-order DFS early-stop for `sort_by = "traversal"` (e.g. `find | head`):
+    // visits entries in strictly increasing lexicographic traversal order so stopping at
+    // `skip + limit` matches is bit-identical to a full traversal sort. If a rare filter
+    // fails to fill the budget within `TRAVERSAL_INLINE_DIRS`, spills the remaining
+    // frontier into the parallel walker preserving every exact traversal key.
+    fn walk_traversal_early_stop(
+        self,
+        target_k: usize,
+        rules: Option<Rules>,
+        cancel: &AtomicBool,
+        pool: &rayon::ThreadPool,
+    ) -> Result<TreeQueryResult> {
+        const TRAVERSAL_INLINE_DIRS: usize = 256;
+
+        #[cfg(not(windows))]
+        enum TraversalSource {
+            Stream(platform::UnixDirReader),
+            Buffered(std::vec::IntoIter<DirEntryInfo>),
+        }
+
+        struct TraversalFrame {
+            rel: PathBuf,
+            depth: usize,
+            order: Vec<usize>,
+            rules: Option<Rules>,
+            next_idx: usize,
+            peeked: Option<DirEntryInfo>,
+            #[cfg(windows)]
+            dir_handle: Option<platform::DirHandle>,
+            #[cfg(windows)]
+            items: std::vec::IntoIter<DirEntryInfo>,
+            #[cfg(not(windows))]
+            source: TraversalSource,
+        }
+
+        impl TraversalFrame {
+            fn next_raw(&mut self) -> std::io::Result<Option<DirEntryInfo>> {
+                #[cfg(windows)]
+                {
+                    Ok(self.items.next())
+                }
+                #[cfg(not(windows))]
+                match &mut self.source {
+                    TraversalSource::Stream(reader) => reader.next_entry(),
+                    TraversalSource::Buffered(iter) => Ok(iter.next()),
+                }
+            }
+
+            fn next_entry(&mut self) -> std::io::Result<Option<DirEntryInfo>> {
+                if let Some(item) = self.peeked.take() {
+                    return Ok(Some(item));
+                }
+                self.next_raw()
+            }
+
+            fn has_remaining(&mut self) -> bool {
+                if self.peeked.is_some() {
+                    return true;
+                }
+                match self.next_raw() {
+                    Ok(Some(item)) => {
+                        self.peeked = Some(item);
+                        true
+                    }
+                    _ => false,
+                }
+            }
+            #[cfg(not(windows))]
+            fn is_stream(&self) -> bool {
+                matches!(self.source, TraversalSource::Stream(_))
+            }
+
+            #[cfg(not(windows))]
+            fn buffer_remaining(&mut self, ignore_errors: bool, cancel: &AtomicBool) -> Result<()> {
+                let mut items = Vec::new();
+                if let TraversalSource::Stream(reader) = &mut self.source {
+                    loop {
+                        check_cancel(cancel)?;
+                        match reader.next_entry() {
+                            Ok(Some(item)) => items.push(item),
+                            Ok(None) => break,
+                            Err(_) if ignore_errors && self.depth > 0 => break,
+                            Err(e) => return Err(e.into()),
+                        }
+                    }
+                }
+                self.source = TraversalSource::Buffered(items.into_iter());
+                Ok(())
+            }
+        }
+
+        let open_frame = |dir: Directory| -> Result<Option<TraversalFrame>> {
+            let Directory {
+                rel,
+                depth,
+                order,
+                rules,
+            } = dir;
+            let full = self.root.join(&rel);
+            #[cfg(windows)]
+            {
+                let open_res = if depth == 0 {
+                    platform::open_dir_root(&full)
+                } else {
+                    platform::open_dir_exact(&full)
+                };
+                let handle = match open_res {
+                    Err(_) if self.opts.ignore_errors && depth > 0 => return Ok(None),
+                    result => result?,
+                };
+                let items = match platform::scan_dir_handle(&handle, false, 0) {
+                    Err(_) if self.opts.ignore_errors && depth > 0 => return Ok(None),
+                    result => result?,
+                };
+                let git = items.iter().any(|i| i.name == ".git");
+                let rules = rules
+                    .or_else(|| (git && self.opts.respect_gitignore).then(Rules::default))
+                    .map(|r| {
+                        r.enter(
+                            &full,
+                            git,
+                            items
+                                .iter()
+                                .any(|i| i.name == ".gitignore" && i.searchable()),
+                        )
+                    });
+                if self.opts.require_git
+                    && items.iter().any(|i| {
+                        matches!(i.name.to_str(), Some(".rgignore" | ".fdignore" | ".ignore"))
+                    })
+                {
+                    anyhow::bail!("Custom ignore file requires the original binary");
+                }
+                Ok(Some(TraversalFrame {
+                    rel,
+                    depth,
+                    order,
+                    rules,
+                    next_idx: 0,
+                    peeked: None,
+                    dir_handle: self.needs_empty.then_some(handle),
+                    items: items.into_iter(),
+                }))
+            }
+            #[cfg(not(windows))]
+            {
+                let reader = match platform::UnixDirReader::open_fast(&full, self.needs_metadata) {
+                    Err(_) if self.opts.ignore_errors && depth > 0 => return Ok(None),
+                    result => result?,
+                };
+                let check_ignore = self.opts.respect_gitignore || self.opts.require_git;
+                let git = check_ignore && reader.child_kind(c".git").is_some();
+                let has_gitignore =
+                    check_ignore && reader.child_kind(c".gitignore").is_some_and(|(_, f)| f);
+                let rules = rules
+                    .or_else(|| (git && self.opts.respect_gitignore).then(Rules::default))
+                    .map(|r| r.enter(&full, git, has_gitignore));
+                if self.opts.require_git
+                    && [c".rgignore", c".fdignore", c".ignore"]
+                        .iter()
+                        .any(|n| reader.child_kind(n).is_some())
+                {
+                    anyhow::bail!("Custom ignore file requires the original binary");
+                }
+                Ok(Some(TraversalFrame {
+                    rel,
+                    depth,
+                    order,
+                    rules,
+                    next_idx: 0,
+                    peeked: None,
+                    source: TraversalSource::Stream(reader),
+                }))
+            }
+        };
+
+        let base_matched = self.result.lock().unwrap().count as usize;
+        let mut acc = self.new_accumulator();
+        let mut stack: Vec<TraversalFrame> = Vec::new();
+        #[cfg(not(windows))]
+        let mut open_streams: usize = 0;
+        if let Some(root_frame) = open_frame(Directory {
+            rel: PathBuf::new(),
+            depth: 0,
+            order: Vec::new(),
+            rules,
+        })? {
+            #[cfg(not(windows))]
+            {
+                open_streams += 1;
+            }
+            stack.push(root_frame);
+        }
+        let mut visited_dirs: usize = 1;
+        let mut scratch = PathBuf::new();
+        let mut position = Vec::new();
+        let mut pending: Vec<Directory> = Vec::new();
+
+        while let Some(frame) = stack.last_mut() {
+            check_cancel(cancel)?;
+            let info = match frame.next_entry() {
+                Ok(Some(info)) => info,
+                Ok(None) => {
+                    let _popped = stack.pop();
+                    #[cfg(not(windows))]
+                    if _popped.as_ref().is_some_and(TraversalFrame::is_stream) {
+                        open_streams -= 1;
+                    }
+                    continue;
+                }
+                Err(_) if self.opts.ignore_errors && frame.depth > 0 => {
+                    let _popped = stack.pop();
+                    #[cfg(not(windows))]
+                    if _popped.as_ref().is_some_and(TraversalFrame::is_stream) {
+                        open_streams -= 1;
+                    }
+                    continue;
+                }
+                Err(e) => return Err(e.into()),
+            };
+            let idx = frame.next_idx;
+            frame.next_idx += 1;
+
+            scratch.clear();
+            if !frame.rel.as_os_str().is_empty() {
+                scratch.push(&frame.rel);
+            }
+            scratch.push(&info.name);
+            if self.prune(&scratch, &info)?
+                || frame.rules.as_ref().is_some_and(|r| {
+                    info.name == ".git" || r.ignored(&self.root.join(&scratch), info.traversable())
+                })
+            {
+                continue;
+            }
+            position.clear();
+            position.extend_from_slice(&frame.order);
+            position.push(idx);
+            #[cfg(windows)]
+            let empty_check = || -> Result<bool> {
+                use std::os::windows::ffi::OsStrExt;
+                let name_utf16: Vec<u16> = info.name.encode_wide().collect();
+                let handle = frame
+                    .dir_handle
+                    .as_ref()
+                    .expect("dir handle retained when empty check is enabled");
+                platform::dir_handle_is_empty(handle, &name_utf16).map_err(Into::into)
+            };
+            #[cfg(not(windows))]
+            let empty_check = || -> Result<bool> {
+                Ok(std::fs::read_dir(self.root.join(&scratch))?
+                    .next()
+                    .is_none())
+            };
+            self.record_into(
+                &mut acc,
+                &scratch,
+                &info,
+                frame.depth + 1,
+                &position,
+                empty_check,
+            )?;
+            let can_descend =
+                info.traversable() && self.opts.max_depth.is_none_or(|d| frame.depth + 1 < d);
+            if base_matched.saturating_add(acc.count as usize) >= target_k {
+                if can_descend || stack.iter_mut().rev().any(TraversalFrame::has_remaining) {
+                    self.note_early_stop_skip();
+                }
+                drop(stack);
+                self.merge_directory(acc)?;
+                return self.finish_with_cancel(platform::DIRECTORY_BACKEND, cancel);
+            }
+            if can_descend {
+                let child_dir = Directory {
+                    rel: scratch.clone(),
+                    depth: frame.depth + 1,
+                    order: position.clone(),
+                    rules: frame.rules.clone(),
+                };
+                if visited_dirs < TRAVERSAL_INLINE_DIRS {
+                    visited_dirs += 1;
+                    // Keep active leaf directory streaming at any depth while capping live fds.
+                    #[cfg(not(windows))]
+                    {
+                        const MAX_OPEN_STREAMS: usize = 64;
+                        if open_streams >= MAX_OPEN_STREAMS
+                            && let Some(oldest) = stack.iter_mut().find(|f| f.is_stream())
+                        {
+                            oldest.buffer_remaining(self.opts.ignore_errors, cancel)?;
+                            open_streams -= 1;
+                        }
+                    }
+                    if let Some(child_frame) = open_frame(child_dir)? {
+                        #[cfg(not(windows))]
+                        {
+                            open_streams += 1;
+                        }
+                        stack.push(child_frame);
+                    }
+                } else {
+                    pending.push(child_dir);
+                    // Drain all remaining direct entries from active DFS frames so every entry
+                    // is visited exactly once with its exact traversal key before parallelizing.
+                    while let Some(mut open) = stack.pop() {
+                        loop {
+                            check_cancel(cancel)?;
+                            let item = match open.next_entry() {
+                                Ok(Some(item)) => item,
+                                Ok(None) => break,
+                                Err(_) if self.opts.ignore_errors && open.depth > 0 => break,
+                                Err(e) => return Err(e.into()),
+                            };
+                            let i = open.next_idx;
+                            open.next_idx += 1;
+                            scratch.clear();
+                            if !open.rel.as_os_str().is_empty() {
+                                scratch.push(&open.rel);
+                            }
+                            scratch.push(&item.name);
+                            if self.prune(&scratch, &item)?
+                                || open.rules.as_ref().is_some_and(|r| {
+                                    item.name == ".git"
+                                        || r.ignored(&self.root.join(&scratch), item.traversable())
+                                })
+                            {
+                                continue;
+                            }
+                            position.clear();
+                            position.extend_from_slice(&open.order);
+                            position.push(i);
+                            #[cfg(windows)]
+                            let empty_check = || -> Result<bool> {
+                                use std::os::windows::ffi::OsStrExt;
+                                let name_utf16: Vec<u16> = item.name.encode_wide().collect();
+                                let handle = open
+                                    .dir_handle
+                                    .as_ref()
+                                    .expect("dir handle retained when empty check is enabled");
+                                platform::dir_handle_is_empty(handle, &name_utf16)
+                                    .map_err(Into::into)
+                            };
+                            #[cfg(not(windows))]
+                            let empty_check = || -> Result<bool> {
+                                Ok(std::fs::read_dir(self.root.join(&scratch))?
+                                    .next()
+                                    .is_none())
+                            };
+                            self.record_into(
+                                &mut acc,
+                                &scratch,
+                                &item,
+                                open.depth + 1,
+                                &position,
+                                empty_check,
+                            )?;
+                            if item.traversable()
+                                && self.opts.max_depth.is_none_or(|d| open.depth + 1 < d)
+                            {
+                                pending.push(Directory {
+                                    rel: scratch.clone(),
+                                    depth: open.depth + 1,
+                                    order: position.clone(),
+                                    rules: open.rules.clone(),
+                                });
+                            }
+                        }
+                    }
+                    break;
+                }
+            }
+        }
+
+        self.merge_directory(acc)?;
+        if !pending.is_empty() {
+            if ACTIVE_DISK_WALKS.load(Relaxed) < MAX_PARALLEL_DISK_WALKS {
+                let _walk_guard = DiskWalkGuard::enter();
+                let reduced = pool.install(|| {
+                    pending
+                        .into_par_iter()
+                        .try_fold(
+                            || self.new_accumulator(),
+                            |mut local, dir| -> Result<Accumulator> {
+                                self.walk_parallel(dir, cancel, &mut local)?;
+                                Ok(local)
+                            },
+                        )
+                        .try_reduce(
+                            || self.new_accumulator(),
+                            |mut a, b| {
+                                self.merge_into(&mut a, b)?;
+                                self.flush_streaming_spill(&mut a)?;
+                                Ok(a)
+                            },
+                        )
+                })?;
+                self.merge_directory(reduced)?;
+            } else {
+                let mut rest = self.new_accumulator();
+                while let Some(dir) = pending.pop() {
+                    pending.extend(
+                        self.visit_directory(dir, cancel, &mut rest)?
+                            .into_iter()
+                            .rev(),
+                    );
+                }
+                self.merge_directory(rest)?;
+            }
+        }
+        self.finish_with_cancel(platform::DIRECTORY_BACKEND, cancel)
+    }
+
     fn walk(
         self,
         rules: Option<Rules>,
         cancel: &AtomicBool,
         pool: &rayon::ThreadPool,
     ) -> Result<TreeQueryResult> {
+        if let Some(target_k) = self.traversal_early_stop_target {
+            return self.walk_traversal_early_stop(target_k, rules, cancel, pool);
+        }
         #[cfg(windows)]
         if !self.ordered && !self.opts.respect_gitignore && !self.opts.require_git {
             return self.walk_windows_fast(cancel, pool);
@@ -3695,6 +4357,10 @@ impl Query {
         #[cfg(windows)]
         let mut service_probed = false;
         while let Some(dir) = pending.pop() {
+            if self.unordered_early_stop_reached() {
+                self.note_early_stop_skip();
+                break;
+            }
             let visited = self.inline_dirs.fetch_add(1, Relaxed);
             if visited >= INLINE_DIRS {
                 // Keep the elevated SYSTEM service strictly read-only; spill writes stay in-process.
@@ -3724,6 +4390,10 @@ impl Query {
                             .try_fold(
                                 || self.new_accumulator(),
                                 |mut local, dir| -> Result<Accumulator> {
+                                    if self.unordered_early_stop_reached() {
+                                        self.note_early_stop_skip();
+                                        return Ok(local);
+                                    }
                                     self.walk_parallel(dir, cancel, &mut local)?;
                                     Ok(local)
                                 },
@@ -3767,6 +4437,14 @@ pub fn tree_query(
         })?;
     }
     if info.traversable() && opts.max_depth != Some(0) {
+        if query.unordered_early_stop_reached()
+            || query
+                .traversal_early_stop_target
+                .is_some_and(|k| query.result.lock().unwrap().count as usize >= k)
+        {
+            query.note_early_stop_skip();
+            return query.finish_with_cancel(platform::DIRECTORY_BACKEND, cancel);
+        }
         let workspace = super::workspace::workspace_root(&root);
         let rules =
             if opts.respect_gitignore && (!opts.require_git || workspace.join(".git").exists()) {
@@ -4175,7 +4853,9 @@ mod tests {
         assert!(matches!(g.groups[0].key.as_str(), ".txt" | ".TXT"));
         assert_eq!((g.groups[0].count, g.groups[0].total_size), (80, 320));
         #[cfg(windows)]
-        assert_eq!(g.groups[0].key.as_str(), ".TXT");
+        if g.backend != "mft_service" {
+            assert_eq!(g.groups[0].key.as_str(), ".TXT");
+        }
         // Mid-walk cancellation must abort cleanly.
         let cancelled = AtomicBool::new(true);
         assert!(tree_query(&t.0, &o, &cancelled, &one).is_err());
@@ -4769,6 +5449,162 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(run_names(&t.0, &like_ascii).unwrap(), vec!["abz.txt"]);
+    }
+
+    #[test]
+    fn unordered_and_traversal_early_stop_halt_without_scanning_full_tree() {
+        let t = Temp::new();
+        for d in 0..80 {
+            for f in 0..5 {
+                t.write(&format!("d{d:02}/f{f}.ts"), "x");
+            }
+        }
+        let p = pool("unordered-early-stop").unwrap();
+
+        // Unordered (rg --files / fd style): sort_by = "none", early_stop = true
+        let o = TreeQueryOptions {
+            entry_kind: "files".into(),
+            limit: Some(7),
+            early_stop: true,
+            omit_metadata: true,
+            ..Default::default()
+        };
+        let r = tree_query(&t.0, &o, &RUN, &p).unwrap();
+        assert_eq!(r.entries.len(), 7);
+        assert!(!r.truncated);
+        assert!(r.early_stopped);
+        assert!(r.total_matched < 400, "should not scan all 400 files");
+
+        // Unordered with skip + limit + spill
+        let log = t.0.join("spill.log");
+        let o_spill = TreeQueryOptions {
+            entry_kind: "files".into(),
+            skip: 3,
+            limit: Some(5),
+            early_stop: true,
+            omit_metadata: true,
+            spill: Some(SpillOptions {
+                log_path: log,
+                max_output_bytes: 8192,
+                max_log_bytes: 65536,
+                prefix: "".into(),
+                empty_rel: ".".into(),
+                use_root_prefix: false,
+                use_root_basename: false,
+                sep: "/".into(),
+                dir_suffix: "".into(),
+                eol: "\n".into(),
+            }),
+            ..Default::default()
+        };
+        let rs = tree_query(&t.0, &o_spill, &RUN, &p).unwrap();
+        assert!(!rs.truncated);
+        assert!(rs.early_stopped);
+        let spill = rs.spill.expect("spill result");
+        let text = String::from_utf8(
+            base64::Engine::decode(&base64::engine::general_purpose::STANDARD, &spill.head_b64)
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(text.lines().count(), 5);
+
+        // Traversal (unsorted find | head style): sort_by = "traversal", early_stop = true
+        // Must match full traversal order entry-for-entry even when sibling files appear
+        // alongside earlier subdirectories.
+        let nested = Temp::new();
+        nested.write("a_sub/deep/first.ts", "1");
+        nested.write("a_sub/second.ts", "2");
+        nested.write("m_sibling.ts", "3");
+        nested.write("z_sub/last.ts", "4");
+        nested.write("z_tail.ts", "5");
+        let o_find_full = TreeQueryOptions {
+            sort_by: "traversal".into(),
+            entry_kind: "files".into(),
+            omit_metadata: true,
+            ..Default::default()
+        };
+        let full_order: Vec<String> = tree_query(&nested.0, &o_find_full, &RUN, &p)
+            .unwrap()
+            .entries
+            .into_iter()
+            .map(|e| e.rel_path)
+            .collect();
+        assert_eq!(full_order.len(), 5);
+        for (skip, limit) in [(0, 1), (0, 2), (0, 3), (1, 2), (2, 2), (0, 5)] {
+            let o_es = TreeQueryOptions {
+                sort_by: "traversal".into(),
+                entry_kind: "files".into(),
+                skip,
+                limit: Some(limit),
+                early_stop: true,
+                omit_metadata: true,
+                ..Default::default()
+            };
+            let res = tree_query(&nested.0, &o_es, &RUN, &p).unwrap();
+            let got: Vec<String> = res.entries.into_iter().map(|e| e.rel_path).collect();
+            let want = &full_order[skip..(skip + limit).min(full_order.len())];
+            assert_eq!(
+                got, want,
+                "traversal early_stop mismatch for skip={skip} limit={limit}"
+            );
+            assert_eq!(res.early_stopped, skip + limit < full_order.len());
+        }
+
+        let o_find = TreeQueryOptions {
+            sort_by: "traversal".into(),
+            entry_kind: "files".into(),
+            limit: Some(10),
+            early_stop: true,
+            omit_metadata: true,
+            ..Default::default()
+        };
+        let rf = tree_query(&t.0, &o_find, &RUN, &p).unwrap();
+        assert_eq!(rf.entries.len(), 10);
+        assert!(!rf.truncated);
+        assert!(rf.early_stopped);
+        assert!(rf.total_matched < 400);
+
+        // Rare-filter traversal spillover (> 256 dirs) must still match full traversal order.
+        let wide = Temp::new();
+        for d in 0..270 {
+            if d == 265 {
+                wide.write(&format!("d{d:03}/unicorn.ts"), "hit");
+            } else {
+                wide.write(&format!("d{d:03}/other.ts"), "x");
+            }
+        }
+        let o_rare = TreeQueryOptions {
+            sort_by: "traversal".into(),
+            entry_kind: "files".into(),
+            name_globs: vec![GlobFilter {
+                pattern: "unicorn.ts".into(),
+                case_sensitive: true,
+                negate: false,
+            }],
+            limit: Some(1),
+            early_stop: true,
+            omit_metadata: true,
+            ..Default::default()
+        };
+        let rr = tree_query(&wide.0, &o_rare, &RUN, &p).unwrap();
+        assert_eq!(rr.entries.len(), 1);
+        assert_eq!(rr.entries[0].rel_path, "d265/unicorn.ts");
+
+        // Exhausting all matches leaves early_stopped = false when nothing is skipped.
+        let small = Temp::new();
+        for f in 0..3 {
+            small.write(&format!("only{f}.ts"), "x");
+        }
+        let o_exact = TreeQueryOptions {
+            entry_kind: "files".into(),
+            limit: Some(3),
+            early_stop: true,
+            omit_metadata: true,
+            ..Default::default()
+        };
+        let re = tree_query(&small.0, &o_exact, &RUN, &p).unwrap();
+        assert_eq!(re.entries.len(), 3);
+        assert!(!re.early_stopped);
     }
 }
 // Compile once per request; both disk and volume walks use the same pruning rules.

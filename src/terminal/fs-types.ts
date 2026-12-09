@@ -70,6 +70,7 @@ export interface TreeQueryOptions {
   path_prefix?: string;
   reject_links?: boolean;
   early_stop?: boolean;
+  omit_metadata?: boolean;
   spill?: SpillOptions;
 }
 export interface TreeQueryEntry {

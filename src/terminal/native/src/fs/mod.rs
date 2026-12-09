@@ -58,7 +58,7 @@ pub(super) fn search_pool_threads(cpus: usize, override_threads: Option<usize>) 
     override_threads.unwrap_or_else(|| cpus.clamp(2, 24))
 }
 pub(super) fn index_pool_threads(cpus: usize, override_threads: Option<usize>) -> usize {
-    override_threads.unwrap_or_else(|| (cpus / 2).clamp(1, 6))
+    override_threads.unwrap_or_else(|| cpus.div_ceil(2).clamp(1, 6))
 }
 pub(super) fn disk_pool_threads(
     cpus: usize,
@@ -899,8 +899,21 @@ mod tests {
         assert_eq!(v["file_count"], 2);
         assert_eq!(v["entries"].as_array().unwrap().len(), 1);
         assert_eq!(v["entries"][0]["path"], "dir");
+        let json_backend = v["backend"].as_str().unwrap();
+        assert!(matches!(
+            json_backend,
+            "nt_query_directory" | "mft_service" | "mft" | "posix"
+        ));
         let table = String::from_utf8(run(&["."]).stdout).unwrap();
-        assert!(table.contains(&format!("[backend: {}]", v["backend"].as_str().unwrap())));
+        // On Windows with pi-prime-fs-svc running, the first invocation can warm the
+        // volume in the background so the second invocation upgrades to mft_service.
+        assert!(
+            table.contains(&format!("[backend: {json_backend}]"))
+                || (cfg!(windows)
+                    && (table.contains("[backend: mft_service]")
+                        || table.contains("[backend: nt_query_directory]"))),
+            "unexpected backend tag in table output: {table}"
+        );
         for column in ["Allocated", "Logical", "Files", "dir/", "ms"] {
             assert!(table.contains(column));
         }

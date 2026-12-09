@@ -215,7 +215,7 @@ impl DirectorySource {
         if let Some(groups) = &self.groups {
             return Ok(groups.lock().unwrap().remove(path).unwrap_or_default());
         }
-        platform::scan_dir_entries(path, metadata)
+        platform::scan_dir_entries_fast(path, metadata)
     }
 }
 
@@ -229,18 +229,19 @@ impl Directory {
         source: &DirectorySource,
         metadata: bool,
         gitfile: impl FnOnce(&Path),
-    ) -> io::Result<(Rules, Vec<(PathBuf, DirEntryInfo)>, bool)> {
+    ) -> io::Result<(Rules, Vec<(PathBuf, DirEntryInfo)>, bool, bool)> {
         let infos = source.entries(&self.path, metadata)?;
         let custom_ignore = infos
             .iter()
             .any(|e| matches!(e.name.to_str(), Some(".ignore" | ".rgignore" | ".fdignore")));
         let marker = infos.iter().find(|e| e.name == ".git");
+        let has_git = marker.is_some();
         if marker.is_some_and(|m| m.searchable()) {
             gitfile(&self.path);
         }
         let rules = self.inherited.enter(
             &self.path,
-            marker.is_some(),
+            has_git,
             infos
                 .iter()
                 .any(|e| e.name == ".gitignore" && e.searchable()),
@@ -255,7 +256,7 @@ impl Directory {
                 (!rules.ignored(&path, info.traversable())).then_some((path, info))
             })
             .collect();
-        Ok((rules, entries, custom_ignore))
+        Ok((rules, entries, custom_ignore, has_git))
     }
 }
 
@@ -280,6 +281,7 @@ pub struct SearchEntry {
     pub path: Arc<Path>,
     pub dir: bool,
     pub file: bool,
+    pub is_hidden: bool,
     pub stamp: Option<Stamp>,
 }
 impl SearchEntry {
@@ -288,6 +290,7 @@ impl SearchEntry {
             path: path.into(),
             dir: info.traversable(),
             file: info.searchable(),
+            is_hidden: info.is_hidden,
             stamp: metadata.then(|| info.into()),
         }
     }
@@ -389,24 +392,80 @@ impl Tree {
         Some(record.entry)
     }
 
+    fn is_hidden_under(
+        &self,
+        search: &Path,
+        entry: &SearchEntry,
+        hidden_cache: &mut HashMap<PathBuf, bool>,
+    ) -> Result<bool> {
+        let Ok(rel) = entry.path.strip_prefix(search) else {
+            return Ok(false);
+        };
+        if rel
+            .components()
+            .any(|c| c.as_os_str().as_encoded_bytes().starts_with(b"."))
+        {
+            return Ok(true);
+        }
+        #[cfg(windows)]
+        {
+            if entry.is_hidden {
+                return Ok(true);
+            }
+            for ancestor in rel
+                .ancestors()
+                .skip(1)
+                .take_while(|p| !p.as_os_str().is_empty())
+            {
+                if let Some(&h) = hidden_cache.get(ancestor) {
+                    if h {
+                        return Ok(true);
+                    }
+                    continue;
+                }
+                let full = search.join(ancestor);
+                let h = if let Some(&id) = self.paths.get(&order_key(&full)) {
+                    self.records[&id].entry.is_hidden
+                } else {
+                    platform::entry_info(&full)?.is_hidden
+                };
+                hidden_cache.insert(ancestor.to_owned(), h);
+                if h {
+                    return Ok(true);
+                }
+            }
+        }
+        #[cfg(not(windows))]
+        let _ = hidden_cache;
+        Ok(false)
+    }
+
     fn select(
         &self,
         search: &Path,
         plan: Option<&QueryPlan>,
         limit: usize,
+        skip_hidden: bool,
         filter: &impl Fn(&SearchEntry) -> bool,
         cancel: &AtomicBool,
     ) -> Result<Vec<SearchEntry>> {
         let mut out = Vec::new();
         let base = path_key(search);
+        let mut hidden_cache = HashMap::new();
         if let Some(plan) = plan
             && let CandidateSet::Docs(ids) = self.grams.query_candidates(plan)
         {
             for id in ids {
                 check_cancel(cancel)?;
                 let e = &self.records[&id].entry;
-                if path_key(&e.path).starts_with(&base) && filter(e) {
+                if path_key(&e.path).starts_with(&base)
+                    && filter(e)
+                    && (!skip_hidden || !self.is_hidden_under(search, e, &mut hidden_cache)?)
+                {
                     out.push(e.clone());
+                    if out.len() == limit {
+                        return Ok(out);
+                    }
                 }
             }
         } else {
@@ -418,7 +477,10 @@ impl Tree {
                     }
                     check_cancel(cancel)?;
                     let e = &self.records[id].entry;
-                    if (plan.is_none() || !self.grams.is_binary(*id)) && filter(e) {
+                    if (plan.is_none() || !self.grams.is_binary(*id))
+                        && filter(e)
+                        && (!skip_hidden || !self.is_hidden_under(search, e, &mut hidden_cache)?)
+                    {
                         out.push(e.clone());
                         if out.len() == limit {
                             return Ok(out);
@@ -472,9 +534,18 @@ impl Dirty {
                         ))
                     ) =>
             {
+                let folder_change = matches!(
+                    e.kind,
+                    EventKind::Create(notify::event::CreateKind::Folder)
+                        | EventKind::Remove(notify::event::RemoveKind::Folder)
+                );
                 for path in e.paths {
                     if path.starts_with(root) {
-                        self.push(path);
+                        if folder_change && !path.components().any(|c| c.as_os_str() == ".git") {
+                            self.reconcile = true;
+                        } else {
+                            self.push(path);
+                        }
                     } else if external
                         .lock()
                         .unwrap()
@@ -501,6 +572,7 @@ struct State {
     phase: Phase,
     backend: &'static str,
     retry_at: Option<Instant>,
+    refreshing: bool,
 }
 
 struct Background {
@@ -528,9 +600,12 @@ impl Drop for Finish {
 
 struct WorkspaceIndex {
     shell_fallback_dirs: Mutex<HashSet<PathBuf>>,
+    git_dirs: Mutex<HashSet<PathBuf>>,
+    root_id: Mutex<Option<(u64, u64)>>,
     root: PathBuf,
     allow_volume: bool,
     state: Mutex<State>,
+    state_cv: Condvar,
     tree: Mutex<Tree>,
     refresh_scheduled: AtomicBool,
     dirty: Arc<Mutex<Dirty>>,
@@ -597,10 +672,25 @@ impl WorkspaceIndex {
             }
             // A rescan can follow deletion/recreation of a watched directory.
             // Register the new watcher before replacing the old subscription.
+            let id_before = platform::entry_info(&ws.root).ok().and_then(|e| e.file_id);
             let attached = ws.attach().is_ok();
+            let id_after = attached
+                .then(|| platform::entry_info(&ws.root).ok().and_then(|e| e.file_id))
+                .flatten();
+            let verified_root_id = if id_before.is_some() && id_before == id_after {
+                id_after
+            } else {
+                None
+            };
+            *ws.root_id.lock().unwrap() = verified_root_id;
             let scan = || -> Result<&'static str> {
                 ws.shell_fallback_dirs.lock().unwrap().clear();
+                ws.git_dirs.lock().unwrap().clear();
                 anyhow::ensure!(attached, "watcher unavailable");
+                anyhow::ensure!(
+                    verified_root_id.is_some(),
+                    "workspace root identity changed or unavailable during attach"
+                );
                 ws.watch_failed.store(false, Ordering::Relaxed);
                 if !ws.root.join(".git").exists() {
                     for parent in ws.root.ancestors().skip(1) {
@@ -621,6 +711,10 @@ impl WorkspaceIndex {
                 anyhow::ensure!(
                     !ws.watch_failed.load(Ordering::Relaxed),
                     "ignore file watcher unavailable"
+                );
+                anyhow::ensure!(
+                    platform::entry_info(&ws.root).ok().and_then(|e| e.file_id) == verified_root_id,
+                    "workspace root changed during scan"
                 );
                 let mut tree = ws.tree.lock().unwrap();
                 let removed: Vec<_> = tree
@@ -650,7 +744,7 @@ impl WorkspaceIndex {
         check_cancel(&self.stopped)?;
         let top = dir.path == self.root;
         let listing = dir.path.clone();
-        let (rules, entries, custom) =
+        let (rules, entries, custom, has_git) =
             match dir.entries(source, true, |p| self.watch_rule(&git_exclude(p))) {
                 Ok(e) => e,
                 Err(e) if top => return Err(e.into()),
@@ -659,67 +753,297 @@ impl WorkspaceIndex {
                     return Ok(());
                 }
             };
+        if has_git {
+            self.git_dirs.lock().unwrap().insert(listing.clone());
+        }
         if custom {
             self.shell_fallback_dirs.lock().unwrap().insert(listing);
         }
-        entries
-            .into_par_iter()
-            .try_for_each(|(path, info)| -> Result<()> {
-                check_cancel(&self.stopped)?;
+        if entries.is_empty() {
+            return Ok(());
+        }
+        let mut subdirs = Vec::new();
+        let mut changed = Vec::new();
+        {
+            let mut tree = self.tree.lock().unwrap();
+            for (path, info) in entries {
                 let key = order_key(&path);
-                let unchanged = {
-                    let mut tree = self.tree.lock().unwrap();
-                    let old = tree
-                        .paths
-                        .get(&key)
-                        .copied()
-                        .and_then(|id| tree.records.get_mut(&id));
-                    old.is_some_and(|r| {
+                let unchanged = tree
+                    .paths
+                    .get(&key)
+                    .copied()
+                    .and_then(|id| tree.records.get_mut(&id))
+                    .is_some_and(|r| {
                         let same = r.entry.stamp == Some((&info).into())
                             && r.entry.dir == info.traversable()
                             && r.entry.file == info.searchable()
+                            && r.entry.is_hidden == info.is_hidden
                             && *r.entry.path == *path;
                         r.seen = same;
                         same
-                    })
-                };
-                if !unchanged {
-                    let content = info
-                        .searchable()
-                        .then(|| document(&path, info.logical_size));
-                    self.tree.lock().unwrap().put(
-                        key,
-                        SearchEntry::new(path.clone(), &info, true),
-                        content,
-                    );
-                }
+                    });
                 if info.traversable() {
-                    self.build_dir(
-                        source,
-                        Directory {
-                            path,
-                            inherited: rules.clone(),
-                        },
-                    )?;
+                    subdirs.push(path.clone());
                 }
-                Ok(())
-            })
+                if !unchanged {
+                    changed.push((key, path, info));
+                }
+            }
+        }
+        if !changed.is_empty() {
+            // Chunk very large flat directories to bound peak in-flight memory and keep
+            // cancellation responsive while still eliminating per-file mutex thrashing.
+            const INDEX_BATCH: usize = 64;
+            let mut rest = changed;
+            while !rest.is_empty() {
+                check_cancel(&self.stopped)?;
+                let split = rest.len().saturating_sub(INDEX_BATCH);
+                let batch = rest.split_off(split);
+                let prepared: Vec<_> = batch
+                    .into_par_iter()
+                    .map(|(key, path, info)| -> Result<_> {
+                        check_cancel(&self.stopped)?;
+                        let content = info
+                            .searchable()
+                            .then(|| document(&path, info.logical_size));
+                        let entry = SearchEntry::new(path, &info, true);
+                        Ok((key, entry, content))
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+                let mut tree = self.tree.lock().unwrap();
+                for (key, entry, content) in prepared {
+                    tree.put(key, entry, content);
+                }
+            }
+        }
+        subdirs.into_par_iter().try_for_each(|path| -> Result<()> {
+            self.build_dir(
+                source,
+                Directory {
+                    path,
+                    inherited: rules.clone(),
+                },
+            )
+        })
     }
 
-    // Returns true if a directory change also requires comparing the subtree.
-    fn refresh(&self, tree: &mut Tree, raw: &Path) -> bool {
+    fn scan_dir_cancellable(
+        dir_path: &Path,
+        cancel: &AtomicBool,
+    ) -> Result<Option<Vec<DirEntryInfo>>> {
+        check_cancel(cancel)?;
+        #[cfg(unix)]
+        {
+            let Ok(mut reader) = platform::UnixDirReader::open_full(dir_path) else {
+                return Ok(None);
+            };
+            let mut infos = Vec::new();
+            loop {
+                check_cancel(cancel)?;
+                match reader.next_entry() {
+                    Ok(Some(info)) => infos.push(info),
+                    Ok(None) => return Ok(Some(infos)),
+                    Err(_) => return Ok(None),
+                }
+            }
+        }
+        #[cfg(windows)]
+        {
+            let Ok(handle) = platform::open_dir_root(dir_path) else {
+                return Ok(None);
+            };
+            let volume = platform::volume_serial(dir_path);
+            let mut infos = Vec::new();
+            match platform::scan_dir_handle_streaming(&handle, true, |raw| {
+                check_cancel(cancel)?;
+                infos.push(raw.to_dir_entry_info(volume));
+                Ok(())
+            }) {
+                Ok(()) => Ok(Some(infos)),
+                Err(e) if cancel.load(Ordering::Relaxed) => Err(e),
+                Err(_) => Ok(None),
+            }
+        }
+    }
+
+    // Incrementally sync a single existing directory's immediate children without
+    // invalidating the entire workspace. Returns Ok(true) whenever ignore rules,
+    // repository boundaries, or subdirectory topology/identity/membership changed
+    // and a full reconcile is required. Disk reads run outside `self.tree` and check `cancel`.
+    fn refresh_dir(&self, dir_path: &Path, cancel: &AtomicBool) -> Result<bool> {
+        check_cancel(cancel)?;
+        let Some(inherited) = Rules::before(&self.root, dir_path) else {
+            return Ok(true);
+        };
+        let Some(infos) = Self::scan_dir_cancellable(dir_path, cancel)? else {
+            return Ok(true);
+        };
+        check_cancel(cancel)?;
+        let has_custom = infos
+            .iter()
+            .any(|e| matches!(e.name.to_str(), Some(".ignore" | ".rgignore" | ".fdignore")));
+        if has_custom != self.shell_fallback_dirs.lock().unwrap().contains(dir_path) {
+            return Ok(true);
+        }
+        let has_git = infos.iter().any(|e| e.name == ".git");
+        let had_git = self.git_dirs.lock().unwrap().contains(dir_path);
+        if has_git != had_git || (dir_path != self.root && has_git) {
+            // Repository boundary changes or nested repositories alter ignore inheritance.
+            return Ok(true);
+        }
+        let has_gitignore = infos
+            .iter()
+            .any(|e| e.name == ".gitignore" && e.searchable());
+        let gitignore_key = order_key(&dir_path.join(".gitignore"));
+
+        let rules = inherited.enter(dir_path, has_git, has_gitignore);
+        let mut current: HashMap<PathKey, (PathBuf, DirEntryInfo)> = HashMap::new();
+        for info in infos {
+            if info.name == ".git" {
+                continue;
+            }
+            let child = dir_path.join(&info.name);
+            if rules.ignored(&child, info.traversable()) {
+                continue;
+            }
+            current.insert(order_key(&child), (child, info));
+        }
+
+        let mut changed_leaves: Vec<(PathKey, PathBuf, DirEntryInfo)> = Vec::new();
+        {
+            let mut tree = self.tree.lock().unwrap();
+            let prev_gitignore_stamp = tree
+                .paths
+                .get(&gitignore_key)
+                .and_then(|id| tree.records.get(id))
+                .and_then(|r| r.entry.stamp);
+            let cur_gitignore_stamp = current
+                .get(&gitignore_key)
+                .filter(|(_, info)| info.searchable())
+                .map(|(_, info)| Stamp::from(info));
+            match (cur_gitignore_stamp, prev_gitignore_stamp) {
+                (Some(cur), Some(prev)) if prev == cur => {}
+                (None, None) if !has_gitignore => {}
+                _ => return Ok(true),
+            }
+
+            let child_depth = dir_path.components().count() + 1;
+            let base = path_key(dir_path);
+            let existing: Vec<(PathKey, bool)> = tree
+                .paths
+                .range((child_depth, base.clone())..)
+                .take_while(|((d, p), _)| *d == child_depth && p.starts_with(&base))
+                .map(|(k, id)| (k.clone(), tree.records[id].entry.dir))
+                .collect();
+
+            // Fail-safe: any removed, added, replaced, case-renamed, or modified subdirectory
+            // requires a full reconcile so its subtree never retains stale paths or entries.
+            for (k, was_dir) in &existing {
+                if *was_dir && !current.get(k).is_some_and(|(_, i)| i.traversable()) {
+                    return Ok(true);
+                }
+            }
+            for (k, (child, info)) in &current {
+                if !info.traversable() {
+                    continue;
+                }
+                let unchanged_dir = tree
+                    .paths
+                    .get(k)
+                    .and_then(|id| tree.records.get(id))
+                    .is_some_and(|rec| {
+                        rec.entry.dir
+                            && info.file_id.is_some()
+                            && rec.entry.stamp == Some(Stamp::from(info))
+                            && *rec.entry.path == *child
+                    });
+                if !unchanged_dir {
+                    return Ok(true);
+                }
+            }
+
+            // Apply pure leaf removals and verified same-identity subdirectory hidden updates.
+            for (k, was_dir) in existing {
+                if !was_dir && !current.contains_key(&k) {
+                    tree.remove(&k);
+                }
+            }
+            for (k, (child, info)) in current {
+                if info.traversable() {
+                    if let Some(&id) = tree.paths.get(&k)
+                        && let Some(rec) = tree.records.get_mut(&id)
+                    {
+                        rec.entry.is_hidden = info.is_hidden;
+                    }
+                    continue;
+                }
+                let unchanged = tree
+                    .paths
+                    .get(&k)
+                    .and_then(|id| tree.records.get(id))
+                    .is_some_and(|r| {
+                        r.entry.stamp == Some((&info).into())
+                            && !r.entry.dir
+                            && r.entry.file == info.searchable()
+                            && r.entry.is_hidden == info.is_hidden
+                            && *r.entry.path == *child
+                    });
+                if !unchanged {
+                    changed_leaves.push((k, child, info));
+                }
+            }
+        }
+
+        const REFRESH_BATCH: usize = 8;
+        let mut iter = changed_leaves.into_iter();
+        loop {
+            let mut batch = Vec::with_capacity(REFRESH_BATCH);
+            for (k, child, info) in iter.by_ref().take(REFRESH_BATCH) {
+                check_cancel(cancel)?;
+                let doc = info
+                    .searchable()
+                    .then(|| document(&child, info.logical_size));
+                batch.push((k, SearchEntry::new(child, &info, true), doc));
+            }
+            if batch.is_empty() {
+                break;
+            }
+            let mut tree = self.tree.lock().unwrap();
+            for (k, entry, doc) in batch {
+                tree.put(k, entry, doc);
+            }
+        }
+        Ok(false)
+    }
+
+    // Returns Ok(true) if a directory change also requires comparing the subtree
+    // or reattaching the watcher.
+    fn refresh(&self, raw: &Path, cancel: &AtomicBool) -> Result<bool> {
+        check_cancel(cancel)?;
         let Ok(path) = absolute_node(raw) else {
-            return true;
+            return Ok(true);
         };
         let key = order_key(&path);
         if !key.1.starts_with(path_key(&self.root)) {
-            return false;
+            return Ok(false);
         }
         if path == self.root {
-            return true;
+            let Ok(info) = platform::entry_info(&self.root) else {
+                return Ok(true);
+            };
+            let expected = *self.root_id.lock().unwrap();
+            if !info.traversable() || expected.is_none() || info.file_id != expected {
+                return Ok(true);
+            }
+            return self.refresh_dir(&path, cancel);
         }
         let Ok(info) = platform::entry_info(&path) else {
-            return tree.remove(&key).is_some_and(|e| e.dir);
+            return Ok(self
+                .tree
+                .lock()
+                .unwrap()
+                .remove(&key)
+                .is_some_and(|e| e.dir));
         };
         let parent = path.parent().unwrap();
         let rules = Rules::before(&self.root, parent).map(|r| {
@@ -730,33 +1054,91 @@ impl WorkspaceIndex {
             )
         });
         if rules.is_none_or(|r| r.ignored(&path, info.traversable())) {
-            return tree.remove(&key).is_some_and(|e| e.dir);
+            return Ok(self
+                .tree
+                .lock()
+                .unwrap()
+                .remove(&key)
+                .is_some_and(|e| e.dir));
         }
-        let subtree = info.traversable()
-            || (parent != self.root && !tree.paths.contains_key(&order_key(parent)))
-            || tree
-                .paths
-                .get(&key)
-                .is_some_and(|id| tree.records[id].entry.dir);
+        if info.traversable() {
+            {
+                let mut tree = self.tree.lock().unwrap();
+                let same_dir = tree
+                    .paths
+                    .get(&key)
+                    .copied()
+                    .and_then(|id| tree.records.get_mut(&id))
+                    .is_some_and(|rec| {
+                        if rec.entry.dir
+                            && info.file_id.is_some()
+                            && rec.entry.stamp.and_then(|s| s.id) == info.file_id
+                            && *rec.entry.path == *path
+                        {
+                            rec.entry.is_hidden = info.is_hidden;
+                            rec.entry.stamp = Some((&info).into());
+                            true
+                        } else {
+                            false
+                        }
+                    });
+                if !same_dir {
+                    return Ok(true);
+                }
+            }
+            return self.refresh_dir(&path, cancel);
+        }
+        check_cancel(cancel)?;
         let doc = info
             .searchable()
             .then(|| document(&path, info.logical_size));
+        let mut tree = self.tree.lock().unwrap();
+        let was_dir = tree
+            .paths
+            .get(&key)
+            .is_some_and(|id| tree.records[id].entry.dir);
+        let subtree =
+            (parent != self.root && !tree.paths.contains_key(&order_key(parent))) || was_dir;
         tree.put(key, SearchEntry::new(path, &info, true), doc);
-        subtree
+        Ok(subtree)
     }
 
-    fn ready(self: &Arc<Self>, state: &mut State, cancel: &AtomicBool) -> Result<bool> {
-        if self.stopped.load(Ordering::Relaxed) {
-            return Ok(false);
-        }
-        if state.phase != Phase::Ready {
-            if state.retry_at.is_some_and(|t| Instant::now() >= t) {
-                state.retry_at = None;
-                self.start();
+    fn ready_guard<'a>(
+        self: &'a Arc<Self>,
+        cancel: &AtomicBool,
+        wait_if_refreshing: bool,
+    ) -> Result<Option<std::sync::MutexGuard<'a, State>>> {
+        struct RefreshGuard<'b>(&'b WorkspaceIndex);
+        impl Drop for RefreshGuard<'_> {
+            fn drop(&mut self) {
+                self.0.state.lock().unwrap().refreshing = false;
+                self.0.state_cv.notify_all();
             }
-            return Ok(false);
         }
+        let mut state = self.state.lock().unwrap();
         loop {
+            if self.stopped.load(Ordering::Relaxed) {
+                return Ok(None);
+            }
+            if state.phase != Phase::Ready {
+                if state.retry_at.is_some_and(|t| Instant::now() >= t) {
+                    state.retry_at = None;
+                    self.start();
+                }
+                return Ok(None);
+            }
+            if state.refreshing {
+                if !wait_if_refreshing {
+                    return Ok(None);
+                }
+                check_cancel(cancel)?;
+                let (next, _) = self
+                    .state_cv
+                    .wait_timeout(state, Duration::from_millis(10))
+                    .unwrap();
+                state = next;
+                continue;
+            }
             check_cancel(cancel)?;
             let dirty = std::mem::take(&mut *self.dirty.lock().unwrap());
             if dirty.reconcile {
@@ -764,11 +1146,16 @@ impl WorkspaceIndex {
                 self.dirty.lock().unwrap().paths.extend(dirty.paths);
                 state.phase = Phase::Reconciling;
                 self.start();
-                return Ok(false);
+                return Ok(None);
             }
             if dirty.paths.is_empty() {
-                return Ok(true);
+                return Ok(Some(state));
             }
+            // Drop `self.state` while running disk I/O so concurrent queries never block on
+            // the state mutex and waiting callers can honor their own cancellation tokens.
+            state.refreshing = true;
+            drop(state);
+            let _refresh_guard = RefreshGuard(self);
             let mut paths = dirty.paths.into_iter();
             while let Some(path) = paths.next() {
                 if cancel.load(Ordering::Relaxed) {
@@ -778,15 +1165,28 @@ impl WorkspaceIndex {
                         .paths
                         .extend(std::iter::once(path).chain(paths));
                     anyhow::bail!("Operation aborted");
-                } else if self.refresh(&mut self.tree.lock().unwrap(), &path) {
-                    self.dirty.lock().unwrap().reconcile = true;
+                }
+                match self.refresh(&path, cancel) {
+                    Ok(true) => self.dirty.lock().unwrap().reconcile = true,
+                    Ok(false) => {}
+                    Err(err) => {
+                        self.dirty
+                            .lock()
+                            .unwrap()
+                            .paths
+                            .extend(std::iter::once(path).chain(paths));
+                        return Err(err);
+                    }
                 }
             }
+            drop(_refresh_guard);
+            state = self.state.lock().unwrap();
         }
     }
 
     fn retire(&self) {
         self.stopped.store(true, Ordering::Relaxed);
+        self.state_cv.notify_all();
         self.watcher.lock().unwrap().take();
     }
 }
@@ -838,6 +1238,8 @@ impl WorkspaceManager {
             }
             let ws = Arc::new(WorkspaceIndex {
                 shell_fallback_dirs: Default::default(),
+                git_dirs: Default::default(),
+                root_id: Default::default(),
                 root,
                 allow_volume,
                 dirty: Default::default(),
@@ -845,7 +1247,9 @@ impl WorkspaceManager {
                     phase: Phase::Warming,
                     backend: platform::DIRECTORY_BACKEND,
                     retry_at: None,
+                    refreshing: false,
                 }),
+                state_cv: Condvar::new(),
                 tree: Mutex::new(Tree {
                     grams: TrigramIndex::sharing(self.trigram_bytes.clone()),
                     ..Default::default()
@@ -883,28 +1287,25 @@ impl WorkspaceManager {
             false
         };
         let ws = self.workspace(search, allow_volume);
-        {
-            let mut state = ws.state.lock().unwrap();
-            if ws.ready(&mut state, cancel)? {
-                anyhow::ensure!(
-                    !strict_shell
-                        || !ws
-                            .shell_fallback_dirs
-                            .lock()
-                            .unwrap()
-                            .iter()
-                            .any(|p| p.starts_with(search) || search.starts_with(p)),
-                    "Workspace requires shell traversal"
-                );
-                return Ok((
-                    ws.tree
+        if let Some(state) = ws.ready_guard(cancel, true)? {
+            anyhow::ensure!(
+                !strict_shell
+                    || !ws
+                        .shell_fallback_dirs
                         .lock()
                         .unwrap()
-                        .select(search, plan, limit, &filter, cancel)?,
-                    true,
-                    state.backend,
-                ));
-            }
+                        .iter()
+                        .any(|p| p.starts_with(search) || search.starts_with(p)),
+                "Workspace requires shell traversal"
+            );
+            return Ok((
+                ws.tree
+                    .lock()
+                    .unwrap()
+                    .select(search, plan, limit, false, &filter, cancel)?,
+                true,
+                state.backend,
+            ));
         }
         // Process parallel batches in breadth-first, name-sorted order. This
         // gives the same first N entries as the warm depth/path B-tree.
@@ -948,7 +1349,7 @@ impl WorkspaceManager {
                     .install(|| batch.into_par_iter().map(read).collect())
             };
             for (top, result) in dirs {
-                let (rules, mut entries, custom) = match result {
+                let (rules, mut entries, custom, _) = match result {
                     Ok(entries) => entries,
                     Err(e) if top || strict_shell => return Err(e.into()),
                     Err(_) => continue,
@@ -983,12 +1384,57 @@ impl WorkspaceManager {
         ))
     }
 
+    /// Return trigram-pruned candidates if the workspace is already warm; otherwise
+    /// kick off background indexing and return `None` so callers can use fused streaming scans.
+    #[allow(clippy::too_many_arguments)]
+    pub fn warm_candidates_or_start(
+        &self,
+        search: &Path,
+        original: &Path,
+        plan: Option<&QueryPlan>,
+        limit: usize,
+        skip_hidden: bool,
+        filter: impl Fn(&SearchEntry) -> bool,
+        strict_shell: bool,
+        cancel: &AtomicBool,
+    ) -> Result<Option<(Vec<SearchEntry>, &'static str)>> {
+        #[cfg(windows)]
+        let allow_volume = super::ntfs_mft::same_route(original, search);
+        #[cfg(not(windows))]
+        let allow_volume = {
+            let _ = original;
+            false
+        };
+        let ws = self.workspace(search, allow_volume);
+        let Some(state) = ws.ready_guard(cancel, false)? else {
+            return Ok(None);
+        };
+        anyhow::ensure!(
+            !strict_shell
+                || !ws
+                    .shell_fallback_dirs
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|p| p.starts_with(search) || search.starts_with(p)),
+            "Workspace requires shell traversal"
+        );
+        let entries =
+            ws.tree
+                .lock()
+                .unwrap()
+                .select(search, plan, limit, skip_hidden, &filter, cancel)?;
+        Ok(Some((entries, state.backend)))
+    }
+
     /// Opportunistically query an already-warm workspace without starting new background indexing.
+    #[allow(clippy::too_many_arguments)]
     pub fn warm_candidates(
         &self,
         search: &Path,
         plan: Option<&QueryPlan>,
         limit: usize,
+        skip_hidden: bool,
         filter: impl Fn(&SearchEntry) -> bool,
         strict_shell: bool,
         cancel: &AtomicBool,
@@ -1004,10 +1450,9 @@ impl WorkspaceManager {
         let Some(ws) = ws else {
             return Ok(None);
         };
-        let mut state = ws.state.lock().unwrap();
-        if !ws.ready(&mut state, cancel)? {
+        let Some(state) = ws.ready_guard(cancel, false)? else {
             return Ok(None);
-        }
+        };
         if strict_shell
             && ws
                 .shell_fallback_dirs
@@ -1018,11 +1463,11 @@ impl WorkspaceManager {
         {
             return Ok(None);
         }
-        let entries = ws
-            .tree
-            .lock()
-            .unwrap()
-            .select(search, plan, limit, &filter, cancel)?;
+        let entries =
+            ws.tree
+                .lock()
+                .unwrap()
+                .select(search, plan, limit, skip_hidden, &filter, cancel)?;
         Ok(Some((entries, state.backend)))
     }
 
@@ -1048,18 +1493,48 @@ impl WorkspaceManager {
                 continue;
             }
             updated = true;
-            let mut state = ws.state.lock().unwrap();
             if rules_changed(&path) {
                 ws.dirty.lock().unwrap().reconcile = true;
-                ws.ready(&mut state, cancel)?;
+                let _ = ws.ready_guard(cancel, true)?;
             } else {
-                if ws.refresh(&mut ws.tree.lock().unwrap(), &path) {
-                    ws.dirty.lock().unwrap().reconcile = true;
+                struct RefreshGuard<'b>(&'b WorkspaceIndex);
+                impl Drop for RefreshGuard<'_> {
+                    fn drop(&mut self) {
+                        self.0.state.lock().unwrap().refreshing = false;
+                        self.0.state_cv.notify_all();
+                    }
                 }
-                // A builder may have read the previous contents just before
-                // this write. Replay the path before publishing its result.
-                if state.phase != Phase::Ready {
-                    ws.dirty.lock().unwrap().push(path.clone());
+                let mut state = ws.state.lock().unwrap();
+                while state.refreshing {
+                    check_cancel(cancel)?;
+                    let (next, _) = ws
+                        .state_cv
+                        .wait_timeout(state, Duration::from_millis(10))
+                        .unwrap();
+                    state = next;
+                }
+                let was_ready = state.phase == Phase::Ready;
+                state.refreshing = true;
+                drop(state);
+                let _refresh_guard = RefreshGuard(&ws);
+                let res = ws.refresh(&path, cancel);
+                drop(_refresh_guard);
+                match res {
+                    Ok(true) => {
+                        ws.dirty.lock().unwrap().reconcile = true;
+                        let _ = ws.ready_guard(cancel, true)?;
+                    }
+                    Ok(false) => {
+                        // A builder may have read the previous contents just before
+                        // this write. Replay the path before publishing its result.
+                        if !was_ready || ws.state.lock().unwrap().phase != Phase::Ready {
+                            ws.dirty.lock().unwrap().push(path.clone());
+                        }
+                    }
+                    Err(err) => {
+                        ws.dirty.lock().unwrap().push(path);
+                        return Err(err);
+                    }
                 }
             }
         }
@@ -1072,9 +1547,8 @@ impl WorkspaceManager {
                 ws.dirty.lock().unwrap().push(path.to_owned());
                 if !ws.refresh_scheduled.swap(true, Ordering::Relaxed) {
                     self.background.spawn(move || {
-                        let mut state = ws.state.lock().unwrap();
                         ws.refresh_scheduled.store(false, Ordering::Relaxed);
-                        let _ = ws.ready(&mut state, &ws.stopped);
+                        let _ = ws.ready_guard(&ws.stopped, false);
                     });
                 }
             }
@@ -1178,6 +1652,153 @@ mod tests {
         );
     }
 
+    #[test]
+    fn directory_events_refresh_leaves_without_full_reconcile() {
+        let t = Temp::new();
+        t.write(".git/info/exclude", "");
+        let a = t.write("src/a.ts", "alpha_token");
+        t.write("src/b.ts", "beta_token");
+        let m = WorkspaceManager::new().unwrap();
+        eventually(|| find(&m, &t.0, "*")["indexed"] == true);
+        let ws = m.active().into_iter().next().unwrap();
+
+        // Simulate a delayed directory-level event (as emitted by macOS FSEvents or
+        // Windows ReadDirectoryChangesW) after a leaf file edit.
+        fs::write(&a, "gamma_token_updated").unwrap();
+        let src_dir = t.0.join("src");
+        ws.dirty.lock().unwrap().push(src_dir.clone());
+        {
+            let guard = ws.ready_guard(&RUN, true).unwrap();
+            assert!(
+                guard.is_some(),
+                "directory leaf update must stay Ready without full reconcile"
+            );
+            assert!(guard.unwrap().phase == Phase::Ready);
+        }
+        assert_eq!(grep(&m, &src_dir, "gamma_token_updated")["indexed"], true);
+        assert_eq!(grep(&m, &src_dir, "gamma_token_updated")["total_lines"], 1);
+        assert_eq!(grep(&m, &src_dir, "alpha_token")["total_lines"], 0);
+
+        // Creating a new subdirectory must still trigger a fail-safe reconcile.
+        t.write("src/nested/c.ts", "delta_nested_token");
+        ws.dirty.lock().unwrap().push(src_dir);
+        {
+            let guard = ws.ready_guard(&RUN, true).unwrap();
+            assert!(
+                guard.is_none() || ws.state.lock().unwrap().phase == Phase::Reconciling,
+                "new subdirectory must trigger reconcile"
+            );
+        }
+        eventually(|| {
+            let r = grep(&m, &t.0, "delta_nested_token");
+            r["indexed"] == true && r["total_lines"] == 1
+        });
+    }
+
+    #[test]
+    fn replaced_directories_and_root_trigger_reconcile_and_refresh_honors_cancel() {
+        let outer = Temp::new();
+        let repo = outer.0.join("repo");
+        fs::create_dir_all(repo.join(".git/info")).unwrap();
+        fs::write(repo.join(".git/info/exclude"), "").unwrap();
+        fs::create_dir_all(repo.join("pkg/sub")).unwrap();
+        fs::write(repo.join("pkg/sub/old.txt"), "old_subtree_token").unwrap();
+
+        let m = WorkspaceManager::new().unwrap();
+        eventually(|| find(&m, &repo, "*")["indexed"] == true);
+        let ws = m.active().into_iter().next().unwrap();
+
+        // Replace `pkg` with another directory containing a same-named `sub` child.
+        let replacement = outer.0.join("replacement_pkg");
+        fs::create_dir_all(replacement.join("sub")).unwrap();
+        fs::write(replacement.join("sub/new.txt"), "new_subtree_token").unwrap();
+        let moved_old = outer.0.join("old_pkg");
+        fs::rename(repo.join("pkg"), &moved_old).unwrap();
+        fs::rename(&replacement, repo.join("pkg")).unwrap();
+
+        // Even if only the parent directory event is delivered, differing file_id must reconcile.
+        assert!(
+            ws.refresh(&repo.join("pkg"), &RUN).unwrap(),
+            "replaced subdirectory with same-named child must require reconcile"
+        );
+        assert!(
+            ws.refresh(&repo, &RUN).unwrap(),
+            "parent refresh seeing a replaced child directory must require reconcile"
+        );
+        ws.dirty.lock().unwrap().reconcile = true;
+        eventually(|| {
+            let new_hit = grep(&m, &repo, "new_subtree_token");
+            let old_hit = grep(&m, &repo, "old_subtree_token");
+            new_hit["indexed"] == true && new_hit["total_lines"] == 1 && old_hit["total_lines"] == 0
+        });
+
+        // Cancelling a directory refresh preserves the dirty path for the next caller.
+        let many_dir = repo.join("pkg");
+        for i in 0..16 {
+            fs::write(many_dir.join(format!("extra_{i}.txt")), "cancel_resume_tok").unwrap();
+        }
+        ws.dirty.lock().unwrap().push(many_dir.clone());
+        let canceled = AtomicBool::new(true);
+        assert!(ws.ready_guard(&canceled, true).is_err());
+        assert!(
+            ws.dirty.lock().unwrap().paths.contains(&many_dir),
+            "cancelled refresh must requeue directory for subsequent query"
+        );
+        eventually(|| {
+            let r = grep(&m, &repo, "cancel_resume_tok");
+            r["indexed"] == true && r["total_lines"] == 16
+        });
+
+        // While a refresh is active, non-blocking warm queries return None immediately and
+        // cancelled waiters abort instead of blocking on ws.state.
+        ws.state.lock().unwrap().refreshing = true;
+        let nonblocking = m
+            .warm_candidates_or_start(&repo, &repo, None, 10, false, |_| true, true, &RUN)
+            .unwrap();
+        assert!(nonblocking.is_none());
+        assert!(ws.ready_guard(&canceled, true).is_err());
+        ws.state.lock().unwrap().refreshing = false;
+        ws.state_cv.notify_all();
+
+        // Unrelated folder create/remove events outside ws.root must not force reconcile.
+        let mut dirty = Dirty::default();
+        let external = Mutex::new(HashSet::from([outer.0.join(".gitignore")]));
+        let outside_folder = Event::new(EventKind::Create(notify::event::CreateKind::Folder))
+            .add_path(outer.0.join("unrelated_dir"));
+        dirty.event(Ok(outside_folder), &ws.root, &external);
+        assert!(!dirty.reconcile);
+
+        // Replacing the workspace root itself must fail the root_id check and trigger reconcile.
+        let new_root = outer.0.join("repo_replacement");
+        fs::create_dir_all(new_root.join(".git/info")).unwrap();
+        fs::write(new_root.join(".git/info/exclude"), "").unwrap();
+        fs::write(new_root.join("fresh.txt"), "replaced_root_token").unwrap();
+        let moved_root = outer.0.join("repo_old");
+        // Retire watcher temporarily only if Windows holds a handle on `repo`, or test
+        // `refresh(&ws.root)` directly against a moved-away root_id mismatch.
+        let replaced_on_disk = fs::rename(&repo, &moved_root).is_ok();
+        if replaced_on_disk {
+            fs::rename(&new_root, &repo).unwrap();
+            assert!(
+                ws.refresh(&repo, &RUN).unwrap(),
+                "replaced workspace root must require reconcile and watcher reattach"
+            );
+            assert!(m.notify_write(&repo, &RUN).unwrap());
+            eventually(|| {
+                let r = grep(&m, &repo, "replaced_root_token");
+                r["indexed"] == true && r["total_lines"] == 1
+            });
+        } else {
+            // On Windows, ReadDirectoryChangesW holds an open handle preventing rename of
+            // the watched root while live; simulate root_id divergence directly.
+            *ws.root_id.lock().unwrap() = Some((u64::MAX, u64::MAX));
+            assert!(
+                ws.refresh(&repo, &RUN).unwrap(),
+                "mismatched root_id must require reconcile and watcher reattach"
+            );
+        }
+    }
+
     #[cfg(windows)]
     #[test]
     fn volume_walk_and_index_build_share_ignore_rules_and_keep_virtual_entries() {
@@ -1219,7 +1840,7 @@ mod tests {
         let mut cold = Vec::new();
         let mut todo = vec![start()];
         while let Some(dir) = todo.pop() {
-            let (rules, entries, _) = dir.entries(&source, false, |_| {}).unwrap();
+            let (rules, entries, _, _) = dir.entries(&source, false, |_| {}).unwrap();
             for (path, info) in entries {
                 if info.traversable() {
                     todo.push(Directory {

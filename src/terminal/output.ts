@@ -91,7 +91,11 @@ export class OutputBuffer {
   omittedBytes = 0;
   originalBytes = 0;
 
-  constructor(readonly maxBytes: number) {}
+  readonly maxBytes: number;
+
+  constructor(maxBytes: number) {
+    this.maxBytes = maxBytes;
+  }
 
   append(bytes: Buffer): void {
     let start = 0;
