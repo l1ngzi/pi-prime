@@ -8,7 +8,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test, { type TestContext } from "node:test";
 import { fileURLToPath } from "node:url";
-import { ChecksumError, installNative, parseChecksums, resolveAssetName, sha256Hex } from "../scripts/install-native.mjs";
+import { brotliCompressSync, constants as zlibConstants } from "node:zlib";
+import { ChecksumError, installNative, parseChecksums, ReleaseAssetError, resolveAssetName, sha256Hex } from "../scripts/install-native.mjs";
 import { resolveBinaryPath } from "../src/terminal/runtime.ts";
 
 test("parseChecksums and resolveAssetName map supported platforms cleanly", () => {
@@ -293,3 +294,114 @@ for (const code of ["EPERM", "EBUSY"]) {
 		assert.deepEqual(fs.readdirSync(join(options.rootDir, "bin")).sort(), [".version", binaryName]);
 	});
 }
+
+test("installNative downloads, SHA-256 verifies, and decompresses Brotli release assets while rejecting tampered, corrupt, empty, and oversized payloads", async t => {
+	const root = await mkdtemp(join(tmpdir(), "pi-prime-install-br-"));
+	t.after(() => rm(root, { recursive: true, force: true }));
+	writeFileSync(join(root, "package.json"), JSON.stringify({ name: "pi-prime", version: "0.1.21" }));
+
+	const asset = resolveAssetName("linux", "x64")!;
+	const brAsset = `${asset}.br`;
+	const rawPayload = Buffer.from("#!/bin/sh\n" + "echo brotli-payload\n".repeat(256));
+	const compressedPayload = brotliCompressSync(rawPayload, {
+		params: {
+			[zlibConstants.BROTLI_PARAM_MODE]: zlibConstants.BROTLI_MODE_GENERIC,
+			[zlibConstants.BROTLI_PARAM_QUALITY]: 11,
+			[zlibConstants.BROTLI_PARAM_SIZE_HINT]: rawPayload.length,
+		},
+	});
+	assert.ok(compressedPayload.length < rawPayload.length);
+
+	let servedSums = `${sha256Hex(compressedPayload)}  ${brAsset}\n${sha256Hex(rawPayload)}  ${asset}\n`;
+	let servedBr: Buffer = compressedPayload;
+	const requestedUrls: string[] = [];
+	const seenAcceptEncoding: Array<string | undefined> = [];
+
+	const server = createServer((req, res) => {
+		requestedUrls.push(req.url ?? "");
+		if (req.url === "/SHA256SUMS.txt") { res.writeHead(200).end(servedSums); return; }
+		if (req.url === `/${brAsset}`) {
+			seenAcceptEncoding.push(req.headers["accept-encoding"]);
+			res.writeHead(200, { "content-type": "application/octet-stream" }).end(servedBr);
+			return;
+		}
+		res.writeHead(404).end();
+	});
+	await new Promise<void>(resolve => server.listen(0, "127.0.0.1", () => resolve()));
+	t.after(() => new Promise<void>(resolve => server.close(() => resolve())));
+	const baseUrl = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+
+	// 1. Prefers .br when both .br and raw exist in SHA256SUMS.txt, requests identity transfer, verifies SHA-256, and writes decompressed bytes.
+	const logs: string[] = [];
+	const installed = await installNative({
+		rootDir: root, platform: "linux", arch: "x64",
+		env: { PI_PRIME_RELEASE_BASE_URL: baseUrl },
+		log: (msg: string) => logs.push(msg),
+	});
+	assert.equal(installed.source, "prebuilt");
+	assert.equal(installed.assetName, asset);
+	assert.deepEqual(readFileSync(installed.binaryPath!), rawPayload);
+	assert.deepEqual(requestedUrls, ["/SHA256SUMS.txt", `/${brAsset}`]);
+	assert.deepEqual(seenAcceptEncoding, ["identity"]);
+	assert.ok(logs.some(line => line.includes(brAsset) && line.includes("SHA256 verified")), logs.join("\n"));
+	if (process.platform !== "win32") assert.ok((statSync(installed.binaryPath!).mode & 0o111) !== 0);
+
+	// 2. Tampered non-Brotli payload fails SHA-256 verification BEFORE decompression (throws ChecksumError, never invokes cargo).
+	servedBr = Buffer.from("not-valid-brotli-and-wrong-hash");
+	let cargoCalls = 0;
+	const failNoCargo = () => { cargoCalls++; return { status: 0 } as never; };
+	await assert.rejects(
+		installNative({
+			rootDir: root, platform: "linux", arch: "x64",
+			env: { PI_PRIME_RELEASE_BASE_URL: baseUrl, PI_PRIME_FORCE_INSTALL: "1" },
+			spawnSync: failNoCargo, log: () => {},
+		}),
+		ChecksumError,
+	);
+	assert.equal(cargoCalls, 0);
+
+	// 3. Corrupt Brotli payload with a matching SHA-256 fails loudly with ReleaseAssetError and never falls back to cargo.
+	servedBr = Buffer.from("corrupt-brotli-stream-bytes");
+	servedSums = `${sha256Hex(servedBr)}  ${brAsset}\n`;
+	await assert.rejects(
+		installNative({
+			rootDir: root, platform: "linux", arch: "x64",
+			env: { PI_PRIME_RELEASE_BASE_URL: baseUrl, PI_PRIME_FORCE_INSTALL: "1" },
+			spawnSync: failNoCargo, log: () => {},
+		}),
+		(err: unknown) => err instanceof ReleaseAssetError && /Failed to decompress/.test(err.message),
+	);
+	assert.equal(cargoCalls, 0);
+
+	// 4. Empty decompressed Brotli stream with a matching SHA-256 fails loudly with ReleaseAssetError.
+	servedBr = brotliCompressSync(Buffer.alloc(0));
+	servedSums = `${sha256Hex(servedBr)}  ${brAsset}\n`;
+	await assert.rejects(
+		installNative({
+			rootDir: root, platform: "linux", arch: "x64",
+			env: { PI_PRIME_RELEASE_BASE_URL: baseUrl, PI_PRIME_FORCE_INSTALL: "1" },
+			spawnSync: failNoCargo, log: () => {},
+		}),
+		(err: unknown) => err instanceof ReleaseAssetError && /is empty/.test(err.message),
+	);
+	assert.equal(cargoCalls, 0);
+
+	// 5. Brotli decompression bomb (> 32 MiB output from ~6 KB compressed input) fails loudly without falling back to cargo.
+	const bomb = brotliCompressSync(Buffer.alloc(33 * 1024 * 1024), {
+		params: { [zlibConstants.BROTLI_PARAM_QUALITY]: 1 },
+	});
+	assert.ok(bomb.length < 64 * 1024);
+	servedBr = bomb;
+	servedSums = `${sha256Hex(bomb)}  ${brAsset}\n`;
+	await assert.rejects(
+		installNative({
+			rootDir: root, platform: "linux", arch: "x64",
+			env: { PI_PRIME_RELEASE_BASE_URL: baseUrl, PI_PRIME_FORCE_INSTALL: "1" },
+			spawnSync: failNoCargo, log: () => {},
+		}),
+		(err: unknown) => err instanceof ReleaseAssetError && /exceeds 33554432 bytes/.test(err.message),
+	);
+	assert.equal(cargoCalls, 0);
+	// Existing valid installed binary must still be intact after all rejected forced installs.
+	assert.deepEqual(readFileSync(installed.binaryPath!), rawPayload);
+});

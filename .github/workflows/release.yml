@@ -141,10 +141,39 @@ jobs:
           });
           EOF
 
+      - name: Compress release artifact with Brotli
+        shell: bash
+        env:
+          ASSET: dist/${{ matrix.asset }}
+        run: |
+          node --input-type=module - <<'EOF'
+          import assert from 'node:assert/strict';
+          import { readFileSync, writeFileSync } from 'node:fs';
+          import { brotliCompressSync, brotliDecompressSync, constants } from 'node:zlib';
+
+          const asset = process.env.ASSET;
+          const raw = readFileSync(asset);
+          const compressed = brotliCompressSync(raw, {
+            params: {
+              [constants.BROTLI_PARAM_MODE]: constants.BROTLI_MODE_GENERIC,
+              [constants.BROTLI_PARAM_QUALITY]: 11,
+              [constants.BROTLI_PARAM_SIZE_HINT]: raw.length,
+            },
+          });
+          assert.ok(compressed.length > 0, 'empty brotli output');
+          assert.ok(
+            brotliDecompressSync(compressed, { maxOutputLength: 32 * 1024 * 1024 }).equals(raw),
+            'brotli round-trip verification failed',
+          );
+          writeFileSync(`${asset}.br`, compressed);
+          const saved = ((1 - compressed.length / raw.length) * 100).toFixed(1);
+          console.log(`Compressed ${asset}.br: ${raw.length} -> ${compressed.length} bytes (-${saved}%)`);
+          EOF
+
       - uses: actions/upload-artifact@v4
         with:
-          name: ${{ matrix.asset }}
-          path: dist/${{ matrix.asset }}
+          name: ${{ matrix.asset }}.br
+          path: dist/${{ matrix.asset }}.br
           if-no-files-found: error
 
   publish:
@@ -176,9 +205,9 @@ jobs:
         shell: bash
         run: |
           assets=(
-            pi-prime-terminal-darwin-arm64 pi-prime-terminal-darwin-x64
-            pi-prime-terminal-linux-arm64 pi-prime-terminal-linux-x64
-            pi-prime-terminal-win32-arm64.exe pi-prime-terminal-win32-x64.exe
+            pi-prime-terminal-darwin-arm64.br pi-prime-terminal-darwin-x64.br
+            pi-prime-terminal-linux-arm64.br pi-prime-terminal-linux-x64.br
+            pi-prime-terminal-win32-arm64.exe.br pi-prime-terminal-win32-x64.exe.br
           )
           diff -u <(printf '%s\n' "${assets[@]}") <(find . -maxdepth 1 -mindepth 1 -printf '%f\n' | LC_ALL=C sort)
           for asset in "${assets[@]}"; do test -f "$asset" && test -s "$asset" || exit 1; done
@@ -191,7 +220,7 @@ jobs:
           generate_release_notes: true
           fail_on_unmatched_files: true
           files: |
-            dist/pi-prime-terminal-*
+            dist/pi-prime-terminal-*.br
             dist/SHA256SUMS.txt
             LICENSE
             NOTICE

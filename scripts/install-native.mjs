@@ -3,6 +3,12 @@ import { createHash, randomBytes } from "node:crypto";
 import { chmodSync, copyFileSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { promisify } from "node:util";
+import { brotliDecompress } from "node:zlib";
+
+const brotliDecompressAsync = promisify(brotliDecompress);
+const MAX_CHECKSUMS_BYTES = 64 * 1024;
+const MAX_BINARY_BYTES = 32 * 1024 * 1024;
 
 const SCRIPT_DIR = dirname(fileURLToPath(import.meta.url));
 const DEFAULT_ROOT = resolve(SCRIPT_DIR, "..");
@@ -16,7 +22,7 @@ const ASSETS = {
 	"darwin-x64": "pi-prime-terminal-darwin-x64",
 };
 
-class ReleaseAssetError extends Error {}
+export class ReleaseAssetError extends Error {}
 
 export class ChecksumError extends ReleaseAssetError {
 	constructor(message) {
@@ -85,7 +91,7 @@ function matchesRelease(rootDir, version, spawnImpl) {
 		git("status", "--porcelain", "--untracked-files=all", "--", "src/terminal/native") === "";
 }
 
-async function fetchBuffer(url, limit, timeoutMs, fetchImpl) {
+async function fetchBuffer(url, limit, timeoutMs, fetchImpl, extraHeaders) {
 	let target = new URL(url);
 	const signal = AbortSignal.timeout(timeoutMs);
 	for (let redirects = 0; ; redirects++) {
@@ -94,7 +100,7 @@ async function fetchBuffer(url, limit, timeoutMs, fetchImpl) {
 			throw new ReleaseAssetError(`HTTPS required for non-loopback downloads: ${target}`);
 		}
 		const response = await fetchImpl(target.href, {
-			redirect: "manual", signal, headers: { "User-Agent": "pi-prime-installer" },
+			redirect: "manual", signal, headers: { "User-Agent": "pi-prime-installer", ...extraHeaders },
 		});
 		if ([301, 302, 303, 307, 308].includes(response.status)) {
 			await response.body?.cancel();
@@ -124,13 +130,37 @@ async function fetchBuffer(url, limit, timeoutMs, fetchImpl) {
 }
 
 async function downloadAsset(baseUrl, assetName, fetchImpl) {
-	const sums = await fetchBuffer(`${baseUrl}/SHA256SUMS.txt`, 64 * 1024, 30_000, fetchImpl);
-	const expected = parseChecksums(sums.toString("utf8")).get(assetName);
-	if (!expected) throw new ChecksumError(`SHA256SUMS.txt at ${baseUrl} does not contain an entry for ${assetName}.`);
-	const bytes = await fetchBuffer(`${baseUrl}/${assetName}`, 32 * 1024 * 1024, 60_000, fetchImpl);
-	const actual = sha256Hex(bytes);
-	if (actual !== expected) throw new ChecksumError(`SHA256 mismatch for ${assetName}: expected ${expected}, got ${actual}.`);
-	return bytes;
+	const sums = await fetchBuffer(`${baseUrl}/SHA256SUMS.txt`, MAX_CHECKSUMS_BYTES, 30_000, fetchImpl);
+	const checksums = parseChecksums(sums.toString("utf8"));
+	const compressedName = `${assetName}.br`;
+	const compressed = checksums.has(compressedName);
+	const downloadName = compressed ? compressedName : assetName;
+	const expected = checksums.get(downloadName);
+	if (!expected) throw new ChecksumError(`SHA256SUMS.txt at ${baseUrl} does not contain an entry for ${compressedName} or ${assetName}.`);
+	// Request raw identity transfer for .br assets so intermediaries cannot double-compress or auto-decode before SHA-256 verification.
+	const raw = await fetchBuffer(
+		`${baseUrl}/${downloadName}`,
+		MAX_BINARY_BYTES,
+		60_000,
+		fetchImpl,
+		compressed ? { "Accept-Encoding": "identity" } : undefined,
+	);
+	const actual = sha256Hex(raw);
+	if (actual !== expected) throw new ChecksumError(`SHA256 mismatch for ${downloadName}: expected ${expected}, got ${actual}.`);
+	if (!compressed) return { bytes: raw, downloadName };
+	let bytes;
+	try {
+		bytes = await brotliDecompressAsync(raw, { maxOutputLength: MAX_BINARY_BYTES });
+	} catch (error) {
+		if (error?.code === "ERR_BUFFER_TOO_LARGE") {
+			throw new ReleaseAssetError(`Decompressed ${downloadName} exceeds ${MAX_BINARY_BYTES} bytes.`, { cause: error });
+		}
+		throw new ReleaseAssetError(`Failed to decompress ${downloadName}: ${error instanceof Error ? error.message : String(error)}`, { cause: error });
+	}
+	if (bytes.length === 0) {
+		throw new ReleaseAssetError(`Decompressed ${downloadName} is empty.`);
+	}
+	return { bytes, downloadName };
 }
 
 function buildFromSource(rootDir, binaryName, env, spawnImpl) {
@@ -191,20 +221,20 @@ export async function installNative(options = {}) {
 	const assetName = resolveAssetName(platform, arch);
 	const baseUrl = (mirror || repoBaseUrl(pkg))?.replace(/\/+$/, "");
 	let downloadError;
-	let bytes;
+	let downloaded;
 	if (useRelease && assetName && baseUrl) {
 		try {
-			bytes = await downloadAsset(baseUrl, assetName, options.fetch ?? globalThis.fetch);
+			downloaded = await downloadAsset(baseUrl, assetName, options.fetch ?? globalThis.fetch);
 		} catch (error) {
 			if (error instanceof ReleaseAssetError) throw error;
 			downloadError = error;
 			log(`Prebuilt download failed (${error.message}); building from local Rust sources.`);
 		}
 	}
-	if (bytes) {
-		installExecutable(binaryPath, platform, temp => writeFileSync(temp, bytes));
+	if (downloaded) {
+		installExecutable(binaryPath, platform, temp => writeFileSync(temp, downloaded.bytes));
 		writeFileSync(versionPath, stamp + "\n");
-		log(`Installed prebuilt ${assetName} (SHA256 verified).`);
+		log(`Installed prebuilt ${downloaded.downloadName} (SHA256 verified).`);
 		return { source: "prebuilt", binaryPath, assetName };
 	}
 
