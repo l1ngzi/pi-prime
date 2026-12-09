@@ -405,3 +405,99 @@ test("installNative downloads, SHA-256 verifies, and decompresses Brotli release
 	// Existing valid installed binary must still be intact after all rejected forced installs.
 	assert.deepEqual(readFileSync(installed.binaryPath!), rawPayload);
 });
+
+test("installNative handles Content-Encoding: br mirrors without pre-hash decoding and rejects empty raw assets", async t => {
+	const root = await mkdtemp(join(tmpdir(), "pi-prime-install-ce-"));
+	t.after(() => rm(root, { recursive: true, force: true }));
+	writeFileSync(join(root, "package.json"), JSON.stringify({ name: "pi-prime", version: "0.1.21" }));
+
+	const asset = resolveAssetName("linux", "x64")!;
+	const brAsset = `${asset}.br`;
+	const rawPayload = Buffer.from("#!/bin/sh\necho content-encoding-ok\n");
+	const compressedPayload = brotliCompressSync(rawPayload, {
+		params: { [zlibConstants.BROTLI_PARAM_QUALITY]: 11, [zlibConstants.BROTLI_PARAM_SIZE_HINT]: rawPayload.length },
+	});
+
+	let servedSums = `${sha256Hex(compressedPayload)}  ${brAsset}\n`;
+	let servedBr: Buffer = compressedPayload;
+	let servedRaw: Buffer = Buffer.alloc(0);
+
+	const server = createServer((req, res) => {
+		if (req.url === "/SHA256SUMS.txt") { res.writeHead(200).end(servedSums); return; }
+		if (req.url === `/${brAsset}`) {
+			// Simulate a mirror/CDN that sets Content-Encoding: br on .br artifacts despite Accept-Encoding: identity.
+			res.writeHead(200, { "content-type": "application/octet-stream", "content-encoding": "br" }).end(servedBr);
+			return;
+		}
+		if (req.url === `/${asset}`) {
+			res.writeHead(200, { "content-type": "application/octet-stream" }).end(servedRaw);
+			return;
+		}
+		res.writeHead(404).end();
+	});
+	await new Promise<void>(resolve => server.listen(0, "127.0.0.1", () => resolve()));
+	t.after(() => new Promise<void>(resolve => server.close(() => resolve())));
+	const baseUrl = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+
+	// 1. Default raw node:http transport verifies SHA-256 of the raw .br bytes even when Content-Encoding: br is sent, then decompresses.
+	const installed = await installNative({
+		rootDir: root, platform: "linux", arch: "x64",
+		env: { PI_PRIME_RELEASE_BASE_URL: baseUrl }, log: () => {},
+	});
+	assert.equal(installed.source, "prebuilt");
+	assert.deepEqual(readFileSync(installed.binaryPath!), rawPayload);
+
+	// 2. Corrupt .br served with Content-Encoding: br fails SHA-256 / decompression loudly without falling back to cargo.
+	servedBr = Buffer.from("corrupt-bytes-not-brotli");
+	servedSums = `${sha256Hex(servedBr)}  ${brAsset}\n`;
+	let cargoCalls = 0;
+	const failNoCargo = () => { cargoCalls++; return { status: 0 } as never; };
+	await assert.rejects(
+		installNative({
+			rootDir: root, platform: "linux", arch: "x64",
+			env: { PI_PRIME_RELEASE_BASE_URL: baseUrl, PI_PRIME_FORCE_INSTALL: "1" },
+			spawnSync: failNoCargo, log: () => {},
+		}),
+		(err: unknown) => err instanceof ReleaseAssetError && /Failed to decompress/.test(err.message),
+	);
+	assert.equal(cargoCalls, 0);
+
+	// 3. Custom fetch (or proxied global fetch) rejects Content-Encoding: br BEFORE consuming response.body so untrusted bytes never enter fetch's decoder.
+	let bodyConsumed = false;
+	let bodyCancelled = false;
+	await assert.rejects(
+		installNative({
+			rootDir: root, platform: "linux", arch: "x64",
+			env: { PI_PRIME_RELEASE_BASE_URL: "https://mirror.example", PI_PRIME_FORCE_INSTALL: "1" },
+			fetch(url: string) {
+				if (url.endsWith("/SHA256SUMS.txt")) return new Response(`${sha256Hex(compressedPayload)}  ${brAsset}\n`);
+				return new Response(new ReadableStream({
+					pull(controller) { bodyConsumed = true; controller.enqueue(compressedPayload); controller.close(); },
+					cancel() { bodyCancelled = true; },
+				}, { highWaterMark: 0 }), { status: 200, headers: { "content-encoding": "br" } });
+			},
+			spawnSync: failNoCargo, log: () => {},
+		}),
+		(err: unknown) => err instanceof ReleaseAssetError && /Unexpected Content-Encoding/.test(err.message),
+	);
+	assert.equal(bodyConsumed, false, "fetch transport must reject Content-Encoding before reading or decoding body");
+	assert.equal(bodyCancelled, true, "fetch transport must cancel rejected response body");
+	assert.equal(cargoCalls, 0);
+
+	// 4. Raw (uncompressed) empty asset with matching SHA-256 fails loudly and never installs a 0-byte binary or .version stamp.
+	const emptyRoot = await mkdtemp(join(tmpdir(), "pi-prime-install-empty-"));
+	t.after(() => rm(emptyRoot, { recursive: true, force: true }));
+	writeFileSync(join(emptyRoot, "package.json"), JSON.stringify({ name: "pi-prime", version: "0.1.21" }));
+	servedRaw = Buffer.alloc(0);
+	servedSums = `${sha256Hex(servedRaw)}  ${asset}\n`;
+	await assert.rejects(
+		installNative({
+			rootDir: emptyRoot, platform: "linux", arch: "x64",
+			env: { PI_PRIME_RELEASE_BASE_URL: baseUrl },
+			spawnSync: failNoCargo, log: () => {},
+		}),
+		(err: unknown) => err instanceof ReleaseAssetError && /is empty/.test(err.message),
+	);
+	assert.equal(cargoCalls, 0);
+	assert.equal(existsSync(join(emptyRoot, "bin")), false);
+});

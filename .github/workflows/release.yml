@@ -153,6 +153,7 @@ jobs:
 
           const asset = process.env.ASSET;
           const raw = readFileSync(asset);
+          assert.ok(raw.length > 0, `empty source binary: ${asset}`);
           const compressed = brotliCompressSync(raw, {
             params: {
               [constants.BROTLI_PARAM_MODE]: constants.BROTLI_MODE_GENERIC,
@@ -211,6 +212,16 @@ jobs:
           )
           diff -u <(printf '%s\n' "${assets[@]}") <(find . -maxdepth 1 -mindepth 1 -printf '%f\n' | LC_ALL=C sort)
           for asset in "${assets[@]}"; do test -f "$asset" && test -s "$asset" || exit 1; done
+          node --input-type=module - "${assets[@]}" <<'EOF'
+          import assert from 'node:assert/strict';
+          import { readFileSync } from 'node:fs';
+          import { brotliDecompressSync } from 'node:zlib';
+
+          for (const asset of process.argv.slice(2)) {
+            const out = brotliDecompressSync(readFileSync(asset), { maxOutputLength: 32 * 1024 * 1024 });
+            assert.ok(out.length > 0, `decompressed asset is empty: ${asset}`);
+          }
+          EOF
           sha256sum "${assets[@]}" > SHA256SUMS.txt
           sha256sum --check SHA256SUMS.txt
 

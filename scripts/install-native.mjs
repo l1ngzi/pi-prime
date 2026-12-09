@@ -1,6 +1,8 @@
 import { spawnSync } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
 import { chmodSync, copyFileSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import http from "node:http";
+import https from "node:https";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
@@ -91,16 +93,102 @@ function matchesRelease(rootDir, version, spawnImpl) {
 		git("status", "--porcelain", "--untracked-files=all", "--", "src/terminal/native") === "";
 }
 
-async function fetchBuffer(url, limit, timeoutMs, fetchImpl, extraHeaders) {
+function isLoopbackHost(hostname) {
+	return hostname === "localhost" || hostname === "[::1]" || /^127(?:\.\d+){3}$/.test(hostname);
+}
+
+function validateDownloadUrl(target) {
+	if (target.protocol !== "https:" && !(target.protocol === "http:" && isLoopbackHost(target.hostname))) {
+		throw new ReleaseAssetError(`HTTPS required for non-loopback downloads: ${target}`);
+	}
+}
+
+/** Raw node:http/https download that never auto-decodes Content-Encoding before SHA-256 verification. */
+async function rawHttpFetchBuffer(url, limit, timeoutMs, extraHeaders) {
 	let target = new URL(url);
 	const signal = AbortSignal.timeout(timeoutMs);
 	for (let redirects = 0; ; redirects++) {
-		const loopback = target.hostname === "localhost" || target.hostname === "[::1]" || /^127(?:\.\d+){3}$/.test(target.hostname);
-		if (target.protocol !== "https:" && !(target.protocol === "http:" && loopback)) {
-			throw new ReleaseAssetError(`HTTPS required for non-loopback downloads: ${target}`);
+		validateDownloadUrl(target);
+		const client = target.protocol === "https:" ? https : http;
+		const outcome = await new Promise((resolveReq, rejectReq) => {
+			const req = client.get(target, {
+				signal,
+				headers: { "User-Agent": "pi-prime-installer", ...extraHeaders },
+			}, res => {
+				const status = res.statusCode ?? 0;
+				if ([301, 302, 303, 307, 308].includes(status)) {
+					res.resume();
+					const location = res.headers.location;
+					if (!location || redirects >= 5) {
+						rejectReq(new ReleaseAssetError(`Missing redirect location or too many redirects at ${target}`));
+						return;
+					}
+					resolveReq({ redirect: new URL(location, target) });
+					return;
+				}
+				if (status < 200 || status >= 300) {
+					res.resume();
+					rejectReq(new Error(`HTTP ${status} ${res.statusMessage ?? ""} for ${target}`.trim()));
+					return;
+				}
+				const tooLarge = () => new ReleaseAssetError(`Download exceeds ${limit} bytes: ${target}`);
+				if (Number(res.headers["content-length"]) > limit) {
+					res.destroy();
+					rejectReq(tooLarge());
+					return;
+				}
+				const chunks = [];
+				let size = 0;
+				let settled = false;
+				const finish = (err, buf) => {
+					if (settled) return;
+					settled = true;
+					if (err) rejectReq(err);
+					else resolveReq({ buffer: buf });
+				};
+				res.on("data", chunk => {
+					size += chunk.byteLength;
+					if (size > limit) {
+						res.destroy();
+						finish(tooLarge());
+						return;
+					}
+					chunks.push(chunk);
+				});
+				res.on("end", () => {
+					if (!res.complete) {
+						finish(new Error(`Download interrupted before completion: ${target}`));
+						return;
+					}
+					finish(null, Buffer.concat(chunks, size));
+				});
+				res.on("error", err => finish(err));
+				res.on("close", () => {
+					if (!settled && !res.complete) {
+						finish(new Error(`Download interrupted before completion: ${target}`));
+					}
+				});
+			});
+			req.on("error", err => rejectReq(err));
+		});
+		if (outcome.redirect) {
+			target = outcome.redirect;
+			continue;
 		}
+		return outcome.buffer;
+	}
+}
+
+async function fetchBuffer(url, limit, timeoutMs, fetchImpl, options = {}) {
+	if (!fetchImpl) {
+		return rawHttpFetchBuffer(url, limit, timeoutMs, options.extraHeaders);
+	}
+	let target = new URL(url);
+	const signal = AbortSignal.timeout(timeoutMs);
+	for (let redirects = 0; ; redirects++) {
+		validateDownloadUrl(target);
 		const response = await fetchImpl(target.href, {
-			redirect: "manual", signal, headers: { "User-Agent": "pi-prime-installer", ...extraHeaders },
+			redirect: "manual", signal, headers: { "User-Agent": "pi-prime-installer", ...options.extraHeaders },
 		});
 		if ([301, 302, 303, 307, 308].includes(response.status)) {
 			await response.body?.cancel();
@@ -112,6 +200,13 @@ async function fetchBuffer(url, limit, timeoutMs, fetchImpl, extraHeaders) {
 		if (!response.ok) {
 			await response.body?.cancel();
 			throw new Error(`HTTP ${response.status} ${response.statusText} for ${target}`);
+		}
+		if (options.rejectEncoded) {
+			const encoding = response.headers.get("content-encoding")?.trim().toLowerCase();
+			if (encoding && encoding !== "identity") {
+				await response.body?.cancel();
+				throw new ReleaseAssetError(`Unexpected Content-Encoding "${encoding}" for ${target}; raw identity transfer is required before SHA-256 verification.`);
+			}
 		}
 		const tooLarge = () => new ReleaseAssetError(`Download exceeds ${limit} bytes: ${target}`);
 		if (Number(response.headers.get("content-length")) > limit) {
@@ -143,10 +238,13 @@ async function downloadAsset(baseUrl, assetName, fetchImpl) {
 		MAX_BINARY_BYTES,
 		60_000,
 		fetchImpl,
-		compressed ? { "Accept-Encoding": "identity" } : undefined,
+		compressed ? { extraHeaders: { "Accept-Encoding": "identity" }, rejectEncoded: true } : undefined,
 	);
 	const actual = sha256Hex(raw);
 	if (actual !== expected) throw new ChecksumError(`SHA256 mismatch for ${downloadName}: expected ${expected}, got ${actual}.`);
+	if (raw.length === 0) {
+		throw new ReleaseAssetError(`Downloaded ${downloadName} is empty.`);
+	}
 	if (!compressed) return { bytes: raw, downloadName };
 	let bytes;
 	try {
@@ -220,11 +318,18 @@ export async function installNative(options = {}) {
 
 	const assetName = resolveAssetName(platform, arch);
 	const baseUrl = (mirror || repoBaseUrl(pkg))?.replace(/\/+$/, "");
+	const hasProxy = Boolean(env.HTTPS_PROXY || env.https_proxy || env.HTTP_PROXY || env.http_proxy);
+	let fetchImpl = options.fetch;
+	if (!fetchImpl && baseUrl && hasProxy) {
+		try {
+			if (!isLoopbackHost(new URL(baseUrl).hostname)) fetchImpl = globalThis.fetch;
+		} catch { /* Invalid baseUrl fails inside validateDownloadUrl. */ }
+	}
 	let downloadError;
 	let downloaded;
 	if (useRelease && assetName && baseUrl) {
 		try {
-			downloaded = await downloadAsset(baseUrl, assetName, options.fetch ?? globalThis.fetch);
+			downloaded = await downloadAsset(baseUrl, assetName, fetchImpl);
 		} catch (error) {
 			if (error instanceof ReleaseAssetError) throw error;
 			downloadError = error;
