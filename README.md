@@ -1,24 +1,37 @@
-# pi-prime (π')
+# pi-prime (π′)
 
 **English** · [简体中文](README.zh-CN.md)
 
-**A sharpened, zero-dependency core harness package for [Pi](https://pi.dev).**
+**A Rust + TypeScript foundation upgrade for [Pi](https://pi.dev) — zero extra tools, zero runtime npm dependencies.**
 
-Native Rust PTY terminals, lossless file I/O, adaptive code mode, post-compaction recall, provider transport fixes, and TUI upgrades—packaged as a single drop-in Pi extension with zero runtime npm dependencies and no external API keys required.
+**70.6% pass rate** vs. 61.3% stock Pi (`#1 of 22`, `-41%` cost/pass vs. Claude Code) · **29/29** vs. Claude Code & **20/21** vs. Codex CLI on 3-OS public CI.
+
+```bash
+pi install npm:pi-prime
+```
+
+<p align="left">
+  <img alt="pi-prime (π′) letterpress cover" src="https://raw.githubusercontent.com/l1ngzi/pi-prime/main/docs/assets/pi-prime-masthead.jpg" width="680">
+</p>
+
+> **Philosophy:** Feature building belongs with users — models today are capable enough to build custom workflows from scratch. Without adding a single connector, skill, or workflow, `pi-prime` pushes the underlying runtime and low-friction ergonomics to the limit so both humans and models perform naturally.
 
 ---
 
-## Benchmarks
+## Same-Model Benchmark (Frontier Harness v1.1)
 
-Evaluated on **[Frontier Harness v1.1](https://frontierharness.org)** (`62` terminal engineering tasks × `4` attempts = `248` trials, `deepseek-flash` with `thinking: max`). `pi-prime` sits strictly above all 21 official harnesses on the Pareto frontier—delivering **+9.3 pp** higher pass rate than stock Pi at **8% lower cost per trial**, the **lowest cost per solved task** (`$0.169/pass`), the **highest prompt cache hit rate** (`99.2%`), and **71% fewer timeouts** (`7` vs. `24`).
+Evaluated on **[Frontier Harness v1.1](https://frontierharness.org)** (`62` terminal tasks × `4` runs = `248` trials, `deepseek-flash`, `thinking: max`). With nothing bolted on, `pi-prime` reaches **70.6%** (`175/248`, **+9.3 pp** over stock Pi), the **lowest cost per solved task** (`$0.169`, **-41%** vs. Claude Code), **99.2%** prompt cache hit (`#1`), and **71% fewer timeouts** (`7` vs. `24`).
 
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/l1ngzi/pi-prime/main/docs/assets/frontier-harness-dark.png">
     <source media="(prefers-color-scheme: light)" srcset="https://raw.githubusercontent.com/l1ngzi/pi-prime/main/docs/assets/frontier-harness-light.png">
-    <img alt="Frontier Harness v1.1 benchmark: pi-prime vs 21 official harnesses" src="https://raw.githubusercontent.com/l1ngzi/pi-prime/main/docs/assets/frontier-harness-light.png" width="100%">
+    <img alt="Frontier Harness v1.1 Pareto chart: pi-prime vs 21 official harnesses" src="https://raw.githubusercontent.com/l1ngzi/pi-prime/main/docs/assets/frontier-harness-light.png" width="100%">
   </picture>
 </p>
+
+<details>
+<summary>Leaderboard table &amp; evaluation methodology</summary>
 
 | Harness | Pass Rate (`n=248`) | Cost / Trial | Cost / Pass | Timeouts |
 |---|---:|---:|---:|---:|
@@ -29,72 +42,76 @@ Evaluated on **[Frontier Harness v1.1](https://frontierharness.org)** (`62` term
 | Pi *(stock, #14 official)* | 61.3% (152/248) | $0.129 | $0.210 | 24 |
 | OpenCode *(#15, lowest $/trial)* | 61.3% (152/248) | **$0.108** | $0.177 | 17 |
 
-<details>
-<summary>Evaluation methodology & subset breakdown</summary>
-
-- **Suite & model**: `frontier-harness-eval/frontier-harness-eval@v1.1.0` (45 Terminal-Bench 2.1 + 17 Terminal-Bench 4 tasks, 4 independent attempts per task = 248 trials). Model: `deepseek-flash` (`thinking: max`), with `web_tools: false` and `computer_use: false`.
-- **Subset & cache breakdown**: `pi-prime` scored **87.2%** on TB-2.1 (`157/180` vs. stock Pi `77.2%`), **26.5%** on TB-4 (`18/68` vs. stock Pi `19.1%`), and achieved a **99.2%** prompt cache hit rate (`#1` across all 22 harnesses).
-- **Pricing normalization**: Repriced using the exact public Frontier Harness token rates (`$0.30/M` uncached input, `$0.007/M` cached input, `$1.20/M` output) against the 21-harness official leaderboard snapshot (`frontierharness.org`, Nov 2026).
-- **Conservative scoring (<sup>1</sup>)**: Includes 2 Modal sandbox OOM errors scored as `0` under Harbor Mean (`71.1%`, `175/246` excluding sandbox OOMs).
-- **Harness lineage**: Evaluated pre-rename as `better-pi` on Pi 1.5.2 (same core runtime shipped in `pi-prime`); stock Pi on the public leaderboard snapshot ran Pi 1.4.0.
+- **Suite & model**: `frontier-harness-eval@v1.1.0` (45 TB-2.1 + 17 TB-4 tasks × 4 runs = 248 trials), `deepseek-flash` (`thinking: max`), `web_tools: false`, `computer_use: false`.
+- **Subset & cache**: **87.2%** on TB-2.1 (`157/180` vs. stock Pi `77.2%`), **26.5%** on TB-4 (`18/68` vs. `19.1%`), **99.2%** prompt cache hit (`#1` of 22).
+- **Pricing**: Repriced at Frontier Harness public rates (`$0.30/M` uncached input, `$0.007/M` cached input, `$1.20/M` output) against the Nov 2026 official 21-harness snapshot.
+- **Conservative scoring (<sup>1</sup>)**: Includes 2 Modal sandbox OOMs scored as `0` (`71.1%`, `175/246` excluding OOMs). Evaluated pre-rename as `better-pi` on Pi 1.5.2 (stock Pi snapshot ran Pi 1.4.0).
 
 </details>
 
 ---
 
-## Quick Start
+## 3-OS Public CI Comparison (vs. Claude Code & Codex CLI)
 
-Install from npm (recommended):
+Measured on public GitHub Actions runners (`windows-latest`, `ubuntu-latest`, `macos-latest`) over `microsoft/vscode` (`22401` tracked files), running unmodified published npm releases in a symmetric localhost mock-LLM loop (fastest zero-sandbox / zero-prompt modes, median of 5 warm turns, `0` errors).
 
-```bash
-pi install npm:pi-prime
-```
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/l1ngzi/pi-prime/main/docs/assets/harness-compare-dark.png">
+    <source media="(prefers-color-scheme: light)" srcset="https://raw.githubusercontent.com/l1ngzi/pi-prime/main/docs/assets/harness-compare-light.png">
+    <img alt="pi-prime vs Claude Code and Codex CLI 3-OS public GitHub Actions benchmark" src="https://raw.githubusercontent.com/l1ngzi/pi-prime/main/docs/assets/harness-compare-light.png" width="100%">
+  </picture>
+</p>
 
-Or pin a GitHub release tag:
+| Baseline | 3-OS Public CI Result | Highlights | Proof |
+|---|---|---|---|
+| **Claude Code** `2.1.337` | **29/29 undefeated** | Up to **37.3×** vs. native `Grep`, **25.0×** vs. native `Glob`, **30×** less `\r` output noise | [Run 48348955690](https://github.com/l1ngzi/pi-prime/actions/runs/48348955690) |
+| **Codex CLI** `0.175.0` | **20/21 faster** | Up to **91.5×** Win / **13.8×** macOS / **11.5×** Linux · **136×** less `\r` noise *(honest macOS `du` tie: `0.9×`, 139 vs 130 ms)* | [Run 48348955690](https://github.com/l1ngzi/pi-prime/actions/runs/48348955690) |
+| **Native OS Shells** (`pwsh` / `bash`) | **26/26 faster** | Up to **219×** Win / **79.3×** Linux / **42.9×** macOS · 100% exit-code & line-count parity · `1.8 ms` TUI secret masking (`0` leaks) | [Run 48332582230](https://github.com/l1ngzi/pi-prime/actions/runs/48332582230) |
 
-```bash
-pi install git:github.com/l1ngzi/pi-prime@v0.1.20
-```
+<details>
+<summary>Measurement protocol &amp; workflow files</summary>
 
-Try once without modifying settings:
+- **Head-to-head workflow** ([`.github/workflows/benchmark-harnesses.yml`](.github/workflows/benchmark-harnesses.yml)): Installs `pi-prime@0.1.20`, `@openai/codex@0.175.0` (`--dangerously-bypass-approvals-and-sandbox`), and `@anthropic-ai/claude-code@2.1.337` (`--dangerously-skip-permissions --tools Bash,Grep,Glob`) fresh from npm. Each workload runs in an isolated session (1 warmup + 5 timed turns) over a 0.2 ms localhost mock server.
+- **Progress-bar `\r` noise (5000 redraws, 270 KB raw stdout)**: `pi-prime` returns **75 B** (`~19` tokens) cleanly vs. Claude Code **2235–2263 B** (spills 265 KB to disk) vs. Codex CLI **10213 B** (dumps raw `\r` redraws and triggers 67733-token truncation).
+- **Shell fast-path workflow** ([`.github/workflows/benchmark.yml`](.github/workflows/benchmark.yml)): Compares identical shell commands against native `pwsh` / `bash` / `grep` / `find` / `du` / `rg`, verifying full exit-code and line-count parity (including spilled logs) plus live TUI secret redaction (`1.78–2.46 ms` for 49 KB / 200 API keys + 200 JWTs, `0` leaks).
 
-```bash
-pi -e npm:pi-prime
-```
-
-Installation downloads the prebuilt native terminal helper for your platform (`win32`, `linux`, `darwin` × `x64`/`arm64`), verifies its `SHA256SUMS.txt` digest, and falls back to a locked Cargo build only if needed.
-
-> **Tip**: `pi-prime` replaces Pi's built-in `codemode` and `tool-search` extensions automatically. To silence Pi's informational startup notice about replaced built-ins, disable them under **Built-in** in `pi config` (or add `"-builtin:codemode", "-builtin:tool-search"` to `extensions` in `~/.pi/agent/settings.json`).
-
----
-
-## What It Upgrades
-
-`pi-prime` keeps Pi's minimalist philosophy—no heavyweight orchestration loops or hidden sub-agents—and hardens the foundational runtime layer so strong base models work cleanly without harness friction:
-
-- **Native Persistent Terminal (`exec_command`, `write_stdin`, `terminal_sessions`, `/terminal`)** — Backed by a small Rust helper using ConPTY + Job Objects on Windows (static CRT, automatic UTF-8 console shim on non-UTF-8 locales and zero-shim execution on UTF-8 locales) and PTY + process groups on Linux/macOS. Supports interactive TTYs, background jobs, `Ctrl+C` interrupts, and session survival across `/reload`. Defaults to an 8,000-token head/tail output budget with 16 MiB session logs. Simple non-TTY external commands (such as `git`, `cargo`, `node`, `python`, `rg`, with leading `cd`/env assignments, optional `&`, `2>$null`/`2>/dev/null`, and trailing `; exit $LASTEXITCODE`/`$?`) bypass `pwsh.exe`/`bash` startup and spawn directly with strict shell-parity fallback (`PI_PRIME_FAST_PATH=0` disables), while common read-only filesystem discovery, disk-usage, and recursive-search shell commands (`Get-ChildItem`/`Select-String`, `find`, `du`, `grep -r`, `dir /s /b`, `where /r`, `fd`, `rg`) transparently accelerate through the native Rust parallel engine—and on Windows automatically install and keep the read-only NTFS `$MFT` + USN service (`pi-prime-fs-svc`) active on interactive startup (requesting UAC elevation when needed; disable in `~/.pi/agent/pi-prime-terminal.json`)—without adding extra tools or changing prompts. Falls back gracefully to Pi's built-in shell tools if the helper or shell is unavailable.
-- **Lossless File I/O (`read`, `edit`, `write`)** — Drop-in replacements with strict UTF-8 validation, UTF-16/NUL binary guards, exact-match editing that preserves mixed line endings and UTF-8 BOMs, Windows reserved-name checks, and image `autoResize` support.
-- **Adaptive Code Mode & Tool Search** — Seamlessly replaces Pi's built-in `codemode` and `tool-search`. Automatically routes GPT models to `codemode: only` and other models to direct native tools + optional `codemode`, adding line-mapped QuickJS diagnostics, compact schema validation errors, nested-call recovery logs, and compact terminal cards.
-- **Lean Compaction & Constraint Memory** — A short handoff carries the goal, decisions and next action. User instructions are saved per branch and can be updated or retired when the user corrects them. After compaction, `session_recall({constraints:true})` reads the full list. Use `{entryId}` for cited evidence or `{query, role?}` for BM25 search. Paged reads respect `context_edit` and Unicode character boundaries.
-- **Provider & Environment Reliability** — Injects cgroup-aware CPU parallelism and memory limits into the system prompt; enables Anthropic inline tool support and bounded transient `402` reservation retries on OpenRouter Claude routes; wraps OpenRouter Gemini tool receipts to prevent partial JSON mangling. Google AI Studio chat models use the Gemini Interactions API, keep top-level `tools` and `system_instruction` frozen across `tool_search` discoveries and mid-conversation `system_input` updates on supported Gemini 4 models, persist secret-free continuation anchors across `/resume` and restarts, resume matching conversation history across tool calls, model switches, and failed turns, and re-attach dropped background streams by `last_event_id` without regenerating.
-- **TUI Ergonomics & Visual Secret Redaction** — Upgrades `/model` (`Ctrl+L`) with root global search, background catalog refresh, favorites (`Ctrl+D`), drag / `Alt+↑`/`↓` reordering, per-model thinking-level persistence (`→` then `↑`/`↓`), and quick default saving (`Ctrl+S`), stored in `~/.pi/agent/pi-prime-models.json`. Adds a live/final `≈ tok/s` footer status indicator, and visually redacts secrets (API keys, JWTs, PEM private keys, URL/header/cookie credentials, passwords, and sensitive environment variables) during live TUI tool rendering without modifying model inputs, saved session logs, or `/export` snapshots (disable with `PI_PRIME_REDACT_TUI=0`).
+</details>
 
 ---
 
-## Requirements
+## Inside the Base · 6 Core Upgrades
 
-- **Pi**: `@earendil-works/pi-coding-agent` `1.5.x–1.8.x`
-- **Node.js**: `>=22.19.0`
-- **Shell**: PowerShell 7 (`pwsh.exe` on `PATH`, e.g. `winget install Microsoft.PowerShell`) on Windows; `bash` on Linux/macOS
-- **Rust / Cargo**: Optional—only needed when building from source or when no prebuilt release binary matches your platform
+| Layer | What changes in real tasks |
+|---|---|
+| **Persistent Terminal** | Native Rust ConPTY / PTY sessions survive `/reload`; common read-only search/list/disk commands and simple external CLIs transparently accelerate through Rust (plus Windows `$MFT` + USN) without adding tools or changing prompts. |
+| **Lossless File I/O** | Strict UTF-8 validation, UTF-16/NUL binary guards, exact-match edits preserving mixed EOLs and UTF-8 BOMs, Windows reserved-name checks, and image `autoResize`. |
+| **Adaptive Code Mode & Tool Search** | Drop-in replacement for built-in `codemode` & `tool-search`: routes GPT models to `codemode: only`, keeps native tools for other models, adds QuickJS line-mapped errors and nested-call recovery logs. |
+| **Lean Compaction & Constraint Memory** | Compact handoffs preserve goal, decisions, and next step; user instructions persist per branch and recall via `session_recall({constraints:true})`, `{entryId}`, or BM25 `{query}`. |
+| **Providers & Prompt Caching** | cgroup-aware CPU/memory hints, OpenRouter Claude inline-tool & transient `402` retry fixes, and Gemini Interactions API support keeping `tools`/`system_instruction` frozen across `tool_search`, mid-turn `system_input`, `/resume`, and dropped streams. |
+| **TUI & Live Secret Redaction** | Upgraded `/model` (`Ctrl+L`) with global search, favorites, reordering, and per-model thinking persistence, live `≈ tok/s` footer, and display-only secret redaction (keys, JWTs, PEMs, credentials) without mutating model inputs or logs. |
+
+<details>
+<summary>View 6-upgrade visual overview poster (shareable 4:5 print)</summary>
+
+<p align="center">
+  <img alt="pi-prime 70.6% pass rate and six core upgrades poster" src="https://raw.githubusercontent.com/l1ngzi/pi-prime/main/docs/assets/pi-prime-upgrades-poster.png" width="520">
+</p>
+
+</details>
 
 ---
 
-## Configuration & Development
+## Install & Configuration
 
-### Lean compaction
+- **Requirements**: `@earendil-works/pi-coding-agent` `1.5.x–1.8.x` · Node.js `>=22.19.0` · PowerShell 7 (`pwsh`) on Windows or `bash` on Linux/macOS *(Rust/Cargo optional — prebuilt binaries ship for all 6 platforms with `SHA256SUMS.txt` verification)*.
+- **Try once without editing settings**: `pi -e npm:pi-prime` · **Pin a release tag**: `pi install git:github.com/l1ngzi/pi-prime@v0.1.20`.
+- **Silence replaced built-in notice**: Disable `codemode` and `tool-search` under **Built-in** in `pi config` (or add `"-builtin:codemode", "-builtin:tool-search"` to `extensions` in `~/.pi/agent/settings.json`).
 
-Pi's usual thresholds still decide when compaction runs. By default, pi-prime uses the active session model with `medium` thinking, adjusted to a level the model supports. For a dedicated compactor, we recommend the following optional configuration in `~/.pi/agent/pi-prime-compact.json`. Pi resolves credentials, headers and custom endpoints through its model registry.
+<details>
+<summary>Lean compaction config (`~/.pi/agent/pi-prime-compact.json`)</summary>
+
+Pi's usual thresholds decide when compaction runs. By default `pi-prime` uses the active session model at `medium` thinking. To configure a dedicated compactor:
 
 ```json
 {
@@ -104,11 +121,16 @@ Pi's usual thresholds still decide when compaction runs. By default, pi-prime us
 }
 ```
 
-Set `provider` and `model` together. `thinking` accepts `off`, `minimal`, `low`, `medium`, `high`, `xhigh` or `max`. Optionally set `serviceTier` to a tier your provider supports, such as `"ultrafast"` or `"flex"`. For OpenRouter models, `openRouterRouting` accepts a provider routing object such as `{"zdr":true}`. Set `"enabled": false` to use Pi's native compactor. If configuration or generation fails, Pi uses native compaction and previously saved instructions remain available on the branch.
+Set `provider` and `model` together (`thinking`: `off` | `minimal` | `low` | `medium` | `high` | `xhigh` | `max`). Optional fields: `serviceTier` (e.g. `"ultrafast"`, `"flex"`), `openRouterRouting` (e.g. `{"zdr":true}`), or `"enabled": false` to revert to Pi's native compactor.
 
-### Windows `$MFT` service
+</details>
 
-On Windows interactive TUI startups, `pi-prime` checks whether the read-only NTFS `$MFT` + USN service (`pi-prime-fs-svc`) is active and up to date, and automatically installs or upgrades it (triggering UAC when needed; headless/RPC modes skip auto-install, newer machine-wide services are never downgraded, and a running service owned by another Windows account is left untouched). If you cancel the UAC prompt, unprivileged parallel `NtQueryDirectoryFile` queries remain active and Pi notifies you how to opt out. To disable automatic installation on startup, write `~/.pi/agent/pi-prime-terminal.json` (or `PI_PRIME_TERMINAL_CONFIG`):
+<details>
+<summary>Windows NTFS `$MFT` service (`pi-prime-fs-svc`)</summary>
+
+On interactive Windows TUI startups, `pi-prime` automatically installs or upgrades its read-only NTFS `$MFT` + USN service (requesting UAC when needed; skipped in headless/RPC modes, never downgrades newer services, never touches services owned by another account). If you cancel UAC, unprivileged parallel `NtQueryDirectoryFile` queries remain active.
+
+Disable auto-install in `~/.pi/agent/pi-prime-terminal.json` (or `PI_PRIME_TERMINAL_CONFIG`):
 
 ```json
 {
@@ -116,22 +138,24 @@ On Windows interactive TUI startups, `pi-prime` checks whether the read-only NTF
 }
 ```
 
-Use `/terminal fs uninstall` to remove an already installed service. By default, `pi-prime-fs-svc` locks its named pipe to the installing Windows user at Medium integrity or higher (blocking AppContainer and restricted tokens), validates access on the query root directory, and serves warm in-memory `$MFT` + USN indexes across SSD/NVMe and HDD volumes with non-blocking background warming. To enforce per-directory ACL checks on every traversed subdirectory instead, install with `--strict-acl` (persisted across upgrades in SCM) or set `PI_PRIME_MFT_STRICT_ACL=1` in the client environment.
+Run `/terminal fs uninstall` to remove an installed service. By default the named pipe is locked to the installing Windows user at Medium+ integrity; pass `--strict-acl` or set `PI_PRIME_MFT_STRICT_ACL=1` for per-subdirectory ACL enforcement.
+
+</details>
 
 <details>
 <summary>Environment variables (all optional)</summary>
 
 | Variable | Purpose |
 |---|---|
-| `PI_PRIME_COMPACT_CONFIG` | Path to an alternate lean compaction JSON configuration file. |
-| `PI_PRIME_TERMINAL_CONFIG` | Path to an alternate terminal JSON configuration file (`pi-prime-terminal.json`). |
+| `PI_PRIME_COMPACT_CONFIG` | Path to an alternate lean compaction JSON config file. |
+| `PI_PRIME_TERMINAL_CONFIG` | Path to an alternate terminal JSON config file (`pi-prime-terminal.json`). |
 | `PI_PRIME_MFT_SERVICE` | Set to `0` to disable automatic Windows `$MFT` service installation on startup. |
-| `PI_PRIME_REDACT_TUI` | Set to `0` to disable visual secret/environment-variable redaction in TUI tool outputs. |
+| `PI_PRIME_REDACT_TUI` | Set to `0` to disable live visual secret redaction in TUI tool outputs. |
 | `PI_PRIME_FAST_PATH` | Set to `0` to disable transparent native shell fast-path acceleration inside `exec_command`. |
-| `PI_PRIME_ARTIFACTS_DIR` | Directory for terminal logs and codemode nested-call recovery reports. Defaults to `<tmpdir>/pi-prime-artifacts-<uid>` on Unix and `<tmpdir>/pi-prime-artifacts` on Windows. Inactive artifacts are reaped after 14 days. |
-| `PI_PRIME_TERMINAL_BIN` | Path to an existing `pi-prime-terminal` executable (skips native installation; fails if missing). |
-| `PI_PRIME_RELEASE_BASE_URL` | Custom HTTPS release mirror (or loopback HTTP for local tests) containing binaries and `SHA256SUMS.txt`. |
-| `PI_PRIME_BUILD_FROM_SOURCE` | Set to `1` during install to skip prebuilt downloads and build locally with Cargo. |
+| `PI_PRIME_ARTIFACTS_DIR` | Directory for terminal logs and codemode recovery reports (reaped after 14 inactive days). |
+| `PI_PRIME_TERMINAL_BIN` | Path to an existing `pi-prime-terminal` executable (skips download; fails if missing). |
+| `PI_PRIME_RELEASE_BASE_URL` | Custom HTTPS release mirror (or loopback HTTP for local tests) with binaries & `SHA256SUMS.txt`. |
+| `PI_PRIME_BUILD_FROM_SOURCE` | Set to `1` during install to skip prebuilt downloads and compile locally with Cargo. |
 | `PI_PRIME_FORCE_INSTALL` | Set to `1` to bypass the installed binary version cache. |
 | `PI_PRIME_SKIP_NATIVE_INSTALL` | Set to `1` to skip `postinstall` and keep Pi's built-in shell tools. |
 
@@ -140,34 +164,24 @@ Use `/terminal fs uninstall` to remove an already installed service. By default,
 <details>
 <summary>pnpm, Bun, offline installs, and local development</summary>
 
-### Package managers that skip dependency scripts
-If you install `pi-prime` via `pnpm` or `bun` and dependency `postinstall` scripts are disabled, run the installer once manually (or follow the startup warning path):
+If `pnpm` or `bun` skips dependency `postinstall` scripts, run the installer manually once:
 
 ```bash
 node <package-dir>/scripts/install-native.mjs
 ```
 
-### Local development & testing
+Local development & verification:
 
 ```bash
 git clone https://github.com/l1ngzi/pi-prime.git
-cd pi-prime
-npm install
-pi install .
-```
-
-To build and verify locally after editing TypeScript or Rust:
-
-```bash
+cd pi-prime && npm install && pi install .
 npm run check                                                   # TypeScript type-checking
 cargo test --locked --manifest-path src/terminal/native/Cargo.toml
-npm test                                                        # Rebuilds bin/ and runs the full test suite
+npm test                                                        # Rebuilds bin/ and runs full suite
 ```
 
 </details>
 
 ---
 
-## License & Attribution
-
-Licensed under [Apache-2.0](LICENSE). The Windows terminal helper includes code derived from OpenAI Codex (Apache-2.0) and WezTerm ConPTY (MIT). Full upstream attributions and locked Rust dependency license texts ship in [NOTICE](NOTICE) and [THIRD-PARTY-NOTICES.txt](THIRD-PARTY-NOTICES.txt).
+[Changelog](CHANGELOG.md) · Licensed under [Apache-2.0](LICENSE) · Upstream attributions in [NOTICE](NOTICE) and [THIRD-PARTY-NOTICES.txt](THIRD-PARTY-NOTICES.txt) *(Windows terminal helper includes code derived from OpenAI Codex Apache-2.0 and WezTerm ConPTY MIT)*.
