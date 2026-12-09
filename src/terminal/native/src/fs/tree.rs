@@ -1904,6 +1904,7 @@ impl Query {
         let mut a = self.result.lock().unwrap();
         self.merge_into(&mut a, batch)
     }
+    #[cfg(windows)]
     pub(super) fn mark_early_stopped(&self) {
         self.early_stopped.store(true, Relaxed);
     }

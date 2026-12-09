@@ -534,18 +534,9 @@ impl Dirty {
                         ))
                     ) =>
             {
-                let folder_change = matches!(
-                    e.kind,
-                    EventKind::Create(notify::event::CreateKind::Folder)
-                        | EventKind::Remove(notify::event::RemoveKind::Folder)
-                );
                 for path in e.paths {
                     if path.starts_with(root) {
-                        if folder_change && !path.components().any(|c| c.as_os_str() == ".git") {
-                            self.reconcile = true;
-                        } else {
-                            self.push(path);
-                        }
+                        self.push(path);
                     } else if external
                         .lock()
                         .unwrap()
