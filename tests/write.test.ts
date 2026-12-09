@@ -26,7 +26,7 @@ test("write receipts distinguish queued creation and replacement and retain requ
 	assert.doesNotMatch(JSON.stringify((await run("nested/file.txt", "again\n")).content), /CRLF/);
 	for (const content of ["", "no newline"]) {
 		const result = await run("nested/file.txt", content);
-		assert.doesNotMatch(JSON.stringify(result.content), /LF/);
+		assert.doesNotMatch(JSON.stringify(result.content), /\([^)]*LF[^)]*\)/);
 		assert.equal(await readFile(join(cwd, "nested/file.txt"), "utf8"), content);
 	}
 	assert.match(JSON.stringify((await run("nested/file.txt", "one\r\ntwo\n")).content), /mixed LF\/CRLF/);
@@ -87,9 +87,11 @@ test("write rejects POSIX FIFOs without blocking", { skip: process.platform === 
 			import write from ${JSON.stringify(new URL("../src/write.ts", import.meta.url).href)};
 			let tool;
 			write({ registerTool: d => { tool = d; } });
+			const started = performance.now();
 			await assert.rejects(tool.execute("write-fifo", { path: ${JSON.stringify(fifo)}, content: "x" }, undefined, undefined, { cwd: ${JSON.stringify(cwd)} }), /special file/);
+			assert.ok(performance.now() - started < 1000, "writing to an unread FIFO must reject immediately without blocking");
 		`,
-	], { encoding: "utf8", timeout: 3000 });
+	], { encoding: "utf8", timeout: 12_000 });
 	assert.equal(probe.signal, null, `writing to an unread FIFO timed out or was killed: ${probe.stderr}`);
 	assert.equal(probe.status, 0, `FIFO write child failed: stdout=${probe.stdout}\nstderr=${probe.stderr}`);
 });

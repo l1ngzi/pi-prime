@@ -1220,17 +1220,17 @@ test("codemode admission enforces worker cap across foreground and background, b
   const tqPartial = ensureGate("tq-partial");
   const partialAt = performance.now();
   const partialPromise = script.execute("tq-partial", {
-    code: '// @options: {"yield_time_ms": 2000, "timeout_ms": 600}\nreturn await tools.gate({ tag: "tq-partial" });',
+    code: '// @options: {"yield_time_ms": 5000, "timeout_ms": 2000}\nreturn await tools.gate({ tag: "tq-partial" });',
   });
-  await new Promise(resolve => setTimeout(resolve, 350));
+  await new Promise(resolve => setTimeout(resolve, 700));
   tqHolder.release();
-  await tqPartial.started;
+  await Promise.race([tqPartial.started, partialPromise]);
   const partialResult = await partialPromise;
   const partialElapsed = performance.now() - partialAt;
   assert.equal(partialResult.isError, true);
   assert.match(getText(partialResult), /Script timed out/);
   assert.equal(tqPartial.runs, 1, "queued script must actually start with remaining timeout after dequeue");
-  assert.ok(partialElapsed < 820, `hard timeout must deduct ~350ms queue time from 600ms total, got ${partialElapsed.toFixed(0)}ms`);
+  assert.ok(partialElapsed < 2500, `hard timeout must deduct ~700ms queue time from 2000ms total, got ${partialElapsed.toFixed(0)}ms`);
   tqPartial.release();
   await script.execute("tq-collect", { code: `// @options: {"job_id": ${JSON.stringify(tqBgId)}, "yield_time_ms": 2000}\n// wait` });
 

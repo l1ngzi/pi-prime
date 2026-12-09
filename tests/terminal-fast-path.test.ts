@@ -2698,8 +2698,11 @@ test("concurrent Windows no-match diagnostics keep independent AbortSignals and 
   await assert.rejects(second, (err) => err === abortReason);
   assert.ok(performance.now() - secondStart < 200, "second caller must abort immediately without waiting for first");
 
-  // Resolve the first caller and confirm subsequent callers hit the cached string without spawning execFile again.
-  pending[0]!.cb(Object.assign(new Error("exit 1"), { code: 1 }) as unknown as NodeJS.ErrnoException, "", "INFO: Could not find files.\r\n");
+  // Resolve the first caller (matched by its AbortSignal since concurrent async fs steps can finish in either order)
+  // and confirm subsequent callers hit the cached string without spawning execFile again.
+  const firstEntry = pending.find(entry => entry.signal === ctl1.signal);
+  assert.ok(firstEntry, "expected first caller's diagnostic execFile entry");
+  firstEntry.cb(Object.assign(new Error("exit 1"), { code: 1 }) as unknown as NodeJS.ErrnoException, "", "INFO: Could not find files.\r\n");
   const firstOut = await first;
   assert.ok(firstOut);
   assert.equal(firstOut.exit_code, 1);

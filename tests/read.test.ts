@@ -246,9 +246,11 @@ test("read rejects Windows device paths, UNC pipes and POSIX FIFOs without block
 			import read from ${JSON.stringify(new URL("../src/read.ts", import.meta.url).href)};
 			let tool;
 			read({ getSettings: () => ({}), registerTool: d => { tool = d; } });
+			const started = performance.now();
 			await assert.rejects(tool.execute("fifo-read", { path: ${JSON.stringify(fifo)} }, undefined, undefined, { cwd: ${JSON.stringify(directory)} }), /special file/);
+			assert.ok(performance.now() - started < 1000, "reading an unwritten FIFO must reject immediately without blocking");
 		`,
-	], { encoding: "utf8", timeout: 3000 });
+	], { encoding: "utf8", timeout: 12_000 });
 	assert.equal(probe.signal, null, `reading an unwritten FIFO timed out or was killed: ${probe.stderr}`);
 	assert.equal(probe.status, 0, `FIFO read child failed: stdout=${probe.stdout}\nstderr=${probe.stderr}`);
 });
