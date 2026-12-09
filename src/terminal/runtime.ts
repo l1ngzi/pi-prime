@@ -6,6 +6,7 @@ import { delimiter, dirname, isAbsolute, join, resolve } from "node:path";
 import { createInterface } from "node:readline";
 import { fileURLToPath } from "node:url";
 import { MAX_OUTPUT_BYTES, OutputBuffer } from "./output.ts";
+import { planDirectExec, type DirectExecPlan } from "./direct-exec.ts";
 import { FsRuntime } from "./fs-runtime.ts";
 import { tryExecuteFastPath } from "./fast-path.ts";
 import { artifactDirectory } from "../artifacts.ts";
@@ -45,7 +46,7 @@ function validateUnicode(text: string, field: string): void {
 }
 
 type Request =
-  | { op: "spawn"; session_id: number; cmd: string; cwd: string; tty: boolean }
+  | { op: "spawn"; session_id: number; cmd: string; cwd: string; tty: boolean; direct?: DirectExecPlan }
   | { op: "write"; session_id: number; chars: string }
   | { op: "poll" | "close"; session_id: number };
 
@@ -291,7 +292,10 @@ export class TerminalRuntime {
         await this.close(victim.id);
       }
       const id = this.allocId();
-      await this.request({ op: "spawn", session_id: id, cmd, cwd, tty });
+      const direct = !tty && process.env.PI_PRIME_FAST_PATH !== "0"
+        ? planDirectExec(cmd, cwd) ?? undefined
+        : undefined;
+      await this.request({ op: "spawn", session_id: id, cmd, cwd, tty, ...(direct ? { direct } : {}) });
       const session: Session = {
         id, cmd, tty, cwd, busy: true, pendingInputs: 0, pendingInterrupts: 0, lastUsed: performance.now(), exitCode: null,
         logPath: join(this.outputDirectory, `${id}.log`), keepLog: false,

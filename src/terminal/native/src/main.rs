@@ -1,3 +1,4 @@
+mod direct;
 mod fs;
 mod output;
 #[cfg(unix)]
@@ -12,7 +13,7 @@ use base64::{Engine, engine::general_purpose::STANDARD};
 #[cfg(windows)]
 use portable_pty::PtySystem;
 use portable_pty::{CommandBuilder, MasterPty, PtySize};
-use serde::{Deserialize, de::IgnoredAny};
+use serde::{Deserialize, Serialize, de::IgnoredAny};
 use serde_json::{Deserializer, Value, json};
 use std::borrow::Cow;
 use std::collections::HashMap;
@@ -525,6 +526,408 @@ fn read_pipe<R: AsyncRead + Unpin + Send + 'static>(
     })
 }
 
+fn has_parent_dir(path: &Path) -> bool {
+    path.components()
+        .any(|c| matches!(c, std::path::Component::ParentDir))
+}
+
+fn is_existing_dir(path: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        let abs = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+        let raw = abs.to_string_lossy();
+        if abs.as_os_str().encode_wide().count() >= 248 || raw.starts_with(r"\\?\") {
+            extended_windows_path(&abs).is_dir()
+        } else {
+            abs.is_dir()
+        }
+    }
+    #[cfg(unix)]
+    {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+        if !path.is_dir() {
+            return false;
+        }
+        let Ok(cpath) = CString::new(path.as_os_str().as_bytes()) else {
+            return false;
+        };
+        // `cd` requires directory search/execute permission (`X_OK`), not only stat visibility.
+        unsafe { libc::access(cpath.as_ptr(), libc::X_OK) == 0 }
+    }
+}
+
+#[cfg(windows)]
+#[derive(Serialize, Deserialize)]
+struct Utf8DirectSpec {
+    shell: PathBuf,
+    cmd: String,
+    orig_cwd: PathBuf,
+    direct_cwd: PathBuf,
+    resolved: PathBuf,
+    env: HashMap<String, Option<String>>,
+    discard_stderr: bool,
+    normalize_exit_code: bool,
+}
+
+#[cfg(windows)]
+fn finish_pipe_session(
+    mut child: tokio::process::Child,
+    job: Arc<win::JobObject>,
+    id: u64,
+    discard_stderr: bool,
+    normalize_exit_code: bool,
+    script: ScriptFile,
+    log: &mut Option<File>,
+) -> Result<Session> {
+    let state = Arc::new(Mutex::new(State {
+        script,
+        pending: output::Output::new(true),
+        log: log.take(),
+        readers: if discard_stderr { 1 } else { 2 },
+        ..State::default()
+    }));
+    let stdout = child.stdout.take().context("missing stdout")?;
+    let mut readers = vec![read_pipe(stdout, Arc::clone(&state), id)];
+    if !discard_stderr {
+        let stderr = child.stderr.take().context("missing stderr")?;
+        readers.push(read_pipe(stderr, Arc::clone(&state), id));
+    }
+    let wait_state = Arc::clone(&state);
+    let wait_job = Arc::clone(&job);
+    tokio::spawn(async move {
+        let result = async {
+            let status = child.wait().await?;
+            wait_job.preserve_descendants()?;
+            let mut code = status.code().unwrap_or(-1);
+            if normalize_exit_code && code != 0 {
+                code = 1;
+            }
+            Ok(code)
+        }
+        .await;
+        State::exited(&wait_state, id, result);
+    });
+    Ok(Session {
+        state,
+        backend: Backend::Pipe(job),
+        readers,
+    })
+}
+
+fn spawn_pipe_session(
+    mut command: tokio::process::Command,
+    id: u64,
+    discard_stderr: bool,
+    normalize_exit_code: bool,
+    script: ScriptFile,
+    log: &mut Option<File>,
+) -> std::result::Result<Session, anyhow::Error> {
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(if discard_stderr {
+            Stdio::null()
+        } else {
+            Stdio::piped()
+        });
+    #[cfg(windows)]
+    {
+        let job = Arc::new(win::JobObject::create()?);
+        // Unlike post-spawn assignment, suspended launch cannot miss a child
+        // created immediately by the target. Failure is explicit, never uncontained.
+        let child = job.spawn_contained(&mut command)?;
+        finish_pipe_session(
+            child,
+            job,
+            id,
+            discard_stderr,
+            normalize_exit_code,
+            script,
+            log,
+        )
+    }
+    #[cfg(unix)]
+    {
+        let (mut child, job) = unix::ProcessGroup::spawn_contained(&mut command)?;
+        let job = Arc::new(job);
+        let state = Arc::new(Mutex::new(State {
+            script,
+            pending: output::Output::new(true),
+            log: log.take(),
+            readers: if discard_stderr { 1 } else { 2 },
+            ..State::default()
+        }));
+        let stdout = child.stdout.take().context("missing stdout")?;
+        let mut readers = vec![read_pipe(stdout, Arc::clone(&state), id)];
+        if !discard_stderr {
+            let stderr = child.stderr.take().context("missing stderr")?;
+            readers.push(read_pipe(stderr, Arc::clone(&state), id));
+        }
+        let wait_state = Arc::clone(&state);
+        let wait_job = Arc::clone(&job);
+        tokio::spawn(async move {
+            let result = async {
+                let status = child.wait().await?;
+                wait_job.preserve_descendants()?;
+                let mut code = unix::exit_code(status);
+                if normalize_exit_code && code != 0 {
+                    code = 1;
+                }
+                Ok(code)
+            }
+            .await;
+            State::exited(&wait_state, id, result);
+        });
+        Ok(Session {
+            state,
+            backend: Backend::Pipe(job),
+            readers,
+        })
+    }
+}
+
+fn try_spawn_direct(
+    shell: &Path,
+    cmd: &str,
+    orig_cwd: &Path,
+    spec: &direct::DirectExec,
+    id: u64,
+    log: &mut Option<File>,
+) -> Result<Option<Session>> {
+    #[cfg(not(windows))]
+    let _ = (shell, cmd, orig_cwd);
+    if spec.program.is_empty()
+        || spec.program.contains('\0')
+        || spec.args.iter().any(|a| a.contains('\0'))
+        || has_parent_dir(&spec.cwd)
+        || spec.locations.iter().any(|p| has_parent_dir(p))
+        || spec.oldpwd.as_deref().is_some_and(has_parent_dir)
+    {
+        return Ok(None);
+    }
+    for (k, v) in &spec.env {
+        if k.is_empty() || k.contains('=') || k.contains('\0') {
+            return Ok(None);
+        }
+        if v.as_deref().is_some_and(|s| s.contains('\0')) {
+            return Ok(None);
+        }
+        #[cfg(windows)]
+        {
+            let low = k.to_ascii_lowercase();
+            if matches!(
+                low.as_str(),
+                "path"
+                    | "pathext"
+                    | "systemroot"
+                    | "comspec"
+                    | "windir"
+                    | "home"
+                    | "userprofile"
+                    | "psmodulepath"
+                    | "tmp"
+                    | "temp"
+                    | "appdata"
+                    | "localappdata"
+            ) || low.starts_with("pi_prime_")
+            {
+                return Ok(None);
+            }
+        }
+        #[cfg(unix)]
+        if matches!(
+            k.as_str(),
+            "UID"
+                | "EUID"
+                | "PPID"
+                | "GROUPS"
+                | "OPTIND"
+                | "OPTARG"
+                | "RANDOM"
+                | "SRANDOM"
+                | "SECONDS"
+                | "LINENO"
+                | "EPOCHSECONDS"
+                | "EPOCHREALTIME"
+                | "DIRSTACK"
+                | "FUNCNAME"
+                | "PIPESTATUS"
+                | "HISTCMD"
+                | "HISTFILESIZE"
+                | "HISTSIZE"
+                | "HISTCONTROL"
+                | "HISTIGNORE"
+                | "HISTTIMEFORMAT"
+                | "MAILCHECK"
+                | "TMOUT"
+                | "LINES"
+                | "COLUMNS"
+                | "COMPREPLY"
+                | "MAPFILE"
+                | "COPROC"
+                | "BASHPID"
+                | "BASHOPTS"
+                | "SHELLOPTS"
+                | "BASH_VERSINFO"
+                | "PATH"
+                | "BASH_ENV"
+                | "CDPATH"
+                | "EXECIGNORE"
+                | "IFS"
+                | "ENV"
+                | "HOME"
+                | "PWD"
+                | "OLDPWD"
+                | "SHLVL"
+                | "GLOBIGNORE"
+                | "FIGNORE"
+                | "HISTFILE"
+                | "TMPDIR"
+                | "POSIXLY_CORRECT"
+                | "PROMPT_COMMAND"
+                | "HOSTFILE"
+                | "INPUTRC"
+                | "TIMEFORMAT"
+                | "IGNOREEOF"
+                | "FUNCNEST"
+                | "CHILD_MAX"
+                | "_"
+        ) || k.starts_with("BASH_")
+            || k.starts_with("COMP_")
+            || k.starts_with("READLINE_")
+            || k.starts_with("LD_")
+            || k.starts_with("DYLD_")
+            || k.starts_with("PI_PRIME_")
+        {
+            return Ok(None);
+        }
+    }
+
+    // Run directory and PATH metadata resolution off the bridge loop with a tight wall-clock cap
+    // so a stalled network mount can never stall concurrent poll/Ctrl+C/close requests.
+    let probe_locations = spec.locations.clone();
+    let probe_cwd = spec.cwd.clone();
+    let probe_program = spec.program.clone();
+    let Some(Some((direct_cwd, resolved))) =
+        direct::run_bounded_probe(std::time::Duration::from_millis(50), move || {
+            for loc in &probe_locations {
+                if !is_existing_dir(loc) {
+                    return None;
+                }
+            }
+            #[cfg(windows)]
+            let Ok(direct_cwd) = resolve_windows_cwd(&probe_cwd) else {
+                return None;
+            };
+            #[cfg(not(windows))]
+            let direct_cwd = {
+                if !is_existing_dir(&probe_cwd) {
+                    return None;
+                }
+                probe_cwd
+            };
+            let resolved = direct::resolve_direct_program(&probe_program, &direct_cwd)?;
+            Some((direct_cwd, resolved))
+        })
+    else {
+        return Ok(None);
+    };
+
+    #[cfg(windows)]
+    if !direct::windows_oem_is_utf8() {
+        // Non-UTF-8 Windows locale: launch asynchronously via `--utf8-direct-exec` so the shim
+        // switches its new console to CP 65001 first, attempts direct launch once, and falls back
+        // to PowerShell in-process ONLY if CreateProcessW failed before starting the target.
+        // Zero handshake wait on the bridge thread and zero double-execution risk.
+        let meta = Utf8DirectSpec {
+            shell: shell.to_path_buf(),
+            cmd: cmd.to_string(),
+            orig_cwd: orig_cwd.to_path_buf(),
+            direct_cwd: direct_cwd.clone(),
+            resolved,
+            env: spec.env.clone(),
+            discard_stderr: spec.discard_stderr,
+            normalize_exit_code: spec.normalize_exit_code,
+        };
+        let Ok(meta_json) = serde_json::to_string(&meta) else {
+            return Ok(None);
+        };
+        let estimated_units: usize = meta_json.encode_utf16().count()
+            + spec
+                .args
+                .iter()
+                .map(|a| a.encode_utf16().count() + 3)
+                .sum::<usize>();
+        if estimated_units > 20_000 {
+            return Ok(None);
+        }
+        let mut command = tokio::process::Command::new(
+            std::env::current_exe().context("missing current executable path")?,
+        );
+        command
+            .arg("--utf8-direct-exec")
+            .arg(&meta_json)
+            .args(&spec.args)
+            .current_dir(orig_cwd)
+            .env("TERM", "dumb")
+            .env("NO_COLOR", "1")
+            .env("PAGER", "cat")
+            .env("GIT_PAGER", "cat");
+        return spawn_pipe_session(command, id, false, false, ScriptFile::default(), log).map(Some);
+    }
+
+    let mut command = tokio::process::Command::new(&resolved);
+    command.args(&spec.args);
+    #[cfg(unix)]
+    {
+        command.env_remove("BASH_ENV");
+        command.env("PWD", &direct_cwd);
+        if let Some(oldpwd) = &spec.oldpwd {
+            command.env("OLDPWD", oldpwd);
+        }
+    }
+
+    command
+        .current_dir(&direct_cwd)
+        .env("TERM", "dumb")
+        .env("NO_COLOR", "1")
+        .env("PAGER", "cat")
+        .env("GIT_PAGER", "cat");
+    for (k, v) in &spec.env {
+        match v {
+            Some(val) => {
+                command.env(k, val);
+            }
+            None => {
+                command.env_remove(k);
+            }
+        }
+    }
+
+    match spawn_pipe_session(
+        command,
+        id,
+        spec.discard_stderr,
+        spec.normalize_exit_code,
+        ScriptFile::default(),
+        log,
+    ) {
+        Ok(session) => Ok(Some(session)),
+        Err(err) => {
+            if err
+                .downcast_ref::<std::io::Error>()
+                .is_some_and(direct::is_fallback_spawn_error)
+            {
+                Ok(None)
+            } else {
+                Err(err)
+            }
+        }
+    }
+}
+
 fn spawn(
     shell: &Path,
     log_dir: &Path,
@@ -532,6 +935,7 @@ fn spawn(
     cmd: &str,
     cwd: &Path,
     tty: bool,
+    direct: Option<&direct::DirectExec>,
 ) -> Result<Session> {
     #[cfg(windows)]
     let spawn_cwd = resolve_windows_cwd(cwd)?;
@@ -544,15 +948,23 @@ fn spawn(
         );
         cwd.to_path_buf()
     };
+    let mut log = Some(File::create(log_dir.join(format!("{id}.log")))?);
+    if !tty
+        && cmd.len() <= SCRIPT_THRESHOLD
+        && let Some(spec) = direct
+        && let Some(session) = try_spawn_direct(shell, cmd, &spawn_cwd, spec, id, &mut log)?
+    {
+        return Ok(session);
+    }
     let (args, script) = shell_args(log_dir, id, cmd, tty)?;
-    let state = Arc::new(Mutex::new(State {
-        script,
-        pending: output::Output::new(!tty),
-        log: Some(File::create(log_dir.join(format!("{id}.log")))?),
-        readers: if tty { 1 } else { 2 },
-        ..State::default()
-    }));
     if tty {
+        let state = Arc::new(Mutex::new(State {
+            script,
+            pending: output::Output::new(false),
+            log: log.take(),
+            readers: 1,
+            ..State::default()
+        }));
         #[cfg(windows)]
         anyhow::ensure!(win::conpty_supported(), "Windows ConPTY is unavailable");
         let size = PtySize {
@@ -689,7 +1101,9 @@ fn spawn(
         })
     } else {
         #[cfg(windows)]
-        let mut command = {
+        let mut command = if direct::windows_oem_is_utf8() {
+            tokio::process::Command::new(shell)
+        } else {
             let mut command = tokio::process::Command::new(
                 std::env::current_exe().context("missing current executable path")?,
             );
@@ -709,46 +1123,7 @@ fn spawn(
             .env("NO_COLOR", "1")
             .env("PAGER", "cat")
             .env("GIT_PAGER", "cat");
-        command
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-        #[cfg(windows)]
-        let job = Arc::new(win::JobObject::create()?);
-        // Unlike post-spawn assignment, suspended launch cannot miss a child
-        // created immediately by pwsh. Failure is explicit, never uncontained.
-        #[cfg(windows)]
-        let mut child = job.spawn_contained(&mut command)?;
-        #[cfg(unix)]
-        let (mut child, job) = unix::ProcessGroup::spawn_contained(&mut command)?;
-        #[cfg(unix)]
-        let job = Arc::new(job);
-        let stdout = child.stdout.take().context("missing stdout")?;
-        let stderr = child.stderr.take().context("missing stderr")?;
-        let readers = vec![
-            read_pipe(stdout, Arc::clone(&state), id),
-            read_pipe(stderr, Arc::clone(&state), id),
-        ];
-        let wait_state = Arc::clone(&state);
-        let wait_job = Arc::clone(&job);
-        tokio::spawn(async move {
-            let result = async {
-                let status = child.wait().await?;
-                wait_job.preserve_descendants()?;
-                #[cfg(windows)]
-                let code = status.code().unwrap_or(-1);
-                #[cfg(unix)]
-                let code = unix::exit_code(status);
-                Ok(code)
-            }
-            .await;
-            State::exited(&wait_state, id, result);
-        });
-        Ok(Session {
-            state,
-            backend: Backend::Pipe(job),
-            readers,
-        })
+        spawn_pipe_session(command, id, false, false, script, &mut log)
     }
 }
 
@@ -790,6 +1165,8 @@ enum Operation {
         cmd: String,
         cwd: PathBuf,
         tty: bool,
+        #[serde(default)]
+        direct: Option<Box<direct::DirectExec>>,
     },
     Write {
         session_id: u64,
@@ -874,6 +1251,73 @@ fn run_conpty_utf8_exec(shell: &OsStr, args: &[OsString]) -> ! {
     }
 }
 
+#[cfg(windows)]
+fn run_utf8_direct_exec(meta_json: &OsStr, direct_args: &[OsString]) -> ! {
+    const CP_UTF8: u32 = 65001;
+    unsafe {
+        winapi::um::wincon::SetConsoleCP(CP_UTF8);
+        winapi::um::wincon::SetConsoleOutputCP(CP_UTF8);
+        SetConsoleCtrlHandler(Some(ignore_console_interrupt), 1);
+    }
+    let _ = clear_std_handle_inherit();
+    let Some(meta_str) = meta_json.to_str() else {
+        let _ = writeln!(std::io::stderr(), "Invalid direct-exec metadata encoding");
+        std::process::exit(1);
+    };
+    let meta: Utf8DirectSpec = match serde_json::from_str(meta_str) {
+        Ok(m) => m,
+        Err(error) => {
+            let _ = writeln!(std::io::stderr(), "Invalid direct-exec metadata: {error}");
+            std::process::exit(1);
+        }
+    };
+    let mut target = std::process::Command::new(&meta.resolved);
+    target.args(direct_args).current_dir(&meta.direct_cwd);
+    if meta.discard_stderr {
+        target.stderr(Stdio::null());
+    }
+    for (k, v) in &meta.env {
+        match v {
+            Some(val) => {
+                target.env(k, val);
+            }
+            None => {
+                target.env_remove(k);
+            }
+        }
+    }
+    match target.status() {
+        Ok(status) => {
+            let mut code = status.code().unwrap_or(1);
+            if meta.normalize_exit_code && code != 0 {
+                code = 1;
+            }
+            std::process::exit(code);
+        }
+        Err(_) => {
+            // Target never started: fall back to PowerShell in-process with the shim's
+            // unmodified original cwd, environment, and inherited stdout/stderr.
+            let mut fallback = std::process::Command::new(&meta.shell);
+            fallback
+                .args([
+                    "-NoLogo",
+                    "-NoProfile",
+                    "-NonInteractive",
+                    "-Command",
+                    &meta.cmd,
+                ])
+                .current_dir(&meta.orig_cwd);
+            match fallback.status() {
+                Ok(status) => std::process::exit(status.code().unwrap_or(1)),
+                Err(error) => {
+                    let _ = writeln!(std::io::stderr(), "Failed to launch shell: {error}");
+                    std::process::exit(1);
+                }
+            }
+        }
+    }
+}
+
 fn main() -> Result<()> {
     let raw_args: Vec<OsString> = std::env::args_os().collect();
     match raw_args.get(1).and_then(|arg| arg.to_str()) {
@@ -881,6 +1325,11 @@ fn main() -> Result<()> {
         Some("--conpty-utf8-exec") => {
             let shell = raw_args.get(2).context("missing shell executable")?;
             run_conpty_utf8_exec(shell, &raw_args[3..]);
+        }
+        #[cfg(windows)]
+        Some("--utf8-direct-exec") => {
+            let meta_json = raw_args.get(2).context("missing direct-exec metadata")?;
+            run_utf8_direct_exec(meta_json, &raw_args[3..]);
         }
         Some("--fs-bridge") => {
             #[cfg(windows)]
@@ -956,8 +1405,9 @@ async fn bridge_main() -> Result<()> {
                 cmd,
                 cwd,
                 tty,
+                direct,
             } => {
-                let session = spawn(&shell, &log_dir, id, &cmd, &cwd, tty)?;
+                let session = spawn(&shell, &log_dir, id, &cmd, &cwd, tty, direct.as_deref())?;
                 sessions.insert(id, session);
                 Ok(Value::Null)
             }
@@ -1029,7 +1479,7 @@ mod tests {
         assert!(!path.exists());
 
         for tty in [false, true] {
-            assert!(spawn(Path::new("invalid\0shell"), &dir, 1, &cmd, &dir, tty).is_err());
+            assert!(spawn(Path::new("invalid\0shell"), &dir, 1, &cmd, &dir, tty, None).is_err());
             assert!(!path.exists(), "failed spawn retained the script");
         }
         std::fs::remove_file(dir.join("1.log"))?;

@@ -1,5 +1,15 @@
 # Changelog
 
+## [0.1.19] - 2026-12-09
+
+- **Transparent direct external-command execution fast-path (`src/terminal/direct-exec.ts`, `src/terminal/runtime.ts`, `src/terminal/native/src/direct.rs`, `src/terminal/native/src/main.rs`)**:
+  - Added a fail-closed cross-platform planner (`planDirectExec`) and native Rust resolver inside `pi-prime-terminal` that spawns simple non-TTY external commands directly—bypassing `pwsh.exe` (~270–350 ms cold startup on Windows) and `bash` while preserving Job Object / process-group containment, background sessions, `Ctrl+C` interrupts, streaming output budgets, and 16 MiB session logs (opt out with `PI_PRIME_FAST_PATH=0`, no new tools or prompt changes).
+  - Supports transparent leading `cd`/`Set-Location`/`Push-Location` (rejecting mid-path `..` traversal and verifying directory existence + Unix `X_OK`), leading `$env:NAME=val`/`export`/inline `NAME=val` assignments (with null-prototype env maps and full shell-reserved/read-only/dynamic variable guards), optional Windows `&` call operator, post-program standalone `2>$null` / `2>/dev/null`, and trailing `; exit $LASTEXITCODE` / `; exit $?` (matching PowerShell's non-zero-to-1 exit-code normalization when omitted), while strictly failing closed on shell builtins, PowerShell approved-verb cmdlets/aliases/legacy-quoting executables (`cmd`, `cscript`, `wscript`, `find`, `sqlcmd`, `msiexec`), pipelines, expansions, globs, Unicode whitespace, leading-quote splits, and non-ASCII edge cases.
+  - Matched PowerShell 7 and Bash executable resolution semantics inside a bounded 50 ms background probe (`run_bounded_probe`) with `(mtime, len)` cache invalidation: Windows searches `PATH` verbatim per directory (`.ps1` shadow check before `PATHEXT`, exact raw `PATHEXT` and raw `;`-split `PATH`, UNC fail-closed, `AppExecLink`/reparse stop guards, no bare-`cwd` fallback, and PE header validation requiring `IMAGE_SUBSYSTEM_WINDOWS_CUI` console binaries with `FILE_READ_DATA | FILE_EXECUTE` access); Unix enforces `X_OK`, strips inherited `BASH_ENV`, exports `PWD`/`OLDPWD`, fails closed on `EXECIGNORE`/`~` `PATH` entries, and falls back cleanly on loader/exec failures (`ENOEXEC`, missing interpreter, corrupt PE, SxS errors).
+  - **Windows UTF-8 console shim elision & zero-pipe in-shim fallback (`main.rs`, `direct.rs`)**:
+    - Elides the extra `pi-prime-terminal.exe --utf8-exec` wrapper process for non-TTY pipe spawns when both `GetACP()` and `GetOEMCP()` are already `65001` (UTF-8).
+    - On non-UTF-8 Windows locales (such as CP 936/437/932), routes direct execution through `--utf8-direct-exec`, which switches the child's console to CP 65001 first, attempts direct `CreateProcessW` once, and falls back in-process to `pwsh.exe` with the original `cwd`/env/stderr only if `CreateProcessW` fails before starting the target—avoiding bridge-thread waits and double-execution races.
+
 ## [0.1.18] - 2026-12-08
 
 - **Model selector `editor.onSubmit` interop fix (`model-selector.ts`)** (#1):
