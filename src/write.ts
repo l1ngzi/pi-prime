@@ -1,7 +1,7 @@
 import { mkdir, stat } from "node:fs/promises";
 import { dirname } from "node:path";
 import { createWriteToolDefinition, type ExtensionAPI } from "@earendil-works/pi-coding-agent";
-import { resolveFilePath, mutateFile, validateWritePath, validateWriteText, writeTextFile, type FileMutationOutcome } from "./file-contract.ts";
+import { assertRegularStats, resolveFilePath, mutateFile, validateWritePath, validateWriteText, writeTextFile, type FileMutationOutcome } from "./file-contract.ts";
 
 export default function write(pi: ExtensionAPI): void {
 	const builtin = createWriteToolDefinition(process.cwd());
@@ -17,12 +17,15 @@ export default function write(pi: ExtensionAPI): void {
 			const existed = await mutateFile(path, async () => {
 				signal?.throwIfAborted();
 				await mkdir(dirname(path), { recursive: true });
-				const exists = await stat(path).then(() => true, (error: NodeJS.ErrnoException) => {
+				const exists = await stat(path).then(info => {
+					assertRegularStats(info, path, "write");
+					return true;
+				}, (error: NodeJS.ErrnoException) => {
 					if (error.code !== "ENOENT") throw error;
 					return false;
 				});
 				signal?.throwIfAborted();
-				await writeTextFile(path, args.content);
+				await writeTextFile(path, args.content, { signal });
 				return exists;
 			});
 			const crlf = args.content.includes("\r\n"), lf = /(?<!\r)\n/.test(args.content);

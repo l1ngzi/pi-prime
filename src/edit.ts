@@ -1,7 +1,6 @@
-import { readFile } from "node:fs/promises";
 import { isAbsolute, relative } from "node:path";
 import { createEditToolDefinition, generateDiffString, generateUnifiedPatch, type EditToolDetails, type EditToolInput, type ExtensionAPI } from "@earendil-works/pi-coding-agent";
-import { decodeUtf8Text, mutateFile, resolveFilePath, validateWritePath, validateWriteText, writeTextFile, type FileMutationOutcome } from "./file-contract.ts";
+import { decodeUtf8Text, mutateFile, openRegularForRead, resolveFilePath, validateWritePath, validateWriteText, writeTextFile, type FileMutationOutcome } from "./file-contract.ts";
 
 export type Edit = EditToolInput["edits"][number];
 const toLF = (text: string) => text.replace(/\r\n?/g, "\n");
@@ -76,7 +75,16 @@ export default function edit(pi: ExtensionAPI): void {
 			else path = path.replace(/^@/, "");
 			return mutateFile(absolute, async () => {
 				signal?.throwIfAborted();
-				const bytes = await readFile(absolute);
+				const { handle } = await openRegularForRead(absolute, "edit");
+				let readStats!: { dev: bigint; ino: bigint; size: bigint; mtimeNs: bigint };
+				let bytes!: Buffer;
+				try {
+					const st = await handle.stat({ bigint: true });
+					readStats = { dev: st.dev, ino: st.ino, size: st.size, mtimeNs: st.mtimeNs };
+					bytes = await handle.readFile();
+				} finally {
+					await handle.close();
+				}
 				let before: string, after: string;
 				const bom = bytes.subarray(0, 3).equals(Buffer.from([0xef, 0xbb, 0xbf])) ? "\uFEFF" : "";
 				try {
@@ -89,7 +97,7 @@ export default function edit(pi: ExtensionAPI): void {
 				const oldLF = toLF(before), newLF = toLF(after);
 				const details = { ...generateDiffString(oldLF, newLF), patch: generateUnifiedPatch(path, oldLF, newLF), path, changed: true };
 				signal?.throwIfAborted();
-				await writeTextFile(absolute, bom + after);
+				await writeTextFile(absolute, bom + after, { signal, expectedIdentity: readStats });
 				return { content: [{ type: "text", text: `Successfully replaced ${edits.length} block(s) in ${path}.` }], details };
 			});
 		},

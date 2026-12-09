@@ -91,24 +91,28 @@ async function customIgnores(plan: ShellPlan) {
   return false;
 }
 // Obtain the localized diagnostic without repeating a recursive walk.
-const missMessages = new Map<string, Promise<string>>();
-function noMatchMessage(style: "where" | "dir", cwd: string) {
+// Cache only resolved diagnostics so concurrent callers keep independent AbortSignals and timeouts.
+const missMessages = new Map<string, string>();
+function noMatchMessage(style: "where" | "dir", cwd: string, signal?: AbortSignal): Promise<string> {
   const cached = missMessages.get(style);
-  if (cached) return cached;
-  const result = new Promise<string>((res, reject) => {
+  if (cached !== undefined) return Promise.resolve(cached);
+  if (signal?.aborted) return Promise.reject(signal.reason ?? new Error("Aborted"));
+  return new Promise<string>((res, reject) => {
     const binary = join(process.env.SystemRoot!, "System32", style === "where" ? "where.exe" : "cmd.exe");
     execFile(
       binary,
       style === "where" ? [randomUUID()] : ["/d", "/c", "dir", "/b", randomUUID()],
-      { cwd, env: { ...process.env, PATH: dirname(binary) }, windowsHide: true },
+      { cwd, env: { ...process.env, PATH: dirname(binary) }, windowsHide: true, timeout: 5_000, signal },
       (error, _out, err) => {
-        if (error?.code === 1 && err) res(err);
-        else reject(new Error("Missing shell diagnostic"));
+        if (error?.code === 1 && err) {
+          missMessages.set(style, err);
+          res(err);
+        } else {
+          reject(error?.name === "AbortError" ? error : new Error("Missing shell diagnostic"));
+        }
       },
     );
   });
-  missMessages.set(style, result);
-  return result;
 }
 function displayPath(t: Target, rel: string, style: string) {
   const native = windows ? rel.replaceAll("/", sep) : rel;
@@ -1612,7 +1616,7 @@ export async function tryExecuteFastPath(
     const result = await outputRows(rows, stages, member, plan, ctx);
     let diagnostic = "";
     if ((plan.source.style === "where" || plan.source.style === "dir") && code === 1 && !plan.silent)
-      diagnostic = await noMatchMessage(plan.source.style, plan.cwd);
+      diagnostic = await noMatchMessage(plan.source.style, plan.cwd, ctx.signal);
     if (
       plan.stages.length &&
       !(windows && plan.lastExit && !plan.stages.some((s) => s.op === "wc" || s.op === "linegrep"))

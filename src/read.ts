@@ -1,12 +1,87 @@
-import { constants } from "node:fs";
+import { constants, type Stats } from "node:fs";
 import { isUtf8 } from "node:buffer";
-import { access, open, readFile } from "node:fs/promises";
-import { createReadToolDefinition, detectSupportedImageMimeTypeFromFile, DEFAULT_MAX_BYTES, type ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import { access, type FileHandle } from "node:fs/promises";
+import { createReadToolDefinition, DEFAULT_MAX_BYTES, type ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
-import { hasUtf16Bom } from "./file-contract.ts";
+import { hasUtf16Bom, openRegularForRead, validateDevicePath } from "./file-contract.ts";
 
 const resizeOmission = "[Image omitted: could not be resized below the inline image size limit.]";
 const decodeOmission = "[Image omitted: file could not be decoded or processed as a valid image.]";
+const IMAGE_SNIFF_BYTES = 4100;
+const PNG_SIGNATURE = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a];
+
+function startsWithBytes(buffer: Buffer, bytes: readonly number[]): boolean {
+	if (buffer.length < bytes.length) return false;
+	return bytes.every((byte, index) => buffer[index] === byte);
+}
+
+function startsWithAscii(buffer: Buffer, offset: number, text: string): boolean {
+	if (buffer.length < offset + text.length) return false;
+	for (let index = 0; index < text.length; index++) {
+		if (buffer[offset + index] !== text.charCodeAt(index)) return false;
+	}
+	return true;
+}
+
+const MAX_PNG_CHUNK_HOPS = 65_536;
+
+async function isStaticPng(buffer: Buffer, handle: FileHandle, fileSize: number): Promise<boolean> {
+	if (buffer.length < 16 || buffer.readUInt32BE(PNG_SIGNATURE.length) !== 13 || !startsWithAscii(buffer, 12, "IHDR")) return false;
+	let offset = PNG_SIGNATURE.length;
+	let hops = 0;
+	const header = Buffer.alloc(8);
+	while (hops++ < MAX_PNG_CHUNK_HOPS) {
+		let chunkLength: number;
+		let type: string;
+		if (offset + 8 <= buffer.length) {
+			chunkLength = buffer.readUInt32BE(offset);
+			type = buffer.subarray(offset + 4, offset + 8).toString("latin1");
+		} else {
+			if (fileSize > 0 && offset + 8 > fileSize) return true;
+			const { bytesRead } = await handle.read(header, 0, 8, offset);
+			if (bytesRead < 8) return true;
+			chunkLength = header.readUInt32BE(0);
+			type = header.subarray(4, 8).toString("latin1");
+		}
+		if (type === "acTL") return false;
+		if (type === "IDAT" || type === "IEND") return true;
+		const next = offset + 8 + chunkLength + 4;
+		if (next <= offset || (fileSize > 0 && next > fileSize)) return true;
+		offset = next;
+	}
+	// Fail closed if we hit the scan cap before seeing IDAT/IEND/EOF so an unseen acTL cannot slip through.
+	return false;
+}
+
+function isValidBmp(buffer: Buffer): boolean {
+	if (buffer.length < 26) return false;
+	const declaredSize = buffer.readUInt32LE(2);
+	const pixelOffset = buffer.readUInt32LE(10);
+	const dibSize = buffer.readUInt32LE(14);
+	if (declaredSize !== 0 && declaredSize < 26) return false;
+	if (pixelOffset < 14 + dibSize) return false;
+	if (declaredSize !== 0 && pixelOffset >= declaredSize) return false;
+	let planes: number;
+	let bpp: number;
+	if (dibSize === 12) {
+		planes = buffer.readUInt16LE(22);
+		bpp = buffer.readUInt16LE(24);
+	} else if (dibSize >= 40 && dibSize <= 124) {
+		if (buffer.length < 30) return false;
+		planes = buffer.readUInt16LE(26);
+		bpp = buffer.readUInt16LE(28);
+	} else return false;
+	return planes === 1 && [1, 4, 8, 16, 24, 32].includes(bpp);
+}
+
+async function detectImageMimeTypeFromHandle(buffer: Buffer, handle: FileHandle, fileSize: number): Promise<string | null> {
+	if (startsWithBytes(buffer, [0xff, 0xd8, 0xff])) return buffer[3] === 0xf7 ? null : "image/jpeg";
+	if (startsWithBytes(buffer, PNG_SIGNATURE)) return (await isStaticPng(buffer, handle, fileSize)) ? "image/png" : null;
+	if (startsWithAscii(buffer, 0, "GIF87a") || startsWithAscii(buffer, 0, "GIF89a")) return "image/gif";
+	if (startsWithAscii(buffer, 0, "RIFF") && startsWithAscii(buffer, 8, "WEBP")) return "image/webp";
+	if (startsWithAscii(buffer, 0, "BM") && isValidBmp(buffer)) return "image/bmp";
+	return null;
+}
 
 function assertPositiveInt(value: number | undefined, name: string): void {
 	if (value !== undefined && (!Number.isSafeInteger(value) || value < 1)) {
@@ -53,28 +128,51 @@ export default function read(pi: ExtensionAPI): void {
 			function checkOffset() {
 				if (line > Math.max(1, totalLines())) throw new Error(`Offset ${line} is beyond end of file (${totalLines()} lines total).`);
 			}
+			let opened: { path: string; handle: FileHandle; stats: Stats } | undefined;
+			const takeOpened = async (path: string) => {
+				if (opened && opened.path === path) {
+					const current = opened;
+					opened = undefined;
+					return current;
+				}
+				if (opened) {
+					const stale = opened;
+					opened = undefined;
+					await stale.handle.close().catch(() => {});
+				}
+				return { path, ...(await openRegularForRead(path, "read")) };
+			};
 			const tool = createReadToolDefinition(ctx.cwd, { autoResizeImages: pi.getSettings().images?.autoResize, operations: {
-				access: path => access(path, constants.R_OK),
+				async access(path) {
+					validateDevicePath(path);
+					await access(path, constants.R_OK);
+				},
 				async detectImageMimeType(path) {
-					const mime = await detectSupportedImageMimeTypeFromFile(path);
+					const current = await openRegularForRead(path, "read");
+					opened = { path, ...current };
+					const sniff = Buffer.alloc(IMAGE_SNIFF_BYTES);
+					const { bytesRead } = await current.handle.read(sniff, 0, IMAGE_SNIFF_BYTES, 0);
+					const mime = await detectImageMimeTypeFromHandle(sniff.subarray(0, bytesRead), current.handle, current.stats.size);
 					isTextFile = !mime;
 					return mime;
 				},
 				async readFile(path) {
-					const buffer = await readFile(path);
-					if (isTextFile) {
-						scanText(path, buffer);
-						checkOffset();
-					} else imageBytes = buffer.length;
-					return buffer;
+					const { handle } = await takeOpened(path);
+					try {
+						const buffer = await handle.readFile();
+						if (isTextFile) {
+							scanText(path, buffer);
+							checkOffset();
+						} else imageBytes = buffer.length;
+						return buffer;
+					} finally { await handle.close(); }
 				},
 				async *createReadStream(path) {
-					const handle = await open(path, "r");
+					const { handle, stats } = await takeOpened(path);
 					try {
-						const stats = await handle.stat();
 						const end = stats.isFile() && stats.size > 0 ? stats.size - 1 : undefined;
 						// A stream signal can fire before the iterator listens for errors. Pi checks it between chunks.
-						for await (const chunk of handle.createReadStream({ end, autoClose: false })) {
+						for await (const chunk of handle.createReadStream({ start: 0, end, autoClose: false })) {
 							scanText(path, chunk);
 							yield chunk;
 							// An explicit window needs a continuation offset, not an exact
@@ -88,7 +186,16 @@ export default function read(pi: ExtensionAPI): void {
 					} finally { await handle.close(); }
 				},
 			} });
-			const result = await tool.execute(id, args, signal, onUpdate, ctx);
+			let result: Awaited<ReturnType<typeof tool.execute>>;
+			try {
+				result = await tool.execute(id, args, signal, onUpdate, ctx);
+			} finally {
+				if (opened) {
+					const leftover = opened;
+					opened = undefined;
+					await leftover.handle.close().catch(() => {});
+				}
+			}
 			if (!isTextFile) {
 				const maxBytes = ctx.model?.inputLimits?.images?.resize?.maxBytes ?? 4.5 * 1024 * 1024;
 				if (Math.ceil(imageBytes / 3) * 4 >= maxBytes || result.content.some(part => part.type === "image")

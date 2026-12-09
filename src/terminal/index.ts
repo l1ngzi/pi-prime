@@ -119,11 +119,12 @@ export default function betterTerminal(pi: ExtensionAPI): void {
   const shell = windows ? "PowerShell" : "Bash";
   let runtime: TerminalRuntime | undefined;
   let ended = false;
-  const get = async () => {
+  const get = async (signal?: AbortSignal) => {
+    signal?.throwIfAborted();
     if (ended) throw new Error("terminal session has ended");
     if (!runtime || runtime.failed) runtime = new TerminalRuntime();
     const active = runtime;
-    await active.ready;
+    await active.waitReady(signal);
     return active;
   };
   const stop = async () => {
@@ -172,13 +173,12 @@ export default function betterTerminal(pi: ExtensionAPI): void {
     async execute(_id, params, signal, onUpdate, ctx) {
       assertInt(params.yield_time_ms, "yield_time_ms", 0);
       assertInt(params.max_output_tokens, "max_output_tokens", 0);
-      const active = await get();
-      const output = await explainEarlyCancel(active.exec({
+      const output = await explainEarlyCancel(get(signal).then(active => active.exec({
         ...params,
         cwd: params.workdir === undefined ? ctx.cwd : resolveFilePath(params.workdir, ctx.cwd),
         signal,
         update: onUpdate ? output => onUpdate(result(output)) : undefined,
-      }), signal, "Cancelled before launch; the command did not start.");
+      })), signal, "Cancelled before launch; the command did not start.");
       return result(output);
     },
     ...execRenderers,
@@ -212,8 +212,7 @@ export default function betterTerminal(pi: ExtensionAPI): void {
       assertRequiredInt(params.session_id, "session_id", 1);
       assertInt(params.yield_time_ms, "yield_time_ms", 0);
       assertInt(params.max_output_tokens, "max_output_tokens", 0);
-      const active = await get();
-      const output = await explainEarlyCancel(active.write({ ...params, signal, update: onUpdate ? output => onUpdate(result(output)) : undefined }),
+      const output = await explainEarlyCancel(get(signal).then(active => active.write({ ...params, signal, update: onUpdate ? output => onUpdate(result(output)) : undefined })),
         signal, `Cancelled before reaching session ${params.session_id}; no input was sent.`);
       return result(output);
     },
@@ -238,11 +237,12 @@ export default function betterTerminal(pi: ExtensionAPI): void {
       })),
     }),
     executionMode: "parallel",
-    async execute(_id, { action = "list", session_id }) {
+    async execute(_id, { action = "list", session_id }, signal) {
       assertInt(session_id, "session_id", 1);
       if (action === "close" && session_id === undefined) throw new Error("action=close requires session_id. Use action=list to find it.");
       if (action === "list" && session_id !== undefined) throw new Error("Use action=close with session_id to close a session, or action=list without an ID to list sessions.");
-      const active = await get();
+      const active = await get(signal);
+      signal?.throwIfAborted();
       const status = action === "close" ? await active.close(session_id!) : undefined;
       const details = { ...(status ? { closed_session_id: session_id, close_status: status } : {}), sessions: active.list() };
       return { content: [{ type: "text", text: [status ? closeNotes[status] : "", JSON.stringify(details)].filter(Boolean).join("\n") }], details, structuredContent: details };

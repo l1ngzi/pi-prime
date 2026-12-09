@@ -1,12 +1,14 @@
 import assert from "node:assert/strict";
 import { Check } from "typebox/value";
-import { mkdtemp, open, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, open, rm, symlink, writeFile } from "node:fs/promises";
+import { execFileSync, spawnSync } from "node:child_process";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { createJiti } from "jiti";
 import * as sdk from "@earendil-works/pi-coding-agent";
 import { createReadToolDefinition, type ExtensionAPI, type ExtensionToolContext, type ReadToolInput, type ToolDefinition } from "@earendil-works/pi-coding-agent";
+import { validateDevicePath } from "../src/file-contract.ts";
 import read from "../src/read.ts";
 
 let tool!: ToolDefinition;
@@ -185,4 +187,98 @@ test("read distinguishes empty files, validates paging and counts a final newlin
 	assert.deepEqual(empty.content, [{ type: "text", text: "[Empty file: 0 bytes]" }]);
 	await writeFile(join(directory, "dots.txt"), "...");
 	assert.equal((await execute({ path: "dots.txt" }, ctx)).structuredContent, "...");
+});
+
+test("read rejects Windows device paths, UNC pipes and POSIX FIFOs without blocking while preserving UNC hosts and regular symlinks", async t => {
+	for (const path of [
+		"\\\\.\\pipe\\test",
+		"\\\\?\\pipe\\test",
+		"\\\\?\\mailslot\\box",
+		"\\\\?\\GLOBALROOT\\Device\\Harddisk0",
+		"\\\\?\\Device\\Harddisk0",
+		"\\\\localhost\\pipe\\audit-placeholder",
+		"\\\\?\\UNC\\localhost\\pipe\\audit-placeholder",
+		"//localhost/pipe/audit-placeholder",
+		"\\\\server\\mailslot\\box",
+		"\\\\server\\IPC$\\pipe",
+		"\\\\aux.example.test\\docs\\CON.txt",
+		"C:\\CON",
+		"C:\\dir\\CONIN$",
+		"C:\\dir\\CONOUT$",
+		"C:\\NUL.txt",
+	]) {
+		assert.throws(() => validateDevicePath(path, true), /Unsupported Windows device path/, path);
+	}
+	for (const path of [
+		"C:\\normal\\file.txt",
+		"C:\\dir\\CONIN$.log",
+		"C:\\dir\\CONOUT$.log",
+		"\\\\?\\C:\\long\\file.txt",
+		"\\\\?\\UNC\\server\\share\\file.txt",
+		"\\\\files.example.test\\public\\notes.txt",
+		"\\\\aux.example.test\\docs\\notes.txt",
+		"\\\\?\\UNC\\aux.example.test\\docs\\notes.txt",
+	]) {
+		validateDevicePath(path, true);
+	}
+	const directory = await mkdtemp(join(tmpdir(), "pi-prime-special-read-"));
+	t.after(() => rm(directory, { recursive: true, force: true }));
+	const ctx = { cwd: directory } as ExtensionToolContext;
+	await writeFile(join(directory, "target.txt"), "hello-link\n");
+	if (process.platform === "win32") {
+		await assert.rejects(execute({ path: "\\\\.\\pipe\\pi-prime-nonexistent" }, ctx), /Unsupported Windows device path/);
+		await assert.rejects(execute({ path: "\\\\localhost\\pipe\\pi-prime-nonexistent" }, ctx), /Unsupported Windows device path/);
+		await assert.rejects(execute({ path: "CON" }, ctx), /Unsupported Windows device path/);
+		return;
+	}
+	await symlink(join(directory, "target.txt"), join(directory, "link.txt"));
+	assert.equal((await execute({ path: "link.txt" }, ctx)).structuredContent, "hello-link\n");
+	const fifo = join(directory, "blocked.fifo");
+	execFileSync("mkfifo", [fifo]);
+	// Execute FIFO read inside a bounded child process so any blocking regression fails promptly instead of hanging CI.
+	const childExecArgv = process.execArgv.filter(arg => arg !== "--test" && !arg.startsWith("--test-"));
+	const probe = spawnSync(process.execPath, [
+		...childExecArgv,
+		"--input-type=module",
+		"-e",
+		`
+			import assert from "node:assert/strict";
+			import read from ${JSON.stringify(new URL("../src/read.ts", import.meta.url).href)};
+			let tool;
+			read({ getSettings: () => ({}), registerTool: d => { tool = d; } });
+			await assert.rejects(tool.execute("fifo-read", { path: ${JSON.stringify(fifo)} }, undefined, undefined, { cwd: ${JSON.stringify(directory)} }), /special file/);
+		`,
+	], { encoding: "utf8", timeout: 3000 });
+	assert.equal(probe.signal, null, `reading an unwritten FIFO timed out or was killed: ${probe.stderr}`);
+	assert.equal(probe.status, 0, `FIFO read child failed: stdout=${probe.stdout}\nstderr=${probe.stderr}`);
+});
+
+test("read walks PNG chunks past the 4100-byte sniff window so APNG with large metadata is not treated as static PNG", async t => {
+	const directory = await mkdtemp(join(tmpdir(), "pi-prime-apng-"));
+	t.after(() => rm(directory, { recursive: true, force: true }));
+	t.mock.method(api, "getSettings", () => ({ images: { autoResize: false } }));
+	const ctx = { cwd: directory, model: { id: "vision", input: ["text", "image"] } } as ExtensionToolContext;
+	const basePng = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGMQMgkDAAD4AJ3MaiF4AAAAAElFTkSuQmCC", "base64");
+	const pngChunk = (type: string, data: Buffer) => {
+		const len = Buffer.alloc(4);
+		len.writeUInt32BE(data.length, 0);
+		return Buffer.concat([len, Buffer.from(type, "ascii"), data, Buffer.alloc(4)]);
+	};
+	const largeMeta = pngChunk("iTXt", Buffer.alloc(5120, 0x61));
+	const actl = pngChunk("acTL", Buffer.from([0, 0, 0, 2, 0, 0, 0, 0]));
+	const staticWithMeta = Buffer.concat([basePng.subarray(0, 33), largeMeta, basePng.subarray(33)]);
+	const apngWithMeta = Buffer.concat([basePng.subarray(0, 33), largeMeta, actl, basePng.subarray(33)]);
+	await writeFile(join(directory, "static-meta.png"), staticWithMeta);
+	await writeFile(join(directory, "apng-meta.png"), apngWithMeta);
+
+	const staticResult = await execute({ path: "static-meta.png" }, ctx);
+	assert.equal(staticResult.content.find(part => part.type === "image")?.mimeType, "image/png");
+	await assert.rejects(execute({ path: "apng-meta.png" }, ctx), /NUL/);
+
+	// R2-019/R2-020: APNG with >1024 small tEXt chunks before acTL must still be recognized as animated (not static image/png).
+	const tinyText = pngChunk("tEXt", Buffer.from("k\0v"));
+	const manyTexts = Buffer.concat(Array.from({ length: 1030 }, () => tinyText));
+	const apngManyChunks = Buffer.concat([basePng.subarray(0, 33), manyTexts, actl, basePng.subarray(33)]);
+	await writeFile(join(directory, "apng-many-chunks.png"), apngManyChunks);
+	await assert.rejects(execute({ path: "apng-many-chunks.png" }, ctx), /NUL/);
 });

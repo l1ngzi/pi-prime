@@ -1,4 +1,6 @@
 import assert from "node:assert/strict";
+import { execFileSync, spawnSync } from "node:child_process";
+import { constants } from "node:fs";
 import { mkdtemp, readFile, readdir, rm } from "node:fs/promises";
 import fs from "node:fs/promises";
 import { syncBuiltinESMExports } from "node:module";
@@ -7,7 +9,7 @@ import { tmpdir } from "node:os";
 import test from "node:test";
 import type { ExtensionAPI, ExtensionToolContext, ToolDefinition } from "@earendil-works/pi-coding-agent";
 import write from "../src/write.ts";
-import { validateWritePath } from "../src/file-contract.ts";
+import { validateWritePath, writeTextFile } from "../src/file-contract.ts";
 
 let tool!: ToolDefinition;
 await write({ registerTool: definition => { tool = definition as ToolDefinition; } } as ExtensionAPI);
@@ -34,10 +36,180 @@ test("write receipts distinguish queued creation and replacement and retain requ
 	}
 });
 
-test("Windows path checks cover normal, extended, device and alternate-stream names", () => {
-	for (const path of ["C:\\file.txt", "\\\\server\\share\\中文.txt", "\\\\?\\C:\\file.txt", "\\\\?\\UNC\\server\\share\\file.txt"]) validateWritePath(path, true);
-	for (const path of ["C:\\CON", "C:\\aux.txt", "C:\\file:stream", "C:\\a<b>", "C:\\trailing.", "C:\\LPT1"]) assert.throws(() => validateWritePath(path, true), /Unsupported Windows file name/);
+test("Windows path checks cover normal, extended, UNC hosts, pipes, device and alternate-stream names", () => {
+	for (const path of [
+		"C:\\file.txt",
+		"C:\\dir\\CONIN$.log",
+		"C:\\dir\\CONOUT$.log",
+		"\\\\server\\share\\中文.txt",
+		"\\\\?\\C:\\file.txt",
+		"\\\\?\\UNC\\server\\share\\file.txt",
+		"\\\\aux.example.test\\docs\\notes.txt",
+		"\\\\?\\UNC\\aux.example.test\\docs\\notes.txt",
+		"\\\\build.example.test\\docs\\notes.txt",
+	]) validateWritePath(path, true);
+	for (const path of [
+		"C:\\CON",
+		"C:\\CONIN$",
+		"C:\\CONOUT$",
+		"C:\\aux.txt",
+		"C:\\file:stream",
+		"C:\\a<b>",
+		"C:\\trailing.",
+		"C:\\LPT1",
+		"\\\\.\\pipe\\test",
+		"\\\\?\\pipe\\test",
+		"\\\\?\\mailslot\\box",
+		"\\\\?\\GLOBALROOT\\Device",
+		"\\\\localhost\\pipe\\audit-placeholder",
+		"\\\\?\\UNC\\localhost\\pipe\\audit-placeholder",
+		"//localhost/pipe/audit-placeholder",
+		"\\\\server\\mailslot\\box",
+		"\\\\server\\IPC$\\pipe",
+		"\\\\aux.example.test\\docs\\CON.txt",
+	]) assert.throws(() => validateWritePath(path, true), /Unsupported Windows file name/, path);
 	validateWritePath("/tmp/CON", false);
+});
+
+test("write rejects POSIX FIFOs without blocking", { skip: process.platform === "win32" }, async t => {
+	const cwd = await mkdtemp(join(tmpdir(), "pi-prime-write-fifo-"));
+	t.after(() => rm(cwd, { recursive: true, force: true }));
+	const fifo = join(cwd, "blocked.fifo");
+	execFileSync("mkfifo", [fifo]);
+	// Run inside a bounded child process so any blocking regression fails cleanly instead of hanging CI.
+	const childExecArgv = process.execArgv.filter(arg => arg !== "--test" && !arg.startsWith("--test-"));
+	const probe = spawnSync(process.execPath, [
+		...childExecArgv,
+		"--input-type=module",
+		"-e",
+		`
+			import assert from "node:assert/strict";
+			import write from ${JSON.stringify(new URL("../src/write.ts", import.meta.url).href)};
+			let tool;
+			write({ registerTool: d => { tool = d; } });
+			await assert.rejects(tool.execute("write-fifo", { path: ${JSON.stringify(fifo)}, content: "x" }, undefined, undefined, { cwd: ${JSON.stringify(cwd)} }), /special file/);
+		`,
+	], { encoding: "utf8", timeout: 3000 });
+	assert.equal(probe.signal, null, `writing to an unread FIFO timed out or was killed: ${probe.stderr}`);
+	assert.equal(probe.status, 0, `FIFO write child failed: stdout=${probe.stdout}\nstderr=${probe.stderr}`);
+});
+
+test("POSIX writeTextFile validates open fd type before truncate, propagates close EIO, and scopes FIFO ENXIO to open", async t => {
+	const cwd = await mkdtemp(join(tmpdir(), "pi-prime-write-posix-"));
+	t.after(() => rm(cwd, { recursive: true, force: true }));
+	const originalPlatform = Object.getOwnPropertyDescriptor(process, "platform")!;
+	Object.defineProperty(process, "platform", { ...originalPlatform, value: "linux" });
+	t.after(() => { Object.defineProperty(process, "platform", originalPlatform); });
+
+	// 1. Special file discovered via fstat on the opened handle (TOCTOU guard, R1-022): closes handle and skips truncate/writeFile.
+	{
+		let seenFlags: number | string | undefined;
+		let truncated = false;
+		let wrote = false;
+		let closed = false;
+		const openMock = t.mock.method(fs, "open", async (_path: unknown, flags?: number | string) => {
+			seenFlags = flags;
+			return {
+				stat: async () => ({ isFIFO: () => true, isSocket: () => false, isCharacterDevice: () => false, isBlockDevice: () => false }),
+				truncate: async () => { truncated = true; },
+				close: async () => { closed = true; },
+			} as unknown as Awaited<ReturnType<typeof fs.open>>;
+		});
+		const writeMock = t.mock.method(fs, "writeFile", async () => { wrote = true; });
+		syncBuiltinESMExports();
+		try {
+			await assert.rejects(writeTextFile(join(cwd, "swapped-fifo"), "data"), /special file.*This call made no changes\./);
+			assert.equal(typeof seenFlags, "number");
+			assert.notEqual((seenFlags as number) & constants.O_WRONLY, 0);
+			assert.notEqual((seenFlags as number) & constants.O_CREAT, 0);
+			assert.equal((seenFlags as number) & constants.O_TRUNC, 0, "open must not pass O_TRUNC before fstat");
+			if (constants.O_NONBLOCK !== undefined) assert.notEqual((seenFlags as number) & constants.O_NONBLOCK, 0);
+			if (constants.O_NOCTTY !== undefined) assert.notEqual((seenFlags as number) & constants.O_NOCTTY, 0);
+			assert.equal(truncated, false);
+			assert.equal(wrote, false);
+			assert.equal(closed, true);
+		} finally {
+			openMock.mock.restore();
+			writeMock.mock.restore();
+			syncBuiltinESMExports();
+		}
+	}
+
+	// 1b. Existing file keeps its original bytes when fstat fails or when AbortSignal aborts during open/fstat (R2-009, R2-026).
+	{
+		const target = join(cwd, "preserve-before-truncate.txt");
+		await fs.writeFile(target, "before");
+		const origOpen = fs.open;
+		const abortCtl = new AbortController();
+		const openMock = t.mock.method(fs, "open", async (...args: Parameters<typeof origOpen>) => {
+			const h = await origOpen(...args);
+			const origStat = h.stat.bind(h);
+			h.stat = (async (...sArgs: Parameters<typeof origStat>) => {
+				const st = await origStat(...sArgs);
+				abortCtl.abort(new Error("aborted-during-fstat"));
+				return st;
+			}) as typeof origStat;
+			return h;
+		});
+		syncBuiltinESMExports();
+		try {
+			await assert.rejects(writeTextFile(target, "after", { signal: abortCtl.signal }), /aborted-during-fstat/);
+			assert.equal(await readFile(target, "utf8"), "before", "abort before truncate must leave existing bytes untouched");
+		} finally {
+			openMock.mock.restore();
+			syncBuiltinESMExports();
+		}
+	}
+
+	// 2. ENXIO during open() maps to special-file no-changes error, whereas ENXIO during writeFile() after truncate does NOT claim no changes (R1-013).
+	{
+		const openMock = t.mock.method(fs, "open", async () => {
+			throw Object.assign(new Error("ENXIO on open"), { code: "ENXIO" });
+		});
+		syncBuiltinESMExports();
+		try {
+			await assert.rejects(writeTextFile(join(cwd, "unread-fifo"), "data"), /special file.*This call made no changes\./);
+		} finally {
+			openMock.mock.restore();
+			syncBuiltinESMExports();
+		}
+
+		const regularFile = join(cwd, "regular.txt");
+		await fs.writeFile(regularFile, "original");
+		const writeMock = t.mock.method(fs, "writeFile", async () => {
+			throw Object.assign(new Error("injected write ENXIO"), { code: "ENXIO" });
+		});
+		syncBuiltinESMExports();
+		try {
+			await assert.rejects(writeTextFile(regularFile, "replacement"), (error: Error) => {
+				assert.match(error.message, /Read the file to check its current contents before retrying/);
+				assert.doesNotMatch(error.message, /This call made no changes/);
+				return true;
+			});
+		} finally {
+			writeMock.mock.restore();
+			syncBuiltinESMExports();
+		}
+	}
+
+	// 3. Delayed flush error on handle.close() propagates instead of silently reporting success (R1-005).
+	{
+		const realStats = await fs.stat(join(cwd, "regular.txt"));
+		const openMock = t.mock.method(fs, "open", async () => ({
+			stat: async () => realStats,
+			truncate: async () => {},
+			close: async () => { throw Object.assign(new Error("EIO: delayed flush failed"), { code: "EIO" }); },
+		}) as unknown as Awaited<ReturnType<typeof fs.open>>);
+		const writeMock = t.mock.method(fs, "writeFile", async () => {});
+		syncBuiltinESMExports();
+		try {
+			await assert.rejects(writeTextFile(join(cwd, "delayed-eio.txt"), "new content"), /EIO.*Read the file to check its current contents before retrying/);
+		} finally {
+			openMock.mock.restore();
+			writeMock.mock.restore();
+			syncBuiltinESMExports();
+		}
+	}
 });
 
 test("write rejects NUL before creating directories or overwriting a file", async t => {

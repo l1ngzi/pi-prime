@@ -40,6 +40,7 @@ export const MAX_WAIT_MS = 300_000;
 const DEFAULT_COLLECT_MS = 30_000;
 const LIVE_HEARTBEAT_MS = 500;
 const MAX_SESSIONS = 64;
+const LOCK_WAIT_TIMEOUT = Symbol("lockWaitTimeout");
 
 function validateUnicode(text: string, field: string): void {
   if (/[\uD800-\uDFFF]/u.test(text)) throw new Error(`${field} contains an unpaired UTF-16 surrogate.`);
@@ -166,6 +167,10 @@ export class TerminalRuntime {
   private shutdown?: Promise<void>;
 
   get failed(): boolean { return this.failure !== undefined; }
+
+  async waitReady(signal?: AbortSignal): Promise<void> {
+    return abortable(this.ready, signal);
+  }
 
   list(): TerminalSessionInfo[] {
     return [...this.sessions.values()].sort((a, b) => b.lastUsed - a.lastUsed).map(session => ({
@@ -435,7 +440,8 @@ export class TerminalRuntime {
     validateUnicode(options.cmd, "cmd");
     validateUnicode(options.cwd, "cwd");
     options.signal?.throwIfAborted();
-    let waitMs = Math.min(MAX_WAIT_MS, Math.max(0, options.yield_time_ms ?? DEFAULT_WAIT_MS));
+    const waitMs = Math.min(MAX_WAIT_MS, Math.max(0, options.yield_time_ms ?? DEFAULT_WAIT_MS));
+    const deadline = started + waitMs;
     if (!options.tty && waitMs > 0 && process.env.PI_PRIME_FAST_PATH !== "0") {
       const timeout = AbortSignal.timeout(waitMs);
       const signals = [this.fastShutdown.signal, timeout];
@@ -451,20 +457,23 @@ export class TerminalRuntime {
       } catch (error) {
         options.signal?.throwIfAborted();
         if (!timeout.aborted || this.stopped) throw error;
-        // The remaining work needs a resumable session. Its first poll is immediate.
-        waitMs = 0;
       } finally { this.fastRequests.delete(request); }
       options.signal?.throwIfAborted();
     }
     const session = await this.open(options.cmd, options.cwd, options.tty ?? false, options.signal);
     try {
-      options.update?.({
-        wall_time_seconds: Math.round((performance.now() - started) / 100) / 10,
-        output: "",
-        session_id: session.id,
-        original_token_count: 0,
+      // Acquire the initial session lock BEFORE revealing session_id via update(),
+      // so a listener that triggers write() cannot preempt exec's first collect or stall yield_time_ms=0.
+      return await withLock(this.locks, session.id, undefined, () => {
+        options.update?.({
+          wall_time_seconds: Math.round((performance.now() - started) / 100) / 10,
+          output: "",
+          session_id: session.id,
+          original_token_count: 0,
+        });
+        const remainingMs = Math.max(0, deadline - performance.now());
+        return this.collect(session, started, remainingMs, options.max_output_tokens, options.signal, { settleOutput: session.tty && options.yield_time_ms === undefined, polling: true, update: options.update });
       });
-      return await withLock(this.locks, session.id, undefined, () => this.collect(session, started, waitMs, options.max_output_tokens, options.signal, { settleOutput: session.tty && options.yield_time_ms === undefined, polling: true, update: options.update }));
     } finally { session.busy = false; session.lastUsed = performance.now(); }
   }
 
@@ -477,6 +486,18 @@ export class TerminalRuntime {
     validateUnicode(chars, "chars");
     const session = this.sessions.get(options.session_id);
     if (!session) return this.completedResult(options.session_id, started, chars);
+    const yieldMs = Math.min(MAX_WAIT_MS, Math.max(0, options.yield_time_ms ?? (chars ? 250 : session.tty ? 1000 : DEFAULT_COLLECT_MS)));
+    const deadline = started + yieldMs;
+    // A zero-wait pure poll yields immediately when another caller already owns this session's lock,
+    // without queuing behind a long collector or draining bytes after its budget expired.
+    if (!chars && yieldMs === 0 && this.locks.has(session.id)) {
+      return {
+        wall_time_seconds: Math.round((performance.now() - started) / 100) / 10,
+        output: "",
+        session_id: session.id,
+        original_token_count: 0,
+      };
+    }
     const interrupt = chars === "\u0003";
     let pendingInput = chars.length > 0;
     // Input yields older pure polls; Ctrl+C also yields command-response waits.
@@ -492,8 +513,27 @@ export class TerminalRuntime {
       session.pendingInputs--;
       if (interrupt) session.pendingInterrupts--;
     };
+    const contended = this.locks.has(session.id);
+    let lockDeadline: number | undefined;
+    let lockTimer: ReturnType<typeof setTimeout> | undefined;
+    let lockSignal = options.signal;
+    if (contended) {
+      const lockTimeout = new AbortController();
+      const lockBudgetMs = chars && (options.yield_time_ms === undefined || options.yield_time_ms === 0)
+        ? DEFAULT_WAIT_MS
+        : Math.max(0, deadline - performance.now());
+      lockDeadline = performance.now() + lockBudgetMs;
+      lockTimer = setTimeout(() => lockTimeout.abort(LOCK_WAIT_TIMEOUT), lockBudgetMs);
+      lockSignal = options.signal ? AbortSignal.any([options.signal, lockTimeout.signal]) : lockTimeout.signal;
+    }
     try {
-      return await withLock(this.locks, session.id, options.signal, async () => {
+      return await withLock(this.locks, session.id, lockSignal, async () => {
+        clearTimeout(lockTimer);
+        // Re-check monotonic clock after lock handoff: a predecessor releasing on an overloaded
+        // event loop can resume this microtask after lockDeadline before the timer callback fires.
+        if (lockDeadline !== undefined && performance.now() >= lockDeadline) {
+          throw LOCK_WAIT_TIMEOUT;
+        }
         if (this.sessions.get(session.id) !== session) return this.completedResult(session.id, started, chars);
         withdraw();
         session.busy = true;
@@ -506,8 +546,8 @@ export class TerminalRuntime {
             // Only pipe Ctrl+C confirms process-tree termination. A TTY may handle it and continue.
             if (interruptSent && !session.tty) session.terminationReason = "ctrl_c";
           }
-          const yieldMs = Math.min(MAX_WAIT_MS, Math.max(0, options.yield_time_ms ?? (chars ? 250 : session.tty ? 1000 : DEFAULT_COLLECT_MS)));
-          if (yieldMs > 0) {
+          const collectDeadline = !chars || options.yield_time_ms !== undefined ? deadline : performance.now() + yieldMs;
+          if (collectDeadline > performance.now()) {
             options.update?.({
               wall_time_seconds: Math.round((performance.now() - started) / 100) / 10,
               output: "",
@@ -516,10 +556,26 @@ export class TerminalRuntime {
               ...(interruptSent ? { interrupt_sent: true } : {}),
             });
           }
-          return await this.collect(session, started, yieldMs, options.max_output_tokens, options.signal, { settleOutput: session.tty && options.yield_time_ms === undefined, polling: !chars, interruptSent, update: options.update });
+          const collectMs = Math.max(0, collectDeadline - performance.now());
+          return await this.collect(session, started, collectMs, options.max_output_tokens, options.signal, { settleOutput: session.tty && options.yield_time_ms === undefined, polling: !chars, interruptSent, update: options.update });
         } finally { session.busy = false; session.lastUsed = performance.now(); }
       });
-    } finally { withdraw(); }
+    } catch (error) {
+      if (error === LOCK_WAIT_TIMEOUT && !options.signal?.aborted) {
+        if (chars) throw new Error(`Timed out waiting for terminal session ${session.id}; no input was sent.`);
+        if (this.sessions.get(session.id) !== session) return this.completedResult(session.id, started, chars);
+        return {
+          wall_time_seconds: Math.round((performance.now() - started) / 100) / 10,
+          output: "",
+          session_id: session.id,
+          original_token_count: 0,
+        };
+      }
+      throw error;
+    } finally {
+      clearTimeout(lockTimer);
+      withdraw();
+    }
   }
 
   private completedResult(id: number, started: number, chars = ""): TerminalOutput {

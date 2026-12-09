@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
+import cp, { execFileSync } from "node:child_process";
+import { syncBuiltinESMExports } from "node:module";
 import { channel } from "node:diagnostics_channel";
 import { existsSync } from "node:fs";
 import { mkdir, mkdtemp, readFile, rm, symlink, utimes, writeFile } from "node:fs/promises";
@@ -2648,4 +2649,65 @@ test("unordered head early_stop and omit_metadata pushdown semantics", async (t)
   const gciMeta = await tryExecuteFastPath("Get-ChildItem dirA -Recurse -File | Select-Object Name, Length", cwd, ctx);
   assert.ok(gciMeta);
   assert.equal(calls.at(-1)?.options.omit_metadata, undefined);
+});
+
+test("concurrent Windows no-match diagnostics keep independent AbortSignals and cache resolved strings", { skip: !win }, async (t) => {
+  const cwd = await fixture(t);
+  const pending: Array<{ signal?: AbortSignal; cb: (err: NodeJS.ErrnoException | null, stdout: string, stderr: string) => void }> = [];
+  let execCalls = 0;
+  const mockExecFile = t.mock.method(cp, "execFile", ((_bin: string, _args: string[], opts: { signal?: AbortSignal; timeout?: number }, cb: (err: NodeJS.ErrnoException | null, stdout: string, stderr: string) => void) => {
+    execCalls++;
+    assert.equal(opts.timeout, 5_000);
+    pending.push({ signal: opts.signal, cb });
+    opts.signal?.addEventListener("abort", () => {
+      cb(Object.assign(new Error("aborted"), { name: "AbortError" }), "", "");
+    }, { once: true });
+    return {} as ReturnType<typeof cp.execFile>;
+  }) as unknown as typeof cp.execFile);
+  syncBuiltinESMExports();
+  t.after(() => { mockExecFile.mock.restore(); syncBuiltinESMExports(); });
+
+  const mod = await import(`../src/terminal/fast-path.ts?no-match-test=${Date.now()}`) as { tryExecuteFastPath: typeof tryExecuteFastPath };
+  const fakeFs = () => ({
+    treeQuery: async () => ({ entries: [], groups: [], total_matched: 0, truncated: false, error_count: 0 }),
+    shellGrep: async () => ({ matches: [], truncated: false, error_count: 0 }),
+    du: async () => ({ entries: [], truncated: false, error_count: 0 }),
+    shellCulture: async () => ({}),
+  }) as unknown as FsRuntime;
+  const makeCtx = (signal?: AbortSignal) => ({
+    fs: fakeFs,
+    signal,
+    outputDirectory: cwd,
+    allocLogId: () => 1,
+    retainLog: () => {},
+  });
+
+  const ctl1 = new AbortController();
+  const ctl2 = new AbortController();
+  const first = mod.tryExecuteFastPath("cmd /c where /r . absent-r1.xyz", cwd, makeCtx(ctl1.signal));
+  const second = mod.tryExecuteFastPath("cmd /c where /r . absent-r1.xyz", cwd, makeCtx(ctl2.signal));
+  const waitStart = performance.now();
+  while (pending.length < 2 && performance.now() - waitStart < 2000) {
+    await new Promise(resolve => setTimeout(resolve, 10));
+  }
+  assert.equal(execCalls, 2, "concurrent callers must not share an in-flight diagnostic Promise");
+
+  const abortReason = new Error("second-caller-cancelled");
+  ctl2.abort(abortReason);
+  const secondStart = performance.now();
+  await assert.rejects(second, (err) => err === abortReason);
+  assert.ok(performance.now() - secondStart < 200, "second caller must abort immediately without waiting for first");
+
+  // Resolve the first caller and confirm subsequent callers hit the cached string without spawning execFile again.
+  pending[0]!.cb(Object.assign(new Error("exit 1"), { code: 1 }) as unknown as NodeJS.ErrnoException, "", "INFO: Could not find files.\r\n");
+  const firstOut = await first;
+  assert.ok(firstOut);
+  assert.equal(firstOut.exit_code, 1);
+  assert.match(firstOut.output, /INFO: Could not find files/);
+
+  const thirdOut = await mod.tryExecuteFastPath("cmd /c where /r . absent-r1.xyz", cwd, makeCtx());
+  assert.ok(thirdOut);
+  assert.equal(thirdOut.exit_code, 1);
+  assert.match(thirdOut.output, /INFO: Could not find files/);
+  assert.equal(execCalls, 2, "resolved diagnostic string must be cached for later callers");
 });

@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import { test } from "node:test";
 import { stripVTControlCharacters } from "node:util";
 import { existsSync } from "node:fs";
@@ -677,7 +678,7 @@ test("failed scripts preserve unprinted effects and model calls before the full 
     },
   });
   codemode(api);
-  const emit = async (name: string, event: unknown) => { for (const fn of handlers.get(name) ?? []) await fn(event); };
+  const emit = async (name: string, event: unknown) => { for (const fn of handlers.get(name) ?? []) await fn(event, { model: { id: "gpt-offline" } }); };
   const ctx = {
     tools: ["read", "exec_command", "external_action"].map(name => definitions.get(name)!),
     modelRegistry: { getModelOfType: () => ({ provider: "offline", id: "test" }), classify: async () => ({ stopReason: "stop" }) },
@@ -779,4 +780,904 @@ test("codemode allows top-level const/let tools and console bindings and forward
   assert.match(text, /"custom":\s*42/);
   assert.match(text, /"tag":\s*"local"/);
   assert.match(text, /"ok":\s*true/);
+});
+
+test("background codemode preserves exact usage and store writes across agent_end, wait-cancel, and duplicate collect", { timeout: 15_000 }, async t => {
+  const directory = await mkdtemp(join(tmpdir(), "pi-prime-bg-usage-"));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const prevMaxWorkers = process.env.PI_CODEMODE_MAX_WORKERS;
+  process.env.PI_CODEMODE_MAX_WORKERS = "1";
+  t.after(() => {
+    if (prevMaxWorkers === undefined) delete process.env.PI_CODEMODE_MAX_WORKERS;
+    else process.env.PI_CODEMODE_MAX_WORKERS = prevMaxWorkers;
+  });
+  let firstExecutions = 0;
+  let secondExecutions = 0;
+  let releaseFirst!: () => void;
+  let firstStarted!: () => void;
+  let secondStarted!: () => void;
+  const firstGate = new Promise<void>(resolve => { releaseFirst = resolve; });
+  const firstBegan = new Promise<void>(resolve => { firstStarted = resolve; });
+  const secondBegan = new Promise<void>(resolve => { secondStarted = resolve; });
+  const fixedUsage = {
+    input: 10, output: 5, cacheRead: 0, cacheWrite: 0, totalTokens: 15,
+    cost: { input: 0.001, output: 0.002, cacheRead: 0, cacheWrite: 0, total: 0.003 },
+  };
+  const fakeTools = (pi: ExtensionAPI) => {
+    pi.registerTool({
+      name: "metered_step", label: "Metered step", description: "Controllable metered tool.",
+      parameters: Type.Object({ step: Type.Integer() }),
+      async execute(_id, { step }) {
+        if (step === 1) {
+          firstExecutions++;
+          firstStarted();
+          await firstGate;
+          return { content: [{ type: "text", text: "STEP_1_OK" }], details: undefined, usage: fixedUsage };
+        }
+        secondExecutions++;
+        secondStarted();
+        return { content: [{ type: "text", text: "STEP_2_OK" }], details: undefined, usage: fixedUsage };
+      },
+    });
+  };
+  const settingsManager = SettingsManager.inMemory({ extensions: ["-builtin:codemode"] });
+  const loader = new DefaultResourceLoader({
+    cwd: directory, agentDir: directory, settingsManager, extensionFactories: [codemode, fakeTools],
+    noSkills: true, noPromptTemplates: true, noThemes: true, noContextFiles: true,
+  });
+  await loader.reload();
+  const model = { provider: "test", api: "openai-completions" as const, id: "gpt-offline-test", name: "Offline test",
+    baseUrl: "http://127.0.0.1", reasoning: false, input: ["text" as const], contextWindow: 8192, maxTokens: 1024,
+    cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 } };
+  const sessionManager = SessionManager.inMemory(directory);
+  const { session } = await createAgentSession({ cwd: directory, agentDir: directory, settingsManager,
+    resourceLoader: loader, sessionManager, model, tools: ["codemode", "metered_step"] });
+  t.after(async () => {
+    await session.extensionRunner.emit({ type: "session_shutdown", reason: "quit" });
+    session.dispose();
+  });
+  await session.bindExtensions({});
+  session.agent.getApiKey = () => "offline-test";
+
+  const runPrompt = async (code: string, callId: string) => {
+    let first = true;
+    session.agent.streamFunction = () => {
+      const call = first;
+      first = false;
+      const message: AssistantMessage = {
+        role: "assistant", api: model.api, provider: model.provider, model: model.id,
+        content: call ? [{ type: "toolCall", id: callId, name: "codemode", arguments: { code } }] : [{ type: "text", text: "ok" }],
+        stopReason: call ? "toolUse" : "stop", timestamp: Date.now(),
+        usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0,
+          cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
+      };
+      const stream = createAssistantMessageEventStream();
+      stream.push({ type: "done", reason: call ? "toolUse" : "stop", message });
+      return stream;
+    };
+    await session.agent.prompt(`Run ${callId}`);
+    const result = session.messages.find(m => m.role === "toolResult" && m.toolCallId === callId);
+    assert.ok(result?.role === "toolResult");
+    return result;
+  };
+
+  // Turn 1: detach to background after 120ms while metered_step(1) is still in flight; prompt finishes (agent_end fires!).
+  const startResult = await runPrompt(`// @options: {"yield_time_ms": 120}
+const a = await tools.metered_step({ step: 1 });
+const b = await tools.metered_step({ step: 2 });
+store("bg_saved", a + "+" + b);
+return { a, b };`, "bg-usage-1");
+  const startText = startResult.content.filter(c => c.type === "text").map(c => c.text).join("\n");
+  assert.match(startText, /Script running in background/);
+  const jobId = /job_id=(cm_\d+)/.exec(startText)?.[1];
+  assert.ok(jobId, startText);
+  await firstBegan;
+
+  const storeEntries = () => sessionManager.getEntries().filter(entry => entry.type === "custom" && entry.customType === "codemode-store");
+  assert.equal(storeEntries().length, 0);
+
+  // Interrupt a direct collect wait mid-flight: must cancel ONLY the wait and leave the job running and collectable.
+  const codemodeTool = session.agent.state.tools.find(t => t.name === "codemode")!;
+  const waitAbort = new AbortController();
+  const waiting = codemodeTool.execute("interrupted-wait", {
+    code: `// @options: {"job_id": ${JSON.stringify(jobId)}, "yield_time_ms": 5000}\n// wait`,
+  }, waitAbort.signal);
+  await new Promise(resolve => setTimeout(resolve, 40));
+  waitAbort.abort(new Error("user pressed esc"));
+  const waitCancelled = await waiting;
+  assert.equal(waitCancelled.isError, undefined);
+  assert.match(waitCancelled.content.filter(c => c.type === "text").map(c => c.text).join("\n"), /Wait cancelled; script still running in background/);
+
+  // Now allow step 1 to finish AFTER agent_end and wait-cancel; step 2 runs while detached and finishes.
+  releaseFirst();
+  await secondBegan;
+  // Wait for the background script to settle and release the sole worker, then verify store is STILL uncommitted before collect.
+  const preStore = await runPrompt('return { v: load("bg_saved") ?? "missing" };', "check-pre-store");
+  assert.equal(preStore.isError, false);
+  assert.match(preStore.content.filter(c => c.type === "text").map(c => c.text).join("\n"), /"v":"missing"/);
+  assert.equal(storeEntries().length, 0, "store entries must not persist before collection");
+
+  // Verify an already-aborted collect rejects without consuming the job!
+  await assert.rejects(
+    codemodeTool.execute("aborted-collect", { code: `// @options: {"job_id": ${JSON.stringify(jobId)}}\n// wait` }, AbortSignal.abort()),
+    /abort/i,
+  );
+  assert.equal(storeEntries().length, 0);
+
+  // Now collect via a real agent turn.
+  const collected = await runPrompt(`// @options: {"job_id": ${JSON.stringify(jobId)}, "yield_time_ms": 5000}\n// wait`, "bg-usage-collect");
+  assert.equal(collected.isError, false);
+  const collectedText = collected.content.filter(c => c.type === "text").map(c => c.text).join("\n");
+  assert.match(collectedText, /STEP_1_OK/);
+  assert.match(collectedText, /STEP_2_OK/);
+  assert.equal(firstExecutions, 1);
+  assert.equal(secondExecutions, 1);
+  assert.equal(storeEntries().length, 1, "store entry must commit exactly once on collection");
+
+  // Total recorded usage across all toolResult messages must equal exactly 2x fixedUsage (no lost or double-counted usage).
+  const toolResults = session.messages.filter(m => m.role === "toolResult");
+  const totalTokens = toolResults.reduce((sum, m) => sum + (m.usage?.totalTokens ?? 0), 0);
+  const totalCost = toolResults.reduce((sum, m) => sum + (m.usage?.cost.total ?? 0), 0);
+  assert.equal(totalTokens, 30, `expected 30 totalTokens across toolResults, got ${totalTokens}`);
+  assert.ok(Math.abs(totalCost - 0.006) < 1e-9, `expected 0.006 cost, got ${totalCost}`);
+
+  // Store write committed exactly on collection and is readable by subsequent scripts.
+  const postStore = await runPrompt('return { v: load("bg_saved") };', "check-post-store");
+  assert.match(postStore.content.filter(c => c.type === "text").map(c => c.text).join("\n"), /STEP_1_OK\+STEP_2_OK/);
+
+  // Duplicate collect sees tombstone and does not add usage or store entries.
+  const dup = await runPrompt(`// @options: {"job_id": ${JSON.stringify(jobId)}}\n// wait`, "bg-usage-dup");
+  assert.match(dup.content.filter(c => c.type === "text").map(c => c.text).join("\n"), /already completed/);
+  assert.equal(dup.usage, undefined);
+  assert.equal(storeEntries().length, 1, "duplicate collect must not append another store entry");
+});
+
+test("codemode worker saturation, zero-worker cancel, cold yield_time_ms=0, hard timeout, and option validation", { timeout: 20_000 }, async t => {
+  const directory = await mkdtemp(join(tmpdir(), "pi-prime-bg-pool-"));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const prevMaxWorkers = process.env.PI_CODEMODE_MAX_WORKERS;
+  t.after(() => {
+    if (prevMaxWorkers === undefined) delete process.env.PI_CODEMODE_MAX_WORKERS;
+    else process.env.PI_CODEMODE_MAX_WORKERS = prevMaxWorkers;
+  });
+
+  let holdReleases: Array<() => void> = [];
+  let releaseColdZero!: () => void;
+  const coldZeroGate = new Promise<void>(resolve => { releaseColdZero = resolve; });
+  let thirdRuns = 0;
+  const fakeTools = (pi: ExtensionAPI) => {
+    pi.registerTool({
+      name: "hold", label: "Hold", description: "Wait until released or aborted.",
+      parameters: Type.Object({ tag: Type.String() }),
+      async execute(_id, { tag }, signal) {
+        if (tag === "third") thirdRuns++;
+        if (tag === "quick") return { content: [{ type: "text", text: "QUICK_DONE" }], details: undefined };
+        if (tag === "cold-zero") {
+          await new Promise<void>(resolve => {
+            coldZeroGate.then(resolve);
+            signal?.addEventListener("abort", () => resolve(), { once: true });
+          });
+          return { content: [{ type: "text", text: "COLD_ZERO_DONE" }], details: undefined };
+        }
+        await new Promise<void>(resolve => {
+          const done = () => resolve();
+          holdReleases.push(done);
+          signal?.addEventListener("abort", done, { once: true });
+        });
+        return { content: [{ type: "text", text: `RELEASED_${tag}` }], details: undefined };
+      },
+    });
+  };
+
+  const settingsManager = SettingsManager.inMemory({ extensions: ["-builtin:codemode"] });
+  const loader = new DefaultResourceLoader({
+    cwd: directory, agentDir: directory, settingsManager, extensionFactories: [codemode, fakeTools],
+    noSkills: true, noPromptTemplates: true, noThemes: true, noContextFiles: true,
+  });
+  await loader.reload();
+  const model = { provider: "test", api: "openai-completions" as const, id: "gpt-offline-pool", name: "Offline pool",
+    baseUrl: "http://127.0.0.1", reasoning: false, input: ["text" as const], contextWindow: 8192, maxTokens: 1024,
+    cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 } };
+  const { session } = await createAgentSession({ cwd: directory, agentDir: directory, settingsManager,
+    resourceLoader: loader, sessionManager: SessionManager.inMemory(directory), model, tools: ["codemode", "hold"] });
+  t.after(async () => {
+    releaseColdZero();
+    for (const r of holdReleases) r();
+    await session.extensionRunner.emit({ type: "session_shutdown", reason: "quit" });
+    session.dispose();
+  });
+  await session.bindExtensions({});
+  session.agent.state.messages.push({
+    role: "assistant", content: [], api: model.api, provider: model.provider, model: model.id, stopReason: "toolUse", timestamp: Date.now(),
+    usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
+  });
+  const script = session.agent.state.tools.find(tool => tool.name === "codemode")!;
+  const getText = (r: AgentToolResult<unknown>) => r.content.filter(c => c.type === "text").map(c => c.text).join("\n");
+
+  // 1. Cold empty-pool yield_time_ms=0 must admit (not falsely return busy) and return a job_id before the tool finishes.
+  const zeroStartAt = performance.now();
+  const zeroStart = await script.execute("cold-zero", { code: '// @options: {"yield_time_ms": 0}\nreturn await tools.hold({ tag: "cold-zero" });' });
+  assert.ok(performance.now() - zeroStartAt < 500, "yield_time_ms=0 must return immediately without waiting");
+  const zeroText = getText(zeroStart);
+  assert.match(zeroText, /Script running in background/, zeroText);
+  const coldZeroId = /job_id=(cm_\d+)/.exec(zeroText)?.[1];
+  assert.ok(coldZeroId, zeroText);
+  releaseColdZero();
+  const coldZeroCollected = await script.execute("cold-zero-collect", { code: `// @options: {"job_id": ${JSON.stringify(coldZeroId)}, "yield_time_ms": 5000}\n// wait` });
+  assert.equal(coldZeroCollected.isError, undefined, getText(coldZeroCollected));
+  assert.match(getText(coldZeroCollected), /COLD_ZERO_DONE/);
+
+  // 2. Fill 2 workers in mode="only"; 3rd with yield_time_ms=0 returns busy (0 runs); zero-worker cancel frees slot.
+  process.env.PI_CODEMODE_MAX_WORKERS = "2";
+  const bg1 = await script.execute("fill-1", { code: '// @options: {"yield_time_ms": 50}\nstore("cancelled_key", "nope");\nawait tools.hold({ tag: "one" });\nreturn "one";' });
+  const bg2 = await script.execute("fill-2", { code: '// @options: {"yield_time_ms": 50}\nawait tools.hold({ tag: "two" });\nreturn "two";' });
+  const id1 = /job_id=(cm_\d+)/.exec(getText(bg1))![1]!;
+  const id2 = /job_id=(cm_\d+)/.exec(getText(bg2))![1]!;
+
+  const busy = await script.execute("fill-3", { code: '// @options: {"yield_time_ms": 0}\nreturn await tools.hold({ tag: "third" });' });
+  assert.equal(busy.isError, true);
+  assert.match(getText(busy), /occupied by active scripts/);
+  assert.ok(getText(busy).includes(id1) && getText(busy).includes(id2), getText(busy));
+  assert.equal(thirdRuns, 0, "rejected busy submission must never execute");
+
+  // Zero-worker cancel frees worker 1 even when all workers are occupied.
+  const cancelled1 = await script.execute("cancel-1", { code: `// @options: {"job_id": ${JSON.stringify(id1)}, "cancel": true}\n// cancel` });
+  assert.equal(cancelled1.isError, undefined);
+  assert.match(getText(cancelled1), /Script cancelled/);
+
+  // Now retrying the 3rd script succeeds and confirms cancelled job did not commit store().
+  const retry = await script.execute("retry-3", { code: 'return { quick: await tools.hold({ tag: "quick" }), cancelledKey: load("cancelled_key") ?? null };' });
+  assert.equal(retry.isError, undefined, getText(retry));
+  assert.match(getText(retry), /"quick":"QUICK_DONE","cancelledKey":null/);
+
+  // Cancel job 2 to leave pool clean, then test PI_CODEMODE_MAX_WORKERS=1.
+  await script.execute("cancel-2", { code: `// @options: {"job_id": ${JSON.stringify(id2)}, "cancel": true}\n// cancel` });
+  process.env.PI_CODEMODE_MAX_WORKERS = "1";
+  const solo = await script.execute("solo-1", { code: '// @options: {"yield_time_ms": 50}\nawait tools.hold({ tag: "solo" });\nreturn "solo";' });
+  const soloId = /job_id=(cm_\d+)/.exec(getText(solo))![1]!;
+  const soloBusy = await script.execute("solo-2", { code: '// @options: {"yield_time_ms": 0}\nreturn await tools.hold({ tag: "third" });' });
+  assert.equal(soloBusy.isError, true);
+  assert.equal(thirdRuns, 0);
+  await script.execute("solo-cancel", { code: `// @options: {"job_id": ${JSON.stringify(soloId)}, "cancel": true}\n// cancel` });
+  process.env.PI_CODEMODE_MAX_WORKERS = "2";
+
+  // 3. Hard timeout_ms earlier than yield_time_ms fails directly; hard timeout_ms after yield_time_ms fails in background.
+  const hardEarly = await script.execute("hard-early", { code: '// @options: {"yield_time_ms": 5000, "timeout_ms": 150}\nawait tools.hold({ tag: "t1" });' });
+  assert.equal(hardEarly.isError, true);
+  assert.match(getText(hardEarly), /Script timed out/);
+
+  const hardBg = await script.execute("hard-bg", { code: '// @options: {"yield_time_ms": 50, "timeout_ms": 250}\nawait tools.hold({ tag: "t2" });' });
+  const hardBgId = /job_id=(cm_\d+)/.exec(getText(hardBg))![1]!;
+  const hardCollected = await script.execute("hard-bg-collect", { code: `// @options: {"job_id": ${JSON.stringify(hardBgId)}, "yield_time_ms": 5000}\n// wait` });
+  assert.equal(hardCollected.isError, true);
+  assert.match(getText(hardCollected), /Script timed out/);
+
+  // 4. Line-accurate diagnostics with yield_time_ms on line 1, plus option validation errors.
+  const diag = await script.execute("diag-yield", { code: '// @options: {"yield_time_ms": 5000}\nconst x = null;\nx.boom();' });
+  assert.equal(diag.isError, true);
+  assert.match(getText(diag), /Source \(3(?::\d+)?\):/);
+  assert.ok(getText(diag).includes("> 3 | x.boom();"), getText(diag));
+
+  for (const [bad, pattern] of [
+    ['// @options: {"job_id": "cm_999"}\nreturn 1;', /Do not include executable JavaScript/],
+    ['// @options: {"job_id": "cm_999", "timeout_ms": 1000}\n// wait', /cannot be combined/],
+    ['// @options: {"cancel": true}\n// cancel', /requires `job_id`/],
+    ['// @options: {"yield_time_ms": -1}\nreturn 1;', /non-negative safe integer/],
+    ['// @options: {"yield_time_ms": 1.5}\nreturn 1;', /non-negative safe integer/],
+    ['// @options: {"job_id": "cm_nonexistent"}\n// wait', /Unknown codemode job_id/],
+  ] as const) {
+    await assert.rejects(script.execute("bad-opt", { code: bad }), pattern);
+  }
+});
+
+test("codemode admission enforces worker cap across foreground and background, branch epochs, pre-dispatch abort, and queued timeout_ms", { timeout: 25_000 }, async t => {
+  const directory = await mkdtemp(join(tmpdir(), "pi-prime-admit-"));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const prevMaxWorkers = process.env.PI_CODEMODE_MAX_WORKERS;
+  process.env.PI_CODEMODE_MAX_WORKERS = "1";
+  t.after(() => {
+    if (prevMaxWorkers === undefined) delete process.env.PI_CODEMODE_MAX_WORKERS;
+    else process.env.PI_CODEMODE_MAX_WORKERS = prevMaxWorkers;
+  });
+
+  const gates = new Map<string, { promise: Promise<void>; release: () => void; started: Promise<void>; markStarted: () => void; runs: number }>();
+  const ensureGate = (tag: string) => {
+    let gate = gates.get(tag);
+    if (!gate) {
+      let release!: () => void;
+      let markStarted!: () => void;
+      gate = {
+        promise: new Promise<void>(resolve => { release = resolve; }),
+        release,
+        started: new Promise<void>(resolve => { markStarted = resolve; }),
+        markStarted,
+        runs: 0,
+      };
+      gates.set(tag, gate);
+    }
+    return gate;
+  };
+  const fakeTools = (pi: ExtensionAPI) => {
+    pi.registerTool({
+      name: "gate", label: "Gate", description: "Controllable barrier tool.",
+      parameters: Type.Object({ tag: Type.String() }),
+      async execute(_id, { tag }, signal) {
+        const g = ensureGate(tag);
+        g.runs++;
+        g.markStarted();
+        await new Promise<void>(resolve => {
+          g.promise.then(resolve);
+          signal?.addEventListener("abort", () => resolve(), { once: true });
+        });
+        return { content: [{ type: "text", text: `GATE_${tag}` }], details: undefined };
+      },
+    });
+  };
+
+  const settingsManager = SettingsManager.inMemory({ extensions: ["-builtin:codemode"] });
+  const loader = new DefaultResourceLoader({
+    cwd: directory, agentDir: directory, settingsManager, extensionFactories: [codemode, fakeTools],
+    noSkills: true, noPromptTemplates: true, noThemes: true, noContextFiles: true,
+  });
+  await loader.reload();
+  const model = { provider: "test", api: "openai-completions" as const, id: "gpt-offline-admit", name: "Offline admit",
+    baseUrl: "http://127.0.0.1", reasoning: false, input: ["text" as const], contextWindow: 8192, maxTokens: 1024,
+    cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 } };
+  const sessionManager = SessionManager.inMemory(directory);
+  const { session } = await createAgentSession({ cwd: directory, agentDir: directory, settingsManager,
+    resourceLoader: loader, sessionManager, model, tools: ["codemode", "gate"] });
+  t.after(async () => {
+    for (const g of gates.values()) g.release();
+    await session.extensionRunner.emit({ type: "session_shutdown", reason: "quit" });
+    session.dispose();
+  });
+  await session.bindExtensions({});
+  session.agent.state.messages.push({
+    role: "assistant", content: [], api: model.api, provider: model.provider, model: model.id, stopReason: "toolUse", timestamp: Date.now(),
+    usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
+  });
+  const script = session.agent.state.tools.find(tool => tool.name === "codemode")!;
+  const getText = (r: AgentToolResult<unknown>) => r.content.filter(c => c.type === "text").map(c => c.text).join("\n");
+  const storeEntries = () => sessionManager.getEntries().filter(entry => entry.type === "custom" && entry.customType === "codemode-store");
+
+  // 1. Pre-dispatch synchronous abort: signal aborted synchronously right after invoke must never start or commit store().
+  const syncAbort = new AbortController();
+  const syncAbortGate = ensureGate("sync-abort");
+  const abortedCall = script.execute("sync-abort", {
+    code: 'store("aborted_leak", "bad"); return await tools.gate({ tag: "sync-abort" });',
+  }, syncAbort.signal);
+  syncAbort.abort(new Error("cancelled-immediately"));
+  const abortedResult = await abortedCall;
+  assert.equal(abortedResult.isError, true);
+  assert.match(getText(abortedResult), /The script did not start|aborted/i);
+  assert.equal(syncAbortGate.runs, 0, "synchronously aborted script must not execute");
+  assert.equal(storeEntries().length, 0);
+
+  // 2. Active foreground script counts against worker cap (R1-002): a yield_time_ms=0 submission must be rejected as busy.
+  const fgGate = ensureGate("fg-hold");
+  const fgBlockedGate = ensureGate("fg-blocked");
+  const fgPromise = script.execute("fg-1", {
+    code: '// @options: {"yield_time_ms": 5000}\nreturn await tools.gate({ tag: "fg-hold" });',
+  });
+  await fgGate.started;
+  const fgBusy = await script.execute("fg-2", {
+    code: '// @options: {"yield_time_ms": 0}\nreturn await tools.gate({ tag: "fg-blocked" });',
+  });
+  assert.equal(fgBusy.isError, true);
+  assert.match(getText(fgBusy), /occupied by active scripts/);
+  assert.equal(fgBlockedGate.runs, 0, "foreground worker occupancy must block zero-wait second dispatch");
+  fgGate.release();
+  const fgDone = await fgPromise;
+  assert.equal(fgDone.isError, undefined, getText(fgDone));
+  assert.match(getText(fgDone), /GATE_fg-hold/);
+
+  // 3. Atomic 1-for-1 slot grant (R1-011): 2 queued waiters for 1 freed worker admit strictly 1 and reject the 2nd.
+  const holderGate = ensureGate("slot-holder");
+  const firstWaiterGate = ensureGate("slot-waiter-1");
+  const secondWaiterGate = ensureGate("slot-waiter-2");
+  const holderBg = await script.execute("holder-bg", {
+    code: '// @options: {"yield_time_ms": 40}\nreturn await tools.gate({ tag: "slot-holder" });',
+  });
+  const holderId = /job_id=(cm_\d+)/.exec(getText(holderBg))![1]!;
+  await holderGate.started;
+  const waiter1 = script.execute("waiter-1", {
+    code: '// @options: {"yield_time_ms": 5000}\nreturn await tools.gate({ tag: "slot-waiter-1" });',
+  });
+  const waiter2 = script.execute("waiter-2", {
+    code: '// @options: {"yield_time_ms": 220}\nreturn await tools.gate({ tag: "slot-waiter-2" });',
+  });
+  await new Promise(resolve => setTimeout(resolve, 30));
+  holderGate.release();
+  await firstWaiterGate.started;
+  const waiter2Result = await waiter2;
+  assert.equal(waiter2Result.isError, true, "only one queued waiter may claim a single freed worker slot");
+  assert.match(getText(waiter2Result), /occupied by active scripts/);
+  assert.equal(secondWaiterGate.runs, 0, "second queued waiter must not run while first holds the freed slot");
+  firstWaiterGate.release();
+  const waiter1Result = await waiter1;
+  assert.equal(waiter1Result.isError, undefined, getText(waiter1Result));
+  assert.match(getText(waiter1Result), /GATE_slot-waiter-1/);
+  await script.execute("holder-collect", { code: `// @options: {"job_id": ${JSON.stringify(holderId)}, "yield_time_ms": 2000}\n// wait` });
+
+  // 4. Hard timeout_ms counts queue wait (R1-012): timeout in queue never starts; admitted after queue wait gets reduced remaining timeout.
+  const tqHolder = ensureGate("tq-holder");
+  const tqNever = ensureGate("tq-never");
+  const tqBg = await script.execute("tq-bg", {
+    code: '// @options: {"yield_time_ms": 40}\nreturn await tools.gate({ tag: "tq-holder" });',
+  });
+  const tqBgId = /job_id=(cm_\d+)/.exec(getText(tqBg))![1]!;
+  await tqHolder.started;
+  const queuedExpiredAt = performance.now();
+  const queuedExpired = await script.execute("tq-expired", {
+    code: '// @options: {"yield_time_ms": 2000, "timeout_ms": 120}\nreturn await tools.gate({ tag: "tq-never" });',
+  });
+  const queuedExpiredMs = performance.now() - queuedExpiredAt;
+  assert.equal(queuedExpired.isError, true);
+  assert.match(getText(queuedExpired), /Script timed out.*while waiting for a free codemode worker[\s\S]*The script did not start/);
+  assert.ok(queuedExpiredMs < 600, `queued hard timeout should fire promptly, got ${queuedExpiredMs.toFixed(0)}ms`);
+  assert.equal(tqNever.runs, 0);
+
+  const tqPartial = ensureGate("tq-partial");
+  const partialAt = performance.now();
+  const partialPromise = script.execute("tq-partial", {
+    code: '// @options: {"yield_time_ms": 2000, "timeout_ms": 600}\nreturn await tools.gate({ tag: "tq-partial" });',
+  });
+  await new Promise(resolve => setTimeout(resolve, 350));
+  tqHolder.release();
+  await tqPartial.started;
+  const partialResult = await partialPromise;
+  const partialElapsed = performance.now() - partialAt;
+  assert.equal(partialResult.isError, true);
+  assert.match(getText(partialResult), /Script timed out/);
+  assert.equal(tqPartial.runs, 1, "queued script must actually start with remaining timeout after dequeue");
+  assert.ok(partialElapsed < 820, `hard timeout must deduct ~350ms queue time from 600ms total, got ${partialElapsed.toFixed(0)}ms`);
+  tqPartial.release();
+  await script.execute("tq-collect", { code: `// @options: {"job_id": ${JSON.stringify(tqBgId)}, "yield_time_ms": 2000}\n// wait` });
+
+  // 5. Branch switch (session_tree) cancels queued slot waiters and prevents cross-branch store writes (R1-001).
+  const branchHolder = ensureGate("branch-holder");
+  const branchQueued = ensureGate("branch-queued");
+  const branchBg = await script.execute("branch-bg", {
+    code: '// @options: {"yield_time_ms": 40}\nreturn await tools.gate({ tag: "branch-holder" });',
+  });
+  assert.match(getText(branchBg), /Script running in background/);
+  await branchHolder.started;
+  const queuedOldBranch = script.execute("old-branch-queued", {
+    code: '// @options: {"yield_time_ms": 5000}\nstore("leaked_branch", "from-old-branch");\nreturn await tools.gate({ tag: "branch-queued" });',
+  });
+  await new Promise(resolve => setTimeout(resolve, 30));
+  await session.extensionRunner.emit({ type: "session_tree", newLeafId: "branch-b", oldLeafId: "branch-a" });
+  branchHolder.release();
+  const oldBranchResult = await queuedOldBranch;
+  assert.equal(oldBranchResult.isError, true);
+  assert.match(getText(oldBranchResult), /Session or branch changed before script started[\s\S]*The script did not start/);
+  assert.equal(branchQueued.runs, 0, "queued submission from prior branch must never start");
+  assert.equal(storeEntries().length, 0, "prior branch submission must not write store entries into new branch");
+});
+
+test("codemode delivers late unawaited and evicted background usage once and releases timed-out poll waiters", { timeout: 25_000 }, async t => {
+  const directory = await mkdtemp(join(tmpdir(), "pi-prime-orphan-usage-"));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const prevMaxWorkers = process.env.PI_CODEMODE_MAX_WORKERS;
+  process.env.PI_CODEMODE_MAX_WORKERS = "4";
+  t.after(() => {
+    if (prevMaxWorkers === undefined) delete process.env.PI_CODEMODE_MAX_WORKERS;
+    else process.env.PI_CODEMODE_MAX_WORKERS = prevMaxWorkers;
+  });
+
+  const unitUsage = {
+    input: 10, output: 5, cacheRead: 0, cacheWrite: 0, totalTokens: 15,
+    cost: { input: 0.001, output: 0.002, cacheRead: 0, cacheWrite: 0, total: 0.003 },
+  };
+  let releaseLate!: () => void;
+  const lateGate = new Promise<void>(resolve => { releaseLate = resolve; });
+  let releaseEvict!: () => void;
+  let evictStarted!: () => void;
+  const evictGate = new Promise<void>(resolve => { releaseEvict = resolve; });
+  const evictBegan = new Promise<void>(resolve => { evictStarted = resolve; });
+  let releasePollHold!: () => void;
+  const pollHoldGate = new Promise<void>(resolve => { releasePollHold = resolve; });
+
+  const fakeTools = (pi: ExtensionAPI) => {
+    pi.registerTool({
+      name: "metered_late", label: "Metered late", description: "Returns usage after external release.",
+      parameters: Type.Object({ mode: Type.String() }),
+      async execute(_id, { mode }, signal) {
+        if (mode === "late") {
+          await lateGate;
+          return { content: [{ type: "text", text: "LATE_DONE" }], details: undefined, usage: unitUsage };
+        }
+        if (mode === "evict") {
+          evictStarted();
+          await evictGate;
+          return { content: [{ type: "text", text: "EVICT_DONE" }], details: undefined, usage: unitUsage };
+        }
+        if (mode === "hold") {
+          await new Promise<void>(resolve => {
+            pollHoldGate.then(resolve);
+            signal?.addEventListener("abort", () => resolve(), { once: true });
+          });
+          return { content: [{ type: "text", text: "HOLD_DONE" }], details: undefined };
+        }
+        return { content: [{ type: "text", text: "NOOP" }], details: undefined };
+      },
+    });
+  };
+
+  const settingsManager = SettingsManager.inMemory({ extensions: ["-builtin:codemode"] });
+  const loader = new DefaultResourceLoader({
+    cwd: directory, agentDir: directory, settingsManager, extensionFactories: [codemode, fakeTools],
+    noSkills: true, noPromptTemplates: true, noThemes: true, noContextFiles: true,
+  });
+  await loader.reload();
+  const model = { provider: "test", api: "openai-completions" as const, id: "gpt-offline-orphan", name: "Offline orphan",
+    baseUrl: "http://127.0.0.1", reasoning: false, input: ["text" as const], contextWindow: 8192, maxTokens: 1024,
+    cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 } };
+  const sessionManager = SessionManager.inMemory(directory);
+  const { session } = await createAgentSession({ cwd: directory, agentDir: directory, settingsManager,
+    resourceLoader: loader, sessionManager, model, tools: ["codemode", "metered_late"] });
+  t.after(async () => {
+    releaseLate();
+    releaseEvict();
+    releasePollHold();
+    await session.extensionRunner.emit({ type: "session_shutdown", reason: "quit" });
+    session.dispose();
+  });
+  await session.bindExtensions({});
+  session.agent.getApiKey = () => "offline-test";
+
+  const runPrompt = async (code: string, callId: string) => {
+    let first = true;
+    session.agent.streamFunction = () => {
+      const call = first;
+      first = false;
+      const message: AssistantMessage = {
+        role: "assistant", api: model.api, provider: model.provider, model: model.id,
+        content: call ? [{ type: "toolCall", id: callId, name: "codemode", arguments: { code } }] : [{ type: "text", text: "ok" }],
+        stopReason: call ? "toolUse" : "stop", timestamp: Date.now(),
+        usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0,
+          cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
+      };
+      const stream = createAssistantMessageEventStream();
+      stream.push({ type: "done", reason: call ? "toolUse" : "stop", message });
+      return stream;
+    };
+    await session.agent.prompt(`Run ${callId}`);
+    const result = session.messages.find(m => m.role === "toolResult" && m.toolCallId === callId);
+    assert.ok(result?.role === "toolResult");
+    return result;
+  };
+  const totalTokens = () => session.messages
+    .filter(m => m.role === "toolResult")
+    .reduce((sum, m) => sum + (m.usage?.totalTokens ?? 0), 0);
+
+  // 1. Late unawaited nested tool settling AFTER background script collection (R1-008): delivered once on next result.
+  const lateStart = await runPrompt('// @options: {"yield_time_ms": 0}\ntools.metered_late({ mode: "late" });\nreturn "EARLY_OK";', "late-start");
+  const lateId = /job_id=(cm_\d+)/.exec(lateStart.content.filter(c => c.type === "text").map(c => c.text).join("\n"))![1]!;
+  const lateCollect = await runPrompt(`// @options: {"job_id": ${JSON.stringify(lateId)}, "yield_time_ms": 5000}\n// wait`, "late-collect");
+  assert.match(lateCollect.content.filter(c => c.type === "text").map(c => c.text).join("\n"), /EARLY_OK/);
+  assert.equal(totalTokens(), 0);
+  releaseLate();
+  await new Promise(resolve => setTimeout(resolve, 40));
+  const lateFollowup = await runPrompt('return "FOLLOWUP_1";', "late-followup-1");
+  assert.equal(lateFollowup.usage?.totalTokens, 15, "late nested usage after collect must be delivered on next codemode result");
+  const lateFollowup2 = await runPrompt('return "FOLLOWUP_2";', "late-followup-2");
+  assert.equal(lateFollowup2.usage, undefined, "delivered orphan usage must not be double-counted");
+  assert.equal(totalTokens(), 15);
+
+  // 2. Evicted uncollected background job usage (R1-010): preserved in session pending usage and delivered once.
+  const evictStart = await runPrompt('// @options: {"yield_time_ms": 50}\nreturn await tools.metered_late({ mode: "evict" });', "evict-start");
+  const evictId = /job_id=(cm_\d+)/.exec(evictStart.content.filter(c => c.type === "text").map(c => c.text).join("\n"))![1]!;
+  await evictBegan;
+  releaseEvict();
+  await new Promise(resolve => setTimeout(resolve, 120));
+  const codemodeTool = session.agent.state.tools.find(tool => tool.name === "codemode")!;
+  let evictedDeliveredTokens = 0;
+  for (let i = 0; i < 34; i++) {
+    let text = "";
+    const retryDeadline = performance.now() + 5_000;
+    while (performance.now() < retryDeadline) {
+      const filler = await codemodeTool.execute(`filler-${i}`, { code: `// @options: {"yield_time_ms": 0}\nreturn ${i};` });
+      evictedDeliveredTokens += filler.usage?.totalTokens ?? 0;
+      text = filler.content.filter(c => c.type === "text").map(c => c.text).join("\n");
+      if (/Script running in background/.test(text)) break;
+      assert.match(text, /occupied by active scripts/);
+      await new Promise(resolve => setTimeout(resolve, 25));
+    }
+    assert.match(text, /Script running in background/);
+  }
+  await new Promise(resolve => setTimeout(resolve, 200));
+  const evictedCollect = await runPrompt(`// @options: {"job_id": ${JSON.stringify(evictId)}}\n// wait`, "evict-collect");
+  assert.match(evictedCollect.content.filter(c => c.type === "text").map(c => c.text).join("\n"), /evicted before collection/);
+  evictedDeliveredTokens += evictedCollect.usage?.totalTokens ?? 0;
+  assert.equal(evictedDeliveredTokens, 15, "usage from evicted uncollected job must be delivered once without loss");
+  const postEvict = await runPrompt('return "AFTER_EVICT";', "post-evict");
+  assert.equal(postEvict.usage, undefined);
+
+  // 3. Repeated timed-out polls must clean up AbortSignal listeners and not retain signals in memory (R1-009).
+  const holdBg = await codemodeTool.execute("poll-hold", { code: '// @options: {"yield_time_ms": 0}\nreturn await tools.metered_late({ mode: "hold" });' });
+  const holdId = /job_id=(cm_\d+)/.exec(holdBg.content.filter(c => c.type === "text").map(c => c.text).join("\n"))![1]!;
+  for (let i = 0; i < 6; i++) {
+    const ctl = new AbortController();
+    let adds = 0;
+    let removes = 0;
+    const origAdd = ctl.signal.addEventListener.bind(ctl.signal);
+    const origRemove = ctl.signal.removeEventListener.bind(ctl.signal);
+    ctl.signal.addEventListener = ((...args: Parameters<typeof origAdd>) => { adds++; return origAdd(...args); }) as typeof origAdd;
+    ctl.signal.removeEventListener = ((...args: Parameters<typeof origRemove>) => { removes++; return origRemove(...args); }) as typeof origRemove;
+    const poll = await codemodeTool.execute(`poll-${i}`, {
+      code: `// @options: {"job_id": ${JSON.stringify(holdId)}, "yield_time_ms": 5}\n// wait`,
+    }, ctl.signal);
+    assert.match(poll.content.filter(c => c.type === "text").map(c => c.text).join("\n"), /Script running in background/);
+    assert.equal(removes, adds, "timed-out poll must remove its AbortSignal listener");
+  }
+  releasePollHold();
+  const holdCollected = await codemodeTool.execute("poll-hold-collect", {
+    code: `// @options: {"job_id": ${JSON.stringify(holdId)}, "yield_time_ms": 5000}\n// wait`,
+  });
+  assert.match(holdCollected.content.filter(c => c.type === "text").map(c => c.text).join("\n"), /HOLD_DONE/);
+
+  // Verify V8 GC actually reclaims timed-out poll AbortSignals while the background job is still running (R1-009, R2-024).
+  // Write a .mjs file instead of passing --input-type=module, because QuickJS Worker threads inherit execArgv.
+  const probeFile = join(directory, "gc-probe.mjs");
+  await writeFile(probeFile, `
+import assert from "node:assert/strict";
+import codemode from ${JSON.stringify(new URL("../src/codemode.ts", import.meta.url).href)};
+let tool;
+const holdTool = {
+  name: "hold",
+  label: "hold",
+  description: "hold",
+  parameters: { type: "object", properties: {} },
+  async execute() { markEntered(); await gate; return { content: [{ type: "text", text: "DONE" }], details: undefined }; },
+};
+let release;
+let markEntered;
+const gate = new Promise(r => { release = r; });
+const gateEntered = new Promise(r => { markEntered = r; });
+const api = {
+  on: () => () => {},
+  registerTool: d => { tool = d; },
+  registerToolRenderer() {},
+  registerCommand() {},
+  getSettings: () => ({}),
+  getAllTools: () => [holdTool],
+  getActiveTools: () => ["codemode", "hold"],
+  setActiveTools() {},
+};
+codemode(api);
+const ctx = {
+  tools: [holdTool],
+  sessionManager: { getBranch: () => [], getSessionId: () => "gc-probe" },
+  async executeTool() { return { toolCall: { id: "h1" }, result: await holdTool.execute(), isError: false }; },
+};
+const started = await tool.execute("gc-bg", { code: '// @options: {"yield_time_ms": 0}\\nreturn await tools.hold({});' }, undefined, undefined, ctx);
+const jobId = /job_id=(cm_\\d+)/.exec(started.content[0].text)[1];
+await gateEntered;
+const refs = [];
+for (let i = 0; i < 6; i++) {
+  let ctl = new AbortController();
+  refs.push(new WeakRef(ctl.signal));
+  const polled = await tool.execute("gc-poll-" + i, { code: '// @options: {"job_id": "' + jobId + '", "yield_time_ms": 2}\\n// wait' }, ctl.signal, undefined, ctx);
+  assert.match(polled.content[0].text, /Script running in background/);
+  ctl = null;
+}
+for (let i = 0; i < 4; i++) { globalThis.gc(); await new Promise(r => setTimeout(r, 15)); }
+const aliveWhileRunning = refs.filter(ref => ref.deref() !== undefined).length;
+release();
+const collected = await tool.execute("gc-collect", { code: '// @options: {"job_id": "' + jobId + '", "yield_time_ms": 5000}\\n// wait' }, undefined, undefined, ctx);
+assert.match(collected.content.map(c => c.text ?? "").join("\\n"), /DONE/);
+assert.equal(aliveWhileRunning, 0, "expected 0 retained AbortSignals while job is still running, got " + aliveWhileRunning);
+`);
+  const childExecArgv = process.execArgv.filter(arg => arg !== "--test" && !arg.startsWith("--test-"));
+  const gcProbe = spawnSync(process.execPath, ["--expose-gc", ...childExecArgv, probeFile], { encoding: "utf8", timeout: 10_000 });
+  assert.equal(gcProbe.status, 0, `GC probe failed: stdout=${gcProbe.stdout}\nstderr=${gcProbe.stderr}`);
+});
+
+test("codemode hardens R2 concurrency edges: active-collector eviction, expired foreground grant, prep failure/timeout, line terminators, cancel dedupe, and branch isolation", { timeout: 25_000 }, async t => {
+  const prevMaxWorkers = process.env.PI_CODEMODE_MAX_WORKERS;
+  process.env.PI_CODEMODE_MAX_WORKERS = "1";
+  t.after(() => {
+    if (prevMaxWorkers === undefined) delete process.env.PI_CODEMODE_MAX_WORKERS;
+    else process.env.PI_CODEMODE_MAX_WORKERS = prevMaxWorkers;
+  });
+
+  const handlers = new Map<string, Function[]>();
+  const appended: Array<{ customType: string; data: unknown }> = [];
+  let tool!: ToolDefinition;
+  let throwOnActiveTools = false;
+  let delayActiveToolsMs = 0;
+  const api = {
+    on(name: string, fn: Function) { if (!handlers.has(name)) handlers.set(name, []); handlers.get(name)!.push(fn); return () => {}; },
+    registerTool(d: ToolDefinition) { tool = d; },
+    registerToolRenderer() {},
+    registerCommand() {},
+    appendEntry(customType: string, data?: unknown) { appended.push({ customType, data }); },
+    getSettings: () => ({}),
+    getAllTools: () => [],
+    getActiveTools: () => {
+      if (throwOnActiveTools) throw new Error("boom in getActiveTools");
+      if (delayActiveToolsMs > 0) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, delayActiveToolsMs);
+      return ["codemode"];
+    },
+    setActiveTools() {},
+  } as unknown as ExtensionAPI;
+  codemode(api);
+  const emit = async (name: string, event: unknown) => { for (const fn of handlers.get(name) ?? []) await fn(event, { model: { id: "gpt-offline" } }); };
+  const textOf = (r: AgentToolResult<unknown>) => r.content.filter(c => c.type === "text").map(c => c.text).join("\n");
+
+  const gates = new Map<string, { promise: Promise<void>; release: () => void; started: Promise<void>; markStarted: () => void; runs: number }>();
+  const ensureGate = (tag: string) => {
+    let g = gates.get(tag);
+    if (!g) {
+      let release!: () => void;
+      let markStarted!: () => void;
+      g = {
+        promise: new Promise<void>(r => { release = r; }),
+        release,
+        started: new Promise<void>(r => { markStarted = r; }),
+        markStarted,
+        runs: 0,
+      };
+      gates.set(tag, g);
+    }
+    return g;
+  };
+  const unitUsage = {
+    input: 10, output: 5, cacheRead: 0, cacheWrite: 0, totalTokens: 15,
+    cost: { input: 0.001, output: 0.002, cacheRead: 0, cacheWrite: 0, total: 0.003 },
+  };
+  const holdDef: ToolDefinition = {
+    name: "hold", label: "hold", description: "hold",
+    parameters: Type.Object({ tag: Type.String(), metered: Type.Optional(Type.Boolean()), ignoreAbort: Type.Optional(Type.Boolean()) }),
+    async execute(_id, { tag, metered, ignoreAbort }, signal) {
+      const g = ensureGate(tag);
+      g.runs++;
+      g.markStarted();
+      await new Promise<void>(resolve => {
+        g.promise.then(resolve);
+        if (!ignoreAbort) signal?.addEventListener("abort", () => resolve(), { once: true });
+      });
+      return { content: [{ type: "text", text: `OK_${tag}` }], details: undefined, ...(metered ? { usage: unitUsage } : {}) };
+    },
+  };
+  const ctx = {
+    tools: [holdDef],
+    sessionManager: { getBranch: () => [], getSessionId: () => "r2-edge" },
+    async executeTool(_name: string, args: unknown, opts?: { signal?: AbortSignal }) {
+      const result = await holdDef.execute("h", args as never, opts?.signal, undefined, undefined as never);
+      return { toolCall: { id: "h" }, result, isError: false };
+    },
+  };
+  t.after(async () => {
+    for (const g of gates.values()) g.release();
+    await emit("session_shutdown", { reason: "quit" });
+  });
+
+  // 1. R2-010: CR / U+2028 / U+2029 line terminators end // comments so trailing executable code is rejected.
+  for (const sep of ["\r", "\u2028", "\u2029"]) {
+    await assert.rejects(
+      tool.execute("bad-term", { code: `// @options: {"job_id": "cm_1", "cancel": true}\n// cancel${sep}return 1;` }, undefined, undefined, ctx as never),
+      /Do not include executable JavaScript/,
+    );
+  }
+
+  // 2. R2-004 & R2-005: throwing during tool enumeration releases the slot; slow prep past timeout_ms never launches.
+  throwOnActiveTools = true;
+  await assert.rejects(tool.execute("prep-throw", { code: 'return "x";' }, undefined, undefined, ctx as never), /boom in getActiveTools/);
+  throwOnActiveTools = false;
+  const afterThrow = await tool.execute("after-throw", { code: 'return "SLOT_RECOVERED";' }, undefined, undefined, ctx as never);
+  assert.match(textOf(afterThrow), /SLOT_RECOVERED/);
+
+  delayActiveToolsMs = 80;
+  const prepExpiredGate = ensureGate("prep-expired");
+  const prepTimeout = await tool.execute("prep-timeout", {
+    code: '// @options: {"timeout_ms": 40}\nstore("prep_leak", "no");\nreturn await tools.hold({ tag: "prep-expired" });',
+  }, undefined, undefined, ctx as never);
+  delayActiveToolsMs = 0;
+  assert.equal(prepTimeout.isError, true);
+  assert.match(textOf(prepTimeout), /Script timed out[\s\S]*The script did not start/);
+  assert.equal(prepExpiredGate.runs, 0);
+  assert.equal(appended.length, 0);
+
+  // 3. R2-003 & R2-013: queued waiter whose foregroundDeadline elapsed before its timer fires is rejected on slot release.
+  const hold3 = ensureGate("r2-fg-hold");
+  const never3 = ensureGate("r2-fg-never");
+  const bg3 = await tool.execute("bg3", { code: '// @options: {"yield_time_ms": 0}\nreturn await tools.hold({ tag: "r2-fg-hold" });' }, undefined, undefined, ctx as never);
+  const bg3Id = /job_id=(cm_\d+)/.exec(textOf(bg3))![1]!;
+  await hold3.started;
+  const expiredWaiter = tool.execute("exp-waiter", {
+    code: '// @options: {"yield_time_ms": 20}\nreturn await tools.hold({ tag: "r2-fg-never" });',
+  }, undefined, undefined, ctx as never);
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 50);
+  hold3.release();
+  const expiredRes = await expiredWaiter;
+  assert.equal(expiredRes.isError, true);
+  assert.match(textOf(expiredRes), /occupied by active scripts/);
+  assert.equal(never3.runs, 0, "expired foreground waiter must not be granted slot upon release");
+  await tool.execute("bg3-collect", { code: `// @options: {"job_id": ${JSON.stringify(bg3Id)}, "yield_time_ms": 2000}\n// wait` }, undefined, undefined, ctx as never);
+
+  // 4. R2-011 & R2-012: concurrent collect + cancel and cancel + cancel deliver result & usage strictly once.
+  const hold4 = ensureGate("r2-dedupe");
+  const bg4 = await tool.execute("bg4", { code: '// @options: {"yield_time_ms": 0}\nreturn await tools.hold({ tag: "r2-dedupe", metered: true });' }, undefined, undefined, ctx as never);
+  const bg4Id = /job_id=(cm_\d+)/.exec(textOf(bg4))![1]!;
+  await hold4.started;
+  const c1 = tool.execute("collect-race", { code: `// @options: {"job_id": ${JSON.stringify(bg4Id)}, "yield_time_ms": 5000}\n// wait` }, undefined, undefined, ctx as never);
+  const c2 = tool.execute("cancel-race-1", { code: `// @options: {"job_id": ${JSON.stringify(bg4Id)}, "cancel": true}\n// cancel` }, undefined, undefined, ctx as never);
+  const c3 = tool.execute("cancel-race-2", { code: `// @options: {"job_id": ${JSON.stringify(bg4Id)}, "cancel": true}\n// cancel` }, undefined, undefined, ctx as never);
+  hold4.release();
+  const raceResults = await Promise.all([c1, c2, c3]);
+  const deliveredOutputs = raceResults.filter(r => textOf(r).includes("OK_r2-dedupe"));
+  const alreadyDelivered = raceResults.filter(r => textOf(r).includes("already delivered"));
+  const raceTokens = raceResults.reduce((s, r) => s + (r.usage?.totalTokens ?? 0), 0);
+  assert.equal(deliveredOutputs.length, 1, `expected exactly 1 delivery, got ${deliveredOutputs.length}: ${raceResults.map(textOf).join(" | ")}`);
+  assert.equal(alreadyDelivered.length, 2);
+  assert.equal(raceTokens, 15, `usage must be reported once across concurrent collect/cancel, got ${raceTokens}`);
+
+  // 5. R2-001 & R2-002: settled job with an active collector must NOT be evicted by pruneSettledJobs (>32 completed jobs).
+  process.env.PI_CODEMODE_MAX_WORKERS = "4";
+  const hold5 = ensureGate("r2-no-evict");
+  const targetBg = await tool.execute("target-bg", {
+    code: '// @options: {"yield_time_ms": 0}\nconst v = await tools.hold({ tag: "r2-no-evict" });\nstore("protected_key", v);\nreturn v;',
+  }, undefined, undefined, ctx as never);
+  const targetId = /job_id=(cm_\d+)/.exec(textOf(targetBg))![1]!;
+  await hold5.started;
+  // Fill 33 other settled uncollected jobs while targetId is still running so jobs.size exceeds MAX_RETAINED_JOBS (32).
+  for (let i = 0; i < 33; i++) {
+    let txt = "";
+    const dl = performance.now() + 5000;
+    while (performance.now() < dl) {
+      const f = await tool.execute(`ev-fill-${i}`, { code: `// @options: {"yield_time_ms": 0}\nreturn ${i};` }, undefined, undefined, ctx as never);
+      txt = textOf(f);
+      if (/Script running in background/.test(txt)) break;
+      await new Promise(r => setTimeout(r, 20));
+    }
+    assert.match(txt, /Script running in background/);
+  }
+  const activeCollect = tool.execute("protected-collect", {
+    code: `// @options: {"job_id": ${JSON.stringify(targetId)}, "yield_time_ms": 5000}\n// wait`,
+  }, undefined, undefined, ctx as never);
+  await new Promise(r => setTimeout(r, 20));
+  hold5.release();
+  const protectedResult = await activeCollect;
+  assert.match(textOf(protectedResult), /OK_r2-no-evict/, "active collector must receive settled result without premature eviction");
+  assert.ok(appended.some(e => e.customType === "codemode-store"), "protected job must commit its buffered store write");
+
+  // 6. R2-014 & R2-015: branch reset wakes pending collect immediately and hides prior-branch previews/IDs in new-branch busy errors.
+  process.env.PI_CODEMODE_MAX_WORKERS = "1";
+  const secretHold = ensureGate("r2-secret");
+  let secretBg!: AgentToolResult<unknown>;
+  const secretDeadline = performance.now() + 5_000;
+  while (performance.now() < secretDeadline) {
+    secretBg = await tool.execute("secret-bg", {
+      code: '// @options: {"yield_time_ms": 0}\nconst secretLiteral = "OLD_BRANCH_SECRET_PATH";\nreturn await tools.hold({ tag: "r2-secret", ignoreAbort: true });',
+    }, undefined, undefined, ctx as never);
+    if (/Script running in background/.test(textOf(secretBg))) break;
+    await new Promise(r => setTimeout(r, 25));
+  }
+  const secretId = /job_id=(cm_\d+)/.exec(textOf(secretBg))?.[1];
+  assert.ok(secretId, textOf(secretBg));
+  await secretHold.started;
+  const pendingCollect = tool.execute("secret-collect", {
+    code: `// @options: {"job_id": ${JSON.stringify(secretId)}, "yield_time_ms": 5000}\n// wait`,
+  }, undefined, undefined, ctx as never);
+  await new Promise(r => setTimeout(r, 20));
+  const resetAt = performance.now();
+  await emit("session_tree", { newLeafId: "branch-new", oldLeafId: "branch-old" });
+  const collectAfterReset = await pendingCollect;
+  assert.ok(performance.now() - resetAt < 400, "pending collect must wake immediately on branch reset");
+  assert.equal(collectAfterReset.isError, true);
+  assert.match(textOf(collectAfterReset), /session or branch changed/i);
+  assert.doesNotMatch(textOf(collectAfterReset), /Script running in background/);
+
+  // New branch sees worker still occupied by unwinding prior-branch job, without leaking secretId or secretLiteral.
+  const newBranchBusy = await tool.execute("new-branch-busy", {
+    code: '// @options: {"yield_time_ms": 0}\nreturn "new";',
+  }, undefined, undefined, ctx as never);
+  assert.equal(newBranchBusy.isError, true);
+  const busyText = textOf(newBranchBusy);
+  assert.match(busyText, /previous session\/branch still cancelling/);
+  assert.ok(!busyText.includes(secretId), `new branch busy must not leak prior job_id: ${busyText}`);
+  assert.ok(!busyText.includes("OLD_BRANCH_SECRET_PATH"), `new branch busy must not leak prior preview: ${busyText}`);
+  secretHold.release();
 });

@@ -4,6 +4,8 @@ import { readFile, rm, writeFile } from "node:fs/promises";
 import { syncBuiltinESMExports } from "node:module";
 import { dirname, join } from "node:path";
 import { test } from "node:test";
+import type { ExtensionAPI, ToolDefinition } from "@earendil-works/pi-coding-agent";
+import terminal from "../src/terminal/index.ts";
 import { TerminalRuntime, type TerminalOutput } from "../src/terminal/runtime.ts";
 import { createTerminalWorkspace, delay, node, shell, windows } from "./terminal-helpers.ts";
 
@@ -526,5 +528,189 @@ test("quiet exec and write_stdin emit live heartbeats while zero-yield stays sil
     if (previous === undefined) delete process.env.PYTHONUNBUFFERED;
     else process.env.PYTHONUNBUFFERED = previous;
     await overriddenRuntime.dispose();
+  }
+});
+
+test("terminal write lock waits respect monotonic yield_time_ms without stealing output or hanging", async () => {
+  const runtime = new TerminalRuntime();
+  try {
+    // 1. Pure polls behind a long holder respect zero and bounded yield_time_ms and never steal output after timing out.
+    const started = await start(runtime, node("console.log('READY');setTimeout(() => console.log('FINAL_DATA'), 600)"), false);
+    const holder = runtime.write({ session_id: started.session_id, yield_time_ms: 2000 });
+    await delay(40);
+    const zeroAt = performance.now();
+    const zeroPoll = await runtime.write({ session_id: started.session_id, yield_time_ms: 0 });
+    assert.ok(performance.now() - zeroAt < 250, "zero-wait pure poll must not queue behind an active collector");
+    assert.equal(zeroPoll.session_id, started.session_id);
+    assert.equal(zeroPoll.output, "");
+
+    const timedAt = performance.now();
+    const timedPoll = await runtime.write({ session_id: started.session_id, yield_time_ms: 120 });
+    const timedElapsed = performance.now() - timedAt;
+    assert.ok(timedElapsed >= 90 && timedElapsed < 450, `bounded poll should yield near 120ms, got ${timedElapsed.toFixed(0)}ms`);
+    assert.equal(timedPoll.session_id, started.session_id);
+    assert.equal(timedPoll.output, "");
+
+    const finished = await holder;
+    assert.equal(finished.exit_code, 0);
+    assert.match(finished.output, /FINAL_DATA/, "timed-out lock waiters must not consume bytes after returning");
+
+    // 2. A chars write with explicit yield_time_ms behind a long chars holder times out cleanly without sending input.
+    const ttySession = await start(runtime, shell(
+      "[Console]::WriteLine('READY'); for($i=0;$i -lt 2;$i++){ $line=[Console]::ReadLine(); if($line -eq 'HOLD'){ Start-Sleep -Milliseconds 900 }; [Console]::WriteLine(\"ECHO=$line\") }",
+      "printf 'READY\\n'; for i in 0 1; do IFS= read -r line; if [[ $line == HOLD ]]; then sleep .9; fi; printf 'ECHO=%s\\n' \"$line\"; done",
+    ), true);
+    const firstWrite = runtime.write({ session_id: ttySession.session_id, chars: "HOLD\n", yield_time_ms: 1500 });
+    await delay(50);
+    const secondAt = performance.now();
+    await assert.rejects(
+      runtime.write({ session_id: ttySession.session_id, chars: "DROPPED\n", yield_time_ms: 150 }),
+      /Timed out waiting for terminal session \d+; no input was sent\./,
+    );
+    assert.ok(performance.now() - secondAt < 500, "chars lock wait must respect explicit yield_time_ms");
+    const firstOut = await firstWrite;
+    assert.match(firstOut.output, /ECHO=HOLD/);
+    assert.doesNotMatch(firstOut.output, /DROPPED/);
+    const followup = await runtime.write({ session_id: ttySession.session_id, chars: "SENT\n", yield_time_ms: 2000 });
+    assert.equal(followup.exit_code, 0);
+    assert.match(followup.output, /ECHO=SENT/);
+    assert.doesNotMatch(followup.output, /DROPPED/, "timed-out chars write must never be sent later");
+
+    // 3. waitReady aborts immediately when signal is aborted.
+    await assert.rejects(runtime.waitReady(AbortSignal.abort(new Error("early-abort"))), /early-abort/);
+  } finally {
+    await runtime.dispose();
+  }
+});
+
+test("exec acquires initial lock before update callback and write re-checks monotonic deadline after lock handoff", async t => {
+  const runtime = new TerminalRuntime();
+  t.after(() => runtime.dispose());
+  await runtime.ready;
+
+  // 1. R1-006 & R1-018: update() synchronously launching a long write() poll must not block zero-yield exec,
+  //    and time spent in update() is deducted from exec's initial collect budget.
+  {
+    const session = { id: 901, cmd: "demo", cwd, tty: true, busy: false, pendingInputs: 0, pendingInterrupts: 0, lastUsed: performance.now(), exitCode: null, logPath: "", keepLog: false, decoder: new TextDecoder(), waiters: new Set<() => void>() };
+    runtime.sessions.set(session.id, session as never);
+    let releasePoll!: () => void;
+    const pollGate = new Promise<void>(resolve => { releasePoll = resolve; });
+    const collectOrder: number[] = [];
+    let pollPromise!: Promise<TerminalOutput>;
+    Object.assign(runtime, {
+      async open() { return session; },
+      async collect(_s: unknown, _started: number, yieldMs: number) {
+        collectOrder.push(Math.round(yieldMs));
+        if (yieldMs > 0) await pollGate;
+        return { wall_time_seconds: 0, output: "", session_id: session.id, original_token_count: 0 };
+      },
+    });
+    let zeroDone = false;
+    const execPromise = runtime.exec({
+      cmd: "demo", cwd, tty: true, yield_time_ms: 0,
+      update: () => { pollPromise = runtime.write({ session_id: session.id, yield_time_ms: 1000 }); },
+    }).then(() => { zeroDone = true; });
+    await delay(50);
+    assert.equal(zeroDone, true, "yield_time_ms=0 exec must settle without waiting behind a poll launched from update()");
+    assert.equal(collectOrder[0], 0);
+    releasePoll();
+    await Promise.all([execPromise, pollPromise]);
+
+    collectOrder.length = 0;
+    await runtime.exec({
+      cmd: "demo-budget", cwd, tty: true, yield_time_ms: 160,
+      update: () => { Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 80); },
+    });
+    assert.ok(collectOrder[0]! <= 100, `update() wall time must be deducted from initial collect budget, got ${collectOrder[0]}ms`);
+  }
+
+  // 2. R1-007: lock handoff after an event-loop stall past lockDeadline must reject chars without writing and return expired pure polls without collecting.
+  {
+    const runtime2 = new TerminalRuntime();
+    t.after(() => runtime2.dispose());
+    await runtime2.ready;
+    const session = { id: 902, cmd: "stalled", cwd, tty: true, busy: false, pendingInputs: 0, pendingInterrupts: 0, lastUsed: performance.now(), exitCode: null, logPath: "", keepLog: false, decoder: new TextDecoder(), waiters: new Set<() => void>() };
+    let releaseLock!: () => void;
+    const heldLock = new Promise<void>(resolve => { releaseLock = resolve; });
+    const sentChars: string[] = [];
+    let collectCount = 0;
+    const locks = (runtime2 as unknown as { locks: Map<number, Promise<void>> }).locks;
+    runtime2.sessions.set(session.id, session as never);
+    locks.set(session.id, heldLock);
+    Object.assign(runtime2, {
+      async request(req: { op: string; chars?: string }) {
+        if (req.op === "write" && req.chars) sentChars.push(req.chars);
+        return true;
+      },
+      async collect() {
+        collectCount++;
+        return { wall_time_seconds: 0, output: "LEAKED", session_id: session.id, original_token_count: 1 };
+      },
+    });
+    const pendingChars = runtime2.write({ session_id: session.id, chars: "x", yield_time_ms: 10 });
+    const pendingPoll = runtime2.write({ session_id: session.id, yield_time_ms: 10 });
+    // Stall past both 10ms deadlines and release the lock synchronously before setTimeout callbacks can run.
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 60);
+    releaseLock();
+    await assert.rejects(pendingChars, /Timed out waiting for terminal session 902; no input was sent\./);
+    const pollResult = await pendingPoll;
+    assert.equal(pollResult.session_id, 902);
+    assert.equal(pollResult.output, "");
+    assert.deepEqual(sentChars, [], "expired chars write must not dispatch native write after lock handoff");
+    assert.equal(collectCount, 0, "expired pure poll must not enter collect after lock handoff");
+  }
+
+  // 3. R2-007/R2-008/R2-022: write() deducts synchronous update() wall time from collectMs instead of passing stale pre-update budget.
+  {
+    const runtime3 = new TerminalRuntime();
+    t.after(() => runtime3.dispose());
+    await runtime3.ready;
+    const session = { id: 903, cmd: "slow-update", cwd, tty: false, busy: false, pendingInputs: 0, pendingInterrupts: 0, lastUsed: performance.now(), exitCode: null, logPath: "", keepLog: false, decoder: new TextDecoder(), waiters: new Set<() => void>() };
+    runtime3.sessions.set(session.id, session as never);
+    let seenCollectMs = -1;
+    Object.assign(runtime3, {
+      async collect(_s: unknown, _started: number, yieldMs: number) {
+        seenCollectMs = yieldMs;
+        return { wall_time_seconds: 0, output: "", session_id: session.id, original_token_count: 0 };
+      },
+    });
+    await runtime3.write({
+      session_id: session.id,
+      yield_time_ms: 40,
+      update: () => { Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 70); },
+    });
+    assert.equal(seenCollectMs, 0, `expected 0ms remaining after 70ms synchronous update on 40ms poll, got ${seenCollectMs}ms`);
+  }
+
+  // 4. R2-021: terminal_sessions close aborts without calling active.close() when signal aborts after waitReady resolves.
+  {
+    const tools = new Map<string, ToolDefinition>();
+    const handlers = new Map<string, Function>();
+    terminal({
+      on: (name: string, fn: Function) => { handlers.set(name, fn); return () => {}; },
+      registerTool: (d: ToolDefinition) => { tools.set(d.name, d); },
+      registerCommand() {},
+    } as unknown as ExtensionAPI);
+    t.after(async () => { await handlers.get("session_shutdown")?.({ reason: "quit" }, { sessionManager: {} }); });
+    const ctl = new AbortController();
+    const reason = new Error("abort-after-ready");
+    let closeCalls = 0;
+    const waitMock = t.mock.method(TerminalRuntime.prototype, "waitReady", async () => {
+      ctl.abort(reason);
+    });
+    const closeMock = t.mock.method(TerminalRuntime.prototype, "close", async () => {
+      closeCalls++;
+      return "termination_requested" as const;
+    });
+    try {
+      await assert.rejects(
+        tools.get("terminal_sessions")!.execute("r2-close", { action: "close", session_id: 42 }, ctl.signal, undefined, { cwd } as never),
+        err => err === reason,
+      );
+      assert.equal(closeCalls, 0, "aborted terminal_sessions close must not invoke active.close()");
+    } finally {
+      waitMock.mock.restore();
+      closeMock.mock.restore();
+    }
   }
 });

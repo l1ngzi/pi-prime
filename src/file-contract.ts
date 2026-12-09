@@ -1,5 +1,5 @@
-import { statSync, type BigIntStats } from "node:fs";
-import { writeFile } from "node:fs/promises";
+import { constants, statSync, type BigIntStats, type Stats } from "node:fs";
+import { open, writeFile, type FileHandle } from "node:fs/promises";
 import { basename, dirname, join, resolve } from "node:path";
 import { homedir } from "node:os";
 import { fileURLToPath } from "node:url";
@@ -95,11 +95,159 @@ export function validateWriteText(text: string): void {
 	if (/[\uD800-\uDFFF]/u.test(text)) throw new Error("Supply well-formed text with no unpaired UTF-16 surrogates. This call made no changes.");
 }
 
-export async function writeTextFile(path: string, content: string): Promise<void> {
+const WINDOWS_RESERVED_DEVICE = /^(?:(?:con|prn|aux|nul|com[1-9¹²³]|lpt[1-9¹²³])(?:\.|$)|(?:conin\$|conout\$)$)/i;
+const WINDOWS_PIPE_SHARE = /^(?:pipe|mailslot|ipc\$)$/i;
+const SPECIAL_FILE_MESSAGE = (path: string, action: "read" | "edit" | "write") =>
+	`${path} is a special file (FIFO, socket, or device) and cannot be ${action === "read" ? "read" : action === "edit" ? "edited" : "written"} directly. Use exec_command if intentional.`;
+
+export function assertRegularStats(stats: Stats, path: string, action: "read" | "edit" | "write"): void {
+	if (stats.isFIFO() || stats.isSocket() || stats.isCharacterDevice() || stats.isBlockDevice()) {
+		throw new Error(SPECIAL_FILE_MESSAGE(path, action));
+	}
+}
+
+type ParsedWindowsPath =
+	| { device: true; reason: string }
+	| { device: false; fileParts: string[]; hostParts: string[] };
+
+/** Parse Win32 device namespaces, standard/extended UNC roots, and file path components separately. */
+function parseWindowsPath(path: string): ParsedWindowsPath {
+	const slash = path.replaceAll("/", "\\");
+	// Win32 device namespaces: \\.\..., \\?\pipe\..., \\?\mailslot\..., \\?\GLOBALROOT\..., \\?\Device\...
+	if (/^\\\\\.(?:\\|$)/i.test(slash) || /^\\\\\?\\(?:pipe|mailslot|globalroot|device)(?:\\|$)/i.test(slash)) {
+		return { device: true, reason: "device namespace" };
+	}
+	// Extended UNC: \\?\UNC\<server>\<share>\...
+	if (/^\\\\\?\\UNC\\/i.test(slash)) {
+		const parts = slash.slice(8).split("\\").filter(Boolean);
+		const [server, share, ...rest] = parts;
+		if (!server || server === "." || server === "?" || (share && WINDOWS_PIPE_SHARE.test(share))) {
+			return { device: true, reason: "UNC named pipe or device" };
+		}
+		return { device: false, hostParts: share ? [server, share] : [server], fileParts: rest };
+	}
+	// Extended local path: \\?\C:\... or \\?\<device>
+	if (/^\\\\\?\\/i.test(slash)) {
+		const parts = slash.slice(4).split("\\").filter(Boolean);
+		const fileParts = parts.length > 0 && /^[a-z]:$/i.test(parts[0]!) ? parts.slice(1) : parts;
+		return { device: false, hostParts: [], fileParts };
+	}
+	// Standard UNC: \\<server>\<share>\...
+	if (/^\\\\[^\\]/.test(slash)) {
+		const parts = slash.slice(2).split("\\").filter(Boolean);
+		const [server, share, ...rest] = parts;
+		if (!server || server === "." || server === "?" || (share && WINDOWS_PIPE_SHARE.test(share))) {
+			return { device: true, reason: "UNC named pipe or device" };
+		}
+		return { device: false, hostParts: share ? [server, share] : [server], fileParts: rest };
+	}
+	const parts = slash.split("\\").filter(Boolean);
+	const fileParts = parts.length > 0 && /^[a-z]:$/i.test(parts[0]!) ? parts.slice(1) : parts;
+	return { device: false, hostParts: [], fileParts };
+}
+
+/** Reject Windows device namespaces, UNC named pipes, and reserved DOS device names before opening any file. */
+export function validateDevicePath(path: string, windows = process.platform === "win32"): void {
+	if (!windows) return;
+	const parsed = parseWindowsPath(path);
+	if (parsed.device) {
+		throw new Error(`Unsupported Windows device path ${JSON.stringify(path)}.`);
+	}
+	for (const part of parsed.fileParts) {
+		if (WINDOWS_RESERVED_DEVICE.test(part)) {
+			throw new Error(`Unsupported Windows device path ${JSON.stringify(path)}.`);
+		}
+	}
+}
+
+export type FileIdentity = { dev: bigint; ino: bigint; size: bigint; mtimeNs: bigint };
+
+/** Open a file non-blockingly on POSIX (with O_NOCTTY) and verify via fstat on the same fd before reading. */
+export async function openRegularForRead(path: string, action: "read" | "edit"): Promise<{ handle: FileHandle; stats: Stats }> {
+	validateDevicePath(path);
+	const flags = process.platform === "win32"
+		? constants.O_RDONLY
+		: constants.O_RDONLY | (constants.O_NONBLOCK ?? 0) | (constants.O_NOCTTY ?? 0);
+	const handle = await open(path, flags);
 	try {
-		await writeFile(path, content, "utf8");
+		const stats = await handle.stat();
+		assertRegularStats(stats, path, action);
+		if (stats.isDirectory()) {
+			const error = Object.assign(new Error(`EISDIR: illegal operation on a directory, read '${path}'`), { code: "EISDIR" });
+			throw error;
+		}
+		return { handle, stats };
 	} catch (error) {
-		const hint = (error as NodeJS.ErrnoException)?.code === "EISDIR" ? "" : " Read the file to check its current contents before retrying.";
+		await handle.close().catch(() => {});
+		throw error;
+	}
+}
+
+export async function writeTextFile(
+	path: string,
+	content: string,
+	options?: { signal?: AbortSignal; expectedIdentity?: FileIdentity },
+): Promise<void> {
+	const signal = options?.signal;
+	const expected = options?.expectedIdentity;
+	signal?.throwIfAborted();
+	if (process.platform === "win32" && !expected) {
+		try {
+			await writeFile(path, content, "utf8");
+			return;
+		} catch (error) {
+			const hint = (error as NodeJS.ErrnoException)?.code === "EISDIR" ? "" : " Read the file to check its current contents before retrying.";
+			throw new Error(`Could not finish writing ${path}: ${error instanceof Error ? error.message : String(error)}.${hint}`, { cause: error });
+		}
+	}
+	let handle: FileHandle | undefined;
+	let mutated = false;
+	try {
+		const flags = process.platform === "win32"
+			? constants.O_WRONLY
+			: (expected ? constants.O_WRONLY : constants.O_WRONLY | constants.O_CREAT)
+				| (constants.O_NONBLOCK ?? 0)
+				| (constants.O_NOCTTY ?? 0);
+		try {
+			handle = await open(path, flags, 0o666);
+		} catch (error) {
+			const code = (error as NodeJS.ErrnoException)?.code;
+			if (process.platform !== "win32" && code === "ENXIO") {
+				throw new Error(`${SPECIAL_FILE_MESSAGE(path, "write")} This call made no changes.`, { cause: error });
+			}
+			if (expected && code === "ENOENT") {
+				throw new Error(`${path} changed on disk while preparing the edit (file no longer exists). Read the file again and retry. This call made no changes.`, { cause: error });
+			}
+			throw error;
+		}
+		if (expected) {
+			const stats = await handle.stat({ bigint: true });
+			if (stats.isFIFO() || stats.isSocket() || stats.isCharacterDevice() || stats.isBlockDevice()) {
+				throw new Error(`${SPECIAL_FILE_MESSAGE(path, "write")} This call made no changes.`);
+			}
+			const inodeChanged = expected.ino !== 0n && stats.ino !== 0n && (stats.dev !== expected.dev || stats.ino !== expected.ino);
+			if (inodeChanged || stats.size !== expected.size || stats.mtimeNs !== expected.mtimeNs) {
+				throw new Error(`${path} changed on disk while preparing the edit. Read the file again and retry. This call made no changes.`);
+			}
+		} else {
+			const stats = await handle.stat();
+			if (stats.isFIFO() || stats.isSocket() || stats.isCharacterDevice() || stats.isBlockDevice()) {
+				throw new Error(`${SPECIAL_FILE_MESSAGE(path, "write")} This call made no changes.`);
+			}
+		}
+		signal?.throwIfAborted();
+		mutated = true;
+		await handle.truncate(0);
+		await writeFile(handle, content, "utf8");
+		const toClose = handle;
+		handle = undefined;
+		await toClose.close();
+	} catch (error) {
+		if (handle) await handle.close().catch(() => {});
+		if (!mutated && signal?.aborted && error === signal.reason) throw error;
+		if (!mutated && error instanceof Error && (error.name === "AbortError" || error.message.includes("This call made no changes."))) throw error;
+		const code = (error as NodeJS.ErrnoException)?.code;
+		const hint = code === "EISDIR" ? "" : " Read the file to check its current contents before retrying.";
 		throw new Error(`Could not finish writing ${path}: ${error instanceof Error ? error.message : String(error)}.${hint}`, { cause: error });
 	}
 }
@@ -120,11 +268,18 @@ export function decodeUtf8Text(bytes: Uint8Array, path: string): string {
 /** Reject names Win32 tools cannot reliably address, before creating parent directories. */
 export function validateWritePath(path: string, windows = process.platform === "win32"): void {
 	if (!windows) return;
-	const local = path.replace(/^\\\\\?\\UNC\\/i, "\\\\").replace(/^\\\\\?\\/, "");
-	for (const [index, part] of local.split(/[\\/]/).filter(Boolean).entries()) {
-		if (index === 0 && /^[a-z]:$/i.test(part)) continue;
+	const parsed = parseWindowsPath(path);
+	if (parsed.device) {
+		throw new Error(`Unsupported Windows file name in ${path}. Use a name without reserved device names, forbidden characters, or trailing dots/spaces. This call made no changes.`);
+	}
+	for (const part of parsed.hostParts) {
+		if (/[\x00-\x1f<>:"|?*]/.test(part) || /[. ]$/.test(part)) {
+			throw new Error(`Unsupported Windows file name ${JSON.stringify(part)} in ${path}. Use a name without reserved device names, forbidden characters, or trailing dots/spaces. This call made no changes.`);
+		}
+	}
+	for (const part of parsed.fileParts) {
 		if (/[\x00-\x1f<>:"|?*]/.test(part) || /[. ]$/.test(part)
-			|| /^(?:con|prn|aux|nul|com[1-9¹²³]|lpt[1-9¹²³])(?:\.|$)/i.test(part)) {
+			|| WINDOWS_RESERVED_DEVICE.test(part)) {
 			throw new Error(`Unsupported Windows file name ${JSON.stringify(part)} in ${path}. Use a name without reserved device names, forbidden characters, or trailing dots/spaces. This call made no changes.`);
 		}
 	}

@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import fs, { link, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
+import fs, { link, mkdir, mkdtemp, readFile, rename, rm, symlink, writeFile } from "node:fs/promises";
 import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -220,6 +220,33 @@ test("a partial write failure reports uncertain file state instead of promising 
 		assert.equal(await f.read(), "partial\n");
 	} finally {
 		write.mock.restore();
+		syncBuiltinESMExports();
+	}
+});
+
+test("edit detects an external atomic save between read and write without clobbering the new file", async t => {
+	const f = await fixture(t, "before\n");
+	const originalOpen = fs.open;
+	let openCalls = 0;
+	const openMock = t.mock.method(fs, "open", async (...args: Parameters<typeof originalOpen>) => {
+		openCalls++;
+		if (openCalls === 2) {
+			// Simulate an external editor atomically replacing the file after edit read it and before write open.
+			const swap = join(f.ctx.cwd, "atomic-swap.tmp");
+			await writeFile(swap, "external atomic save\n");
+			await rename(swap, f.path);
+		}
+		return originalOpen(...args);
+	});
+	syncBuiltinESMExports();
+	try {
+		await assert.rejects(
+			f.run([{ oldText: "before", newText: "stale edit" }]),
+			/changed on disk while preparing the edit[\s\S]*This call made no changes\./,
+		);
+		assert.equal(await f.read(), "external atomic save\n");
+	} finally {
+		openMock.mock.restore();
 		syncBuiltinESMExports();
 	}
 });
