@@ -124,6 +124,12 @@ jobs:
             return sorted.length % 2 ? sorted[mid] : (sorted[mid - 1] + sorted[mid]) / 2;
           }
 
+          function safeRm(dir) {
+            try {
+              rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
+            } catch {}
+          }
+
           function runRawShell(cmd, cwd = repoDir) {
             return new Promise((resolve, reject) => {
               const exe = isWin ? "pwsh" : "bash";
@@ -397,7 +403,7 @@ jobs:
             clearTimeout(timer);
             server.closeAllConnections();
             server.close();
-            rmSync(codexHome, { recursive: true, force: true });
+            safeRm(codexHome);
             if (code !== 0) {
               console.error(`[WARN] codex exited ${code}: ${stderr.slice(-600)}`);
             }
@@ -439,7 +445,7 @@ jobs:
                 }, null, 2));
                 return {
                   env: { ...process.env, BENCH_API_KEY: "bench-dummy-key", PI_PRIME_FAST_PATH: "1" },
-                  cleanup: () => rmSync(agentDir, { recursive: true, force: true }),
+                  cleanup: () => safeRm(agentDir),
                 };
               },
               steps,
@@ -454,6 +460,7 @@ jobs:
               spawnCmd: claudeExe,
               spawnArgs: () => [
                 "-p", "bench",
+                "--tools", "Bash,Grep,Glob",
                 "--dangerously-skip-permissions",
                 "--no-session-persistence",
                 "--output-format", "text",
@@ -470,7 +477,7 @@ jobs:
                   DISABLE_AUTOUPDATER: "1",
                   ...(isWin && existsSync(gitBash) ? { CLAUDE_CODE_GIT_BASH_PATH: gitBash } : {}),
                 },
-                cleanup: () => rmSync(claudeCfg, { recursive: true, force: true }),
+                cleanup: () => safeRm(claudeCfg),
               }),
               steps,
             });
@@ -607,6 +614,7 @@ jobs:
               runs_ms: timed.map(r => r.ms),
               errors: timed.filter(r => r.is_error).length,
               out_bytes: timed.at(-1).out_bytes,
+              preview: timed.at(-1).preview.slice(0, 100),
             };
           }
 
@@ -695,6 +703,18 @@ jobs:
                 codex: cx?.errors ?? 0,
                 claude_bash: cb?.errors ?? 0,
                 claude_native: cn?.errors ?? 0,
+              },
+              out_bytes: {
+                pi: pi?.out_bytes ?? null,
+                codex: cx?.out_bytes ?? null,
+                claude_bash: cb?.out_bytes ?? null,
+                claude_native: cn?.out_bytes ?? null,
+              },
+              previews: {
+                pi: pi?.preview ?? null,
+                codex: cx?.preview ?? null,
+                claude_bash: cb?.preview ?? null,
+                claude_native: cn?.preview ?? null,
               },
             };
           });
