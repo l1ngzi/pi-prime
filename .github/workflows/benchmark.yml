@@ -59,7 +59,7 @@ jobs:
           mkdir -p "$RUNNER_TEMP/bench-pkg"
           cd "$RUNNER_TEMP/bench-pkg"
           npm init -y >/dev/null
-          npm install "pi-prime@${BENCH_VERSION}" @earendil-works/pi-tui typebox --omit=dev --legacy-peer-deps
+          npm install "pi-prime@${BENCH_VERSION}" @earendil-works/pi-coding-agent --omit=dev --legacy-peer-deps
           # Move pi-prime beside node_modules so Node 22 --experimental-transform-types loads it while resolving peer deps
           mv "$RUNNER_TEMP/bench-pkg/node_modules/pi-prime" "$RUNNER_TEMP/bench-pkg/pi-prime-pkg"
           ls -lh "$RUNNER_TEMP/bench-pkg/pi-prime-pkg/bin/"
