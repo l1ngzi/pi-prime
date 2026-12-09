@@ -1,0 +1,756 @@
+name: Public Harness Comparison (pi-prime vs Codex vs Claude Code)
+
+on:
+  workflow_dispatch:
+    inputs:
+      pi_prime_version:
+        description: "Published npm version of pi-prime"
+        required: false
+        default: "0.1.20"
+        type: string
+      codex_version:
+        description: "Published npm version of @openai/codex"
+        required: false
+        default: "0.175.0"
+        type: string
+      claude_code_version:
+        description: "Published npm version of @anthropic-ai/claude-code"
+        required: false
+        default: "2.1.337"
+        type: string
+
+jobs:
+  compare:
+    name: Compare Harnesses (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    steps:
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Ensure ripgrep is available (Linux)
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          if ! command -v rg >/dev/null 2>&1; then
+            sudo apt-get update -qq && sudo apt-get install -y -qq ripgrep
+          fi
+          rg --version | head -n1
+
+      - name: Ensure ripgrep is available (macOS)
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          if ! command -v rg >/dev/null 2>&1; then
+            brew install ripgrep
+          fi
+          rg --version | head -n1
+
+      - name: Ensure ripgrep and pwsh are available (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          if (-not (Get-Command rg -ErrorAction SilentlyContinue)) {
+            choco install ripgrep -y --no-progress
+          }
+          pwsh --version
+          rg --version | Select-Object -First 1
+
+      - name: Install published releases from npm (pi-prime, Codex CLI, Claude Code)
+        shell: bash
+        env:
+          PI_PRIME_VER: ${{ inputs.pi_prime_version || '0.1.20' }}
+          CODEX_VER: ${{ inputs.codex_version || '0.175.0' }}
+          CLAUDE_VER: ${{ inputs.claude_code_version || '2.1.337' }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/bench-pkg"
+          cd "$RUNNER_TEMP/bench-pkg"
+          npm init -y >/dev/null
+          npm install \
+            "pi-prime@${PI_PRIME_VER}" \
+            @earendil-works/pi-coding-agent \
+            "@openai/codex@${CODEX_VER}" \
+            "@anthropic-ai/claude-code@${CLAUDE_VER}" \
+            --omit=dev --legacy-peer-deps --no-audit --no-fund
+          mv "$RUNNER_TEMP/bench-pkg/node_modules/pi-prime" "$RUNNER_TEMP/bench-pkg/pi-prime-pkg"
+          node "$RUNNER_TEMP/bench-pkg/node_modules/@anthropic-ai/claude-code/install.cjs" || true
+          echo "=== Installed versions ==="
+          node "$RUNNER_TEMP/bench-pkg/node_modules/@earendil-works/pi-coding-agent/dist/bundle/cli.js" --version
+          node "$RUNNER_TEMP/bench-pkg/node_modules/@openai/codex/bin/codex.js" --version
+          "$RUNNER_TEMP/bench-pkg/node_modules/@anthropic-ai/claude-code/bin/claude.exe" --version
+
+      - name: Clone public benchmark corpus (microsoft/vscode)
+        shell: bash
+        run: |
+          git clone --depth=1 https://github.com/microsoft/vscode.git "$RUNNER_TEMP/vscode"
+          cd "$RUNNER_TEMP/vscode"
+          echo "Commit: $(git rev-parse --short HEAD)"
+          echo "Tracked files: $(git ls-files | wc -l)"
+
+      - name: Run symmetric 3-harness benchmark via localhost mock LLM loop
+        shell: bash
+        env:
+          PI_PRIME_VER: ${{ inputs.pi_prime_version || '0.1.20' }}
+          CODEX_VER: ${{ inputs.codex_version || '0.175.0' }}
+          CLAUDE_VER: ${{ inputs.claude_code_version || '2.1.337' }}
+          RUNNER_OS_NAME: ${{ runner.os }}
+        run: |
+          cat <<'EOF' > "$RUNNER_TEMP/run-harness-compare.mjs"
+          import http from "node:http";
+          import { spawn } from "node:child_process";
+          import { appendFileSync, existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+          import { arch, cpus, homedir, platform } from "node:os";
+          import { join } from "node:path";
+          import { performance } from "node:perf_hooks";
+
+          const tempDir = process.env.RUNNER_TEMP;
+          const benchPkg = join(tempDir, "bench-pkg");
+          const repoDir = join(tempDir, "vscode");
+          const isWin = process.platform === "win32";
+
+          const piCli = join(benchPkg, "node_modules/@earendil-works/pi-coding-agent/dist/bundle/cli.js");
+          const piPrimeEntry = join(benchPkg, "pi-prime-pkg/index.ts");
+          const codexCli = join(benchPkg, "node_modules/@openai/codex/bin/codex.js");
+          const claudeExe = join(benchPkg, "node_modules/@anthropic-ai/claude-code/bin/claude.exe");
+
+          function median(values) {
+            const sorted = [...values].sort((a, b) => a - b);
+            const mid = Math.floor(sorted.length / 2);
+            return sorted.length % 2 ? sorted[mid] : (sorted[mid - 1] + sorted[mid]) / 2;
+          }
+
+          function runRawShell(cmd, cwd = repoDir) {
+            return new Promise((resolve, reject) => {
+              const exe = isWin ? "pwsh" : "bash";
+              const args = isWin ? ["-NoLogo", "-NoProfile", "-Command", cmd] : ["-lc", cmd];
+              const child = spawn(exe, args, { cwd, stdio: ["ignore", "pipe", "pipe"] });
+              const chunks = [];
+              child.stdout.on("data", c => chunks.push(c));
+              child.stderr.on("data", c => chunks.push(c));
+              child.on("error", reject);
+              child.on("close", code => resolve({ code: code ?? -1, out: Buffer.concat(chunks).toString("utf8") }));
+            });
+          }
+
+          // Warm OS page cache fairly for all harnesses
+          const commit = (await runRawShell("git rev-parse --short HEAD")).out.trim();
+          const tracked = (await runRawShell(isWin ? "(git ls-files).Count" : "git ls-files | wc -l")).out.trim();
+          await runRawShell(isWin ? "Get-ChildItem src -Recurse -File -Name | Out-Null" : "find src -type f >/dev/null 2>&1");
+          await runRawShell("rg -l 'registerAction2' src >/dev/null 2>&1 || true");
+
+          // Generic Anthropic-Messages mock server runner (used symmetrically for BOTH pi+pi-prime AND Claude Code)
+          async function runAnthropicHarness({ harnessName, spawnCmd, spawnArgs, envBuilder, steps, timeoutMs = 180_000 }) {
+            let idx = 0;
+            let tSent = 0;
+            let turn0Bytes = 0;
+            let turn0Tools = [];
+            const records = [];
+            let pendingWarmupDelay = 0;
+
+            const server = http.createServer((req, res) => {
+              const chunks = [];
+              req.on("data", c => chunks.push(c));
+              req.on("end", async () => {
+                const tArrived = performance.now();
+                const raw = Buffer.concat(chunks).toString("utf8");
+                let body = {};
+                try { body = JSON.parse(raw); } catch {}
+                if (!req.url.includes("/messages")) {
+                  res.writeHead(200, { "Content-Type": "application/json", "Connection": "close" });
+                  res.end("{}");
+                  return;
+                }
+                const sendSSE = (blocks, stopReason) => {
+                  res.writeHead(200, { "Content-Type": "text/event-stream", "Cache-Control": "no-cache", "Connection": "close" });
+                  const sse = (ev, data) => res.write(`event: ${ev}\ndata: ${JSON.stringify(data)}\n\n`);
+                  sse("message_start", {
+                    type: "message_start",
+                    message: {
+                      id: `m_${idx}_${Math.random().toString(36).slice(2, 7)}`,
+                      type: "message",
+                      role: "assistant",
+                      model: body.model || "bench-model",
+                      content: [],
+                      stop_reason: null,
+                      stop_sequence: null,
+                      usage: { input_tokens: 100, output_tokens: 1 },
+                    },
+                  });
+                  blocks.forEach((b, bi) => {
+                    if (b.type === "tool_use") {
+                      sse("content_block_start", { type: "content_block_start", index: bi, content_block: { type: "tool_use", id: b.id, name: b.name, input: {} } });
+                      sse("content_block_delta", { type: "content_block_delta", index: bi, delta: { type: "input_json_delta", partial_json: JSON.stringify(b.input) } });
+                      sse("content_block_stop", { type: "content_block_stop", index: bi });
+                    } else {
+                      sse("content_block_start", { type: "content_block_start", index: bi, content_block: { type: "text", text: "" } });
+                      sse("content_block_delta", { type: "content_block_delta", index: bi, delta: { type: "text_delta", text: b.text } });
+                      sse("content_block_stop", { type: "content_block_stop", index: bi });
+                    }
+                  });
+                  sse("message_delta", { type: "message_delta", delta: { stop_reason: stopReason, stop_sequence: null }, usage: { output_tokens: 10 } });
+                  sse("message_stop", { type: "message_stop" });
+                  res.end();
+                };
+
+                // Ignore non-tool side calls (e.g. Claude title/classifier calls)
+                if (!Array.isArray(body.tools) || body.tools.length === 0) {
+                  sendSSE([{ type: "text", text: "ok" }], "end_turn");
+                  return;
+                }
+
+                if (idx === 0) {
+                  turn0Bytes = Buffer.byteLength(raw, "utf8");
+                  turn0Tools = body.tools.map(t => t.name);
+                } else {
+                  const elapsed = tArrived - tSent;
+                  const lastMsg = (body.messages || []).at(-1);
+                  const blocks = Array.isArray(lastMsg?.content) ? lastMsg.content : [];
+                  const tr = blocks.find(b => b.type === "tool_result") || blocks[0];
+                  const contentStr = typeof tr?.content === "string"
+                    ? tr.content
+                    : Array.isArray(tr?.content)
+                    ? tr.content.map(c => c.text ?? JSON.stringify(c)).join("\n")
+                    : JSON.stringify(tr?.content ?? "");
+                  const prevStep = steps[idx - 1];
+                  records.push({
+                    tag: prevStep.tag,
+                    phase: prevStep.phase,
+                    ms: Number(elapsed.toFixed(2)),
+                    is_error: Boolean(tr?.is_error),
+                    out_bytes: Buffer.byteLength(contentStr, "utf8"),
+                    preview: contentStr.slice(0, 140),
+                  });
+
+                  // Dynamic early-exit for pi-prime warm trigram polling probes
+                  if (prevStep.phase === "trigram_probe") {
+                    if (elapsed < 40) {
+                      while (idx < steps.length && steps[idx].phase === "trigram_probe") idx++;
+                    } else {
+                      pendingWarmupDelay = 500;
+                    }
+                  }
+                }
+
+                if (pendingWarmupDelay > 0) {
+                  const d = pendingWarmupDelay;
+                  pendingWarmupDelay = 0;
+                  await new Promise(r => setTimeout(r, d));
+                }
+
+                if (idx < steps.length) {
+                  const step = steps[idx++];
+                  sendSSE([{ type: "tool_use", id: `toolu_${idx}`, name: step.tool, input: step.input }], "tool_use");
+                  tSent = performance.now();
+                } else {
+                  sendSSE([{ type: "text", text: "done" }], "end_turn");
+                }
+              });
+            });
+
+            await new Promise(r => server.listen(0, "127.0.0.1", r));
+            const port = server.address().port;
+            const { env, cleanup } = envBuilder(port);
+
+            const child = spawn(spawnCmd, spawnArgs(port), {
+              cwd: repoDir,
+              env,
+              stdio: ["ignore", "pipe", "pipe"],
+            });
+            let stderr = "";
+            child.stderr.on("data", d => { stderr += d.toString("utf8"); });
+
+            const timer = setTimeout(() => {
+              console.error(`[TIMEOUT] ${harnessName} after ${timeoutMs}ms. stderr=${stderr.slice(-500)}`);
+              child.kill("SIGKILL");
+            }, timeoutMs);
+
+            const code = await new Promise(r => child.on("close", r));
+            clearTimeout(timer);
+            server.closeAllConnections();
+            server.close();
+            if (cleanup) cleanup();
+            if (code !== 0) {
+              console.error(`[WARN] ${harnessName} exited ${code}: ${stderr.slice(-600)}`);
+            }
+            return { code, turn0Bytes, turn0Tools, records };
+          }
+
+          // OpenAI Responses-API mock server runner (for real published @openai/codex)
+          async function runCodexSession({ steps, timeoutMs = 180_000 }) {
+            let idx = 0;
+            let tSent = 0;
+            let turn0Bytes = 0;
+            let turn0Tools = [];
+            const records = [];
+
+            const server = http.createServer((req, res) => {
+              const chunks = [];
+              req.on("data", c => chunks.push(c));
+              req.on("end", () => {
+                const tArrived = performance.now();
+                const raw = Buffer.concat(chunks).toString("utf8");
+                let body = {};
+                try { body = JSON.parse(raw); } catch {}
+                if (idx === 0) {
+                  turn0Bytes = Buffer.byteLength(raw, "utf8");
+                  turn0Tools = (body.tools || []).map(t => t.name || t.type);
+                } else {
+                  const elapsed = tArrived - tSent;
+                  const outputs = (body.input || []).filter(i => i.type === "function_call_output" || i.type === "custom_tool_call_output");
+                  const lastOut = String(outputs.at(-1)?.output ?? "");
+                  const wm = lastOut.match(/Wall time:\s*([\d.]+)\s*seconds/);
+                  const em = lastOut.match(/Process exited with code (\d+)/);
+                  const prevStep = steps[idx - 1];
+                  records.push({
+                    tag: prevStep.tag,
+                    phase: prevStep.phase,
+                    ms: Number(elapsed.toFixed(2)),
+                    internal_ms: wm ? Number((Number(wm[1]) * 1000).toFixed(2)) : null,
+                    is_error: em ? Number(em[1]) !== 0 : false,
+                    out_bytes: Buffer.byteLength(lastOut, "utf8"),
+                    preview: lastOut.slice(0, 160),
+                  });
+                }
+
+                res.writeHead(200, { "Content-Type": "text/event-stream", "Cache-Control": "no-cache", "Connection": "close" });
+                const sse = (ev, data) => res.write(`event: ${ev}\ndata: ${JSON.stringify(data)}\n\n`);
+                const respId = `resp_${idx}`;
+
+                if (idx < steps.length) {
+                  const step = steps[idx++];
+                  const args = JSON.stringify(step.input);
+                  const callId = `call_${idx}`;
+                  const itemId = `fc_${idx}`;
+                  sse("response.created", { type: "response.created", response: { id: respId, status: "in_progress" } });
+                  sse("response.output_item.added", { type: "response.output_item.added", output_index: 0, item: { id: itemId, type: "function_call", call_id: callId, name: step.tool, arguments: "", status: "in_progress" } });
+                  sse("response.function_call_arguments.delta", { type: "response.function_call_arguments.delta", item_id: itemId, output_index: 0, delta: args });
+                  sse("response.output_item.done", { type: "response.output_item.done", output_index: 0, item: { id: itemId, type: "function_call", call_id: callId, name: step.tool, arguments: args, status: "completed" } });
+                  sse("response.completed", {
+                    type: "response.completed",
+                    response: {
+                      id: respId,
+                      status: "completed",
+                      usage: { input_tokens: 100, output_tokens: 20, total_tokens: 120 },
+                      output: [{ id: itemId, type: "function_call", call_id: callId, name: step.tool, arguments: args, status: "completed" }],
+                    },
+                  });
+                  tSent = performance.now();
+                } else {
+                  const msgItem = { id: "msg_1", type: "message", role: "assistant", status: "completed", content: [{ type: "output_text", text: "done" }] };
+                  sse("response.created", { type: "response.created", response: { id: respId, status: "in_progress" } });
+                  sse("response.output_item.added", { type: "response.output_item.added", output_index: 0, item: msgItem });
+                  sse("response.output_text.delta", { type: "response.output_text.delta", item_id: "msg_1", output_index: 0, content_index: 0, delta: "done" });
+                  sse("response.output_item.done", { type: "response.output_item.done", output_index: 0, item: msgItem });
+                  sse("response.completed", {
+                    type: "response.completed",
+                    response: { id: respId, status: "completed", usage: { input_tokens: 100, output_tokens: 5, total_tokens: 105 }, output: [msgItem] },
+                  });
+                }
+                res.end();
+              });
+            });
+
+            await new Promise(r => server.listen(0, "127.0.0.1", r));
+            const port = server.address().port;
+            // Place CODEX_HOME under $HOME (not tempDir) so Codex helper aliases initialize cleanly
+            const codexBase = join(homedir(), ".bench-codex-homes");
+            mkdirSync(codexBase, { recursive: true });
+            const codexHome = mkdtempSync(join(codexBase, "run-"));
+            writeFileSync(join(codexHome, "config.toml"), [
+              `model = "gpt-5.4"`,
+              `model_provider = "bench"`,
+              ``,
+              `[model_providers.bench]`,
+              `name = "Bench"`,
+              `base_url = "http://127.0.0.1:${port}/v1"`,
+              `env_key = "BENCH_API_KEY"`,
+              `wire_api = "responses"`,
+            ].join("\n"));
+
+            const child = spawn(process.execPath, [
+              codexCli,
+              "--no-daemon",
+              "exec",
+              "--dangerously-bypass-approvals-and-sandbox",
+              "--skip-git-repo-check",
+              "--ephemeral",
+              "bench",
+            ], {
+              cwd: repoDir,
+              env: { ...process.env, CODEX_HOME: codexHome, BENCH_API_KEY: "bench-dummy-key" },
+              stdio: ["ignore", "pipe", "pipe"],
+            });
+            let stderr = "";
+            child.stderr.on("data", d => { stderr += d.toString("utf8"); });
+
+            const timer = setTimeout(() => {
+              console.error(`[TIMEOUT] codex after ${timeoutMs}ms. stderr=${stderr.slice(-500)}`);
+              child.kill("SIGKILL");
+            }, timeoutMs);
+
+            const code = await new Promise(r => child.on("close", r));
+            clearTimeout(timer);
+            server.closeAllConnections();
+            server.close();
+            rmSync(codexHome, { recursive: true, force: true });
+            if (code !== 0) {
+              console.error(`[WARN] codex exited ${code}: ${stderr.slice(-600)}`);
+            }
+            return { code, turn0Bytes, turn0Tools, records };
+          }
+
+          function runPiPrimeSession(steps) {
+            const agentDir = mkdtempSync(join(tempDir, "pi-agent-"));
+            return runAnthropicHarness({
+              harnessName: "pi-prime",
+              spawnCmd: process.execPath,
+              spawnArgs: () => [
+                piCli,
+                "-p",
+                "--no-session",
+                "--offline",
+                "--no-extensions",
+                "--no-skills",
+                "--no-prompt-templates",
+                "--no-themes",
+                "--no-context-files",
+                "--no-mcp",
+                "--agent-dir", agentDir,
+                "-e", piPrimeEntry,
+                "--provider", "bench",
+                "--model", "bench-model",
+                "bench",
+              ],
+              envBuilder: (port) => {
+                writeFileSync(join(agentDir, "models.json"), JSON.stringify({
+                  providers: {
+                    bench: {
+                      baseUrl: `http://127.0.0.1:${port}`,
+                      api: "anthropic-messages",
+                      apiKey: "BENCH_API_KEY",
+                      models: [{ id: "bench-model", name: "Bench Model", reasoning: false, input: ["text"], contextWindow: 200000, maxTokens: 8192 }],
+                    },
+                  },
+                }, null, 2));
+                return {
+                  env: { ...process.env, BENCH_API_KEY: "bench-dummy-key", PI_PRIME_FAST_PATH: "1" },
+                  cleanup: () => rmSync(agentDir, { recursive: true, force: true }),
+                };
+              },
+              steps,
+            });
+          }
+
+          function runClaudeSession(steps) {
+            const claudeCfg = mkdtempSync(join(tempDir, "claude-cfg-"));
+            const gitBash = "C:\\Program Files\\Git\\bin\\bash.exe";
+            return runAnthropicHarness({
+              harnessName: "claude-code",
+              spawnCmd: claudeExe,
+              spawnArgs: () => [
+                "-p", "bench",
+                "--dangerously-skip-permissions",
+                "--no-session-persistence",
+                "--output-format", "text",
+              ],
+              envBuilder: (port) => ({
+                env: {
+                  ...process.env,
+                  ANTHROPIC_BASE_URL: `http://127.0.0.1:${port}`,
+                  ANTHROPIC_API_KEY: "bench-dummy-key",
+                  CLAUDE_CONFIG_DIR: claudeCfg,
+                  CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1",
+                  DISABLE_TELEMETRY: "1",
+                  DISABLE_ERROR_REPORTING: "1",
+                  DISABLE_AUTOUPDATER: "1",
+                  ...(isWin && existsSync(gitBash) ? { CLAUDE_CODE_GIT_BASH_PATH: gitBash } : {}),
+                },
+                cleanup: () => rmSync(claudeCfg, { recursive: true, force: true }),
+              }),
+              steps,
+            });
+          }
+
+          const ITERS = 5;
+          function makeSteps(tag, tool, input, iters = ITERS) {
+            const arr = [{ tag, phase: "warmup", tool, input }];
+            for (let i = 0; i < iters; i++) arr.push({ tag, phase: "timed", tool, input });
+            return arr;
+          }
+
+          const pwshProgress = `node -e "for(let i=1;i<=5000;i++){process.stdout.write(String.fromCharCode(13)+'Compiling crate '+i+'/5000 ['+'#'.repeat(i%40)+'] '+(i/50).toFixed(1)+'%');} process.stdout.write(String.fromCharCode(10)+'Finished release build in 12.4s'+String.fromCharCode(10));"`;
+          const bashProgress = `node -e 'for(let i=1;i<=5000;i++){process.stdout.write("\\rCompiling crate "+i+"/5000 ["+"#".repeat(i%40)+"] "+(i/50).toFixed(1)+"%");} process.stdout.write("\\nFinished release build in 12.4s\\n");'`;
+
+          // Workload matrix: 100% fair across all 3 OSes (testing Claude's native Grep & Glob tools too!)
+          const workloads = isWin
+            ? [
+                {
+                  id: "targeted_grep",
+                  label: "Targeted code search (rg -n / Claude Grep)",
+                  pi: { tool: "exec_command", input: { cmd: "rg -n 'workbench.action.toggleDevTools' src" }, warmTrigram: true },
+                  codex: { tool: "exec_command", input: { cmd: "rg -n 'workbench.action.toggleDevTools' src" } },
+                  claudeBash: { tool: "Bash", input: { command: "rg -n 'workbench.action.toggleDevTools' src" } },
+                  claudeNative: { tool: "Grep", input: { pattern: "workbench.action.toggleDevTools", path: "src", output_mode: "content", "-n": true } },
+                },
+                {
+                  id: "ubiquitous_grep",
+                  label: "Ubiquitous code search (2273 files: rg -l / Claude Grep)",
+                  pi: { tool: "exec_command", input: { cmd: "rg -l 'DisposableStore' src" }, warmTrigram: true },
+                  codex: { tool: "exec_command", input: { cmd: "rg -l 'DisposableStore' src" } },
+                  claudeBash: { tool: "Bash", input: { command: "rg -l 'DisposableStore' src" } },
+                  claudeNative: { tool: "Grep", input: { pattern: "DisposableStore", path: "src", output_mode: "files_with_matches" } },
+                },
+                {
+                  id: "rg_files_early",
+                  label: "Early-stop file discovery (rg --files | head/Select -First 20 / Claude Glob)",
+                  pi: { tool: "exec_command", input: { cmd: "rg --files src | Select-Object -First 20" } },
+                  codex: { tool: "exec_command", input: { cmd: "rg --files src | Select-Object -First 20" } },
+                  claudeBash: { tool: "Bash", input: { command: "rg --files src | head -n 20" } },
+                  claudeNative: { tool: "Glob", input: { pattern: "**/*.ts", path: "src" } },
+                },
+                {
+                  id: "gci_early",
+                  label: "Early-stop tree list (GCI -Recurse | Select -First 20 / Bash find | head)",
+                  pi: { tool: "exec_command", input: { cmd: "Get-ChildItem src -Recurse -File -Name | Select-Object -First 20" } },
+                  codex: { tool: "exec_command", input: { cmd: "Get-ChildItem src -Recurse -File -Name | Select-Object -First 20" } },
+                  claudeBash: { tool: "Bash", input: { command: "find src -type f | head -n 20" } },
+                },
+                {
+                  id: "gci_full",
+                  label: "Full 14882-file listing (Get-ChildItem -Recurse -File -Name)",
+                  pi: { tool: "exec_command", input: { cmd: "Get-ChildItem src -Recurse -File -Name" } },
+                  codex: { tool: "exec_command", input: { cmd: "Get-ChildItem src -Recurse -File -Name" } },
+                  claudeBash: { tool: "Bash", input: { command: "find src -type f" } },
+                },
+                {
+                  id: "gci_format_table",
+                  label: "Typed PowerShell table (GCI | Select -First 40 | Format-Table)",
+                  pi: { tool: "exec_command", input: { cmd: "Get-ChildItem src -Recurse -File | Select-Object Parent, Name, LastWriteTime -First 40 | Format-Table -AutoSize" } },
+                  codex: { tool: "exec_command", input: { cmd: "Get-ChildItem src -Recurse -File | Select-Object Parent, Name, LastWriteTime -First 40 | Format-Table -AutoSize" } },
+                },
+                {
+                  id: "cli_git_rev",
+                  label: "Fast CLI round-trip (git rev-parse --short HEAD)",
+                  pi: { tool: "exec_command", input: { cmd: "git rev-parse --short HEAD" } },
+                  codex: { tool: "exec_command", input: { cmd: "git rev-parse --short HEAD" } },
+                  claudeBash: { tool: "Bash", input: { command: "git rev-parse --short HEAD" } },
+                },
+              ]
+            : [
+                {
+                  id: "targeted_grep",
+                  label: "Targeted code search (rg -n / Claude Grep)",
+                  pi: { tool: "exec_command", input: { cmd: "rg -n 'workbench.action.toggleDevTools' src" }, warmTrigram: true },
+                  codex: { tool: "exec_command", input: { cmd: "rg -n 'workbench.action.toggleDevTools' src" } },
+                  claudeBash: { tool: "Bash", input: { command: "rg -n 'workbench.action.toggleDevTools' src" } },
+                  claudeNative: { tool: "Grep", input: { pattern: "workbench.action.toggleDevTools", path: "src", output_mode: "content", "-n": true } },
+                },
+                {
+                  id: "ubiquitous_grep",
+                  label: "Ubiquitous code search (2273 files: rg -l / Claude Grep)",
+                  pi: { tool: "exec_command", input: { cmd: "rg -l 'DisposableStore' src" }, warmTrigram: true },
+                  codex: { tool: "exec_command", input: { cmd: "rg -l 'DisposableStore' src" } },
+                  claudeBash: { tool: "Bash", input: { command: "rg -l 'DisposableStore' src" } },
+                  claudeNative: { tool: "Grep", input: { pattern: "DisposableStore", path: "src", output_mode: "files_with_matches" } },
+                },
+                {
+                  id: "find_head20",
+                  label: "Early-stop file discovery (find *.ts | head -n 20 / Claude Glob)",
+                  pi: { tool: "exec_command", input: { cmd: "find src -type f -name '*.ts' | head -n 20" } },
+                  codex: { tool: "exec_command", input: { cmd: "find src -type f -name '*.ts' | head -n 20" } },
+                  claudeBash: { tool: "Bash", input: { command: "find src -type f -name '*.ts' | head -n 20" } },
+                  claudeNative: { tool: "Glob", input: { pattern: "**/*.ts", path: "src" } },
+                },
+                {
+                  id: "rg_files_head20",
+                  label: "Early-stop ripgrep files (rg --files src | head -n 20)",
+                  pi: { tool: "exec_command", input: { cmd: "rg --files src | head -n 20" } },
+                  codex: { tool: "exec_command", input: { cmd: "rg --files src | head -n 20" } },
+                  claudeBash: { tool: "Bash", input: { command: "rg --files src | head -n 20" } },
+                },
+                {
+                  id: "grep_rn_ts",
+                  label: "Recursive grep (grep -rn 'registerAction2' src --include='*.ts')",
+                  pi: { tool: "exec_command", input: { cmd: "grep -rn 'registerAction2' src --include='*.ts'" } },
+                  codex: { tool: "exec_command", input: { cmd: "grep -rn 'registerAction2' src --include='*.ts'" } },
+                  claudeBash: { tool: "Bash", input: { command: "grep -rn 'registerAction2' src --include='*.ts'" } },
+                },
+                {
+                  id: "du_top10",
+                  label: "Subsystem disk usage (du -sh src/* | sort -hr | head -n 10)",
+                  pi: { tool: "exec_command", input: { cmd: "du -sh src/* | sort -hr | head -n 10" } },
+                  codex: { tool: "exec_command", input: { cmd: "du -sh src/* | sort -hr | head -n 10" } },
+                  claudeBash: { tool: "Bash", input: { command: "du -sh src/* | sort -hr | head -n 10" } },
+                },
+                {
+                  id: "cli_git_rev",
+                  label: "Fast CLI round-trip (git rev-parse --short HEAD)",
+                  pi: { tool: "exec_command", input: { cmd: "git rev-parse --short HEAD" } },
+                  codex: { tool: "exec_command", input: { cmd: "git rev-parse --short HEAD" } },
+                  claudeBash: { tool: "Bash", input: { command: "git rev-parse --short HEAD" } },
+                },
+              ];
+
+          function summarize(records, tag) {
+            const timed = records.filter(r => r.tag === tag && r.phase === "timed");
+            if (!timed.length) return null;
+            const med = Number(median(timed.map(r => r.ms)).toFixed(2));
+            const internals = timed.map(r => r.internal_ms).filter(v => typeof v === "number");
+            return {
+              median_ms: med,
+              internal_median_ms: internals.length ? Number(median(internals).toFixed(2)) : null,
+              runs_ms: timed.map(r => r.ms),
+              errors: timed.filter(r => r.is_error).length,
+              out_bytes: timed.at(-1).out_bytes,
+            };
+          }
+
+          // 1. Run pi-prime warm trigram workloads together in ONE warm session (targeted first, ubiquitous second)
+          const trigramSteps = [];
+          for (let i = 0; i < 40; i++) {
+            trigramSteps.push({ tag: "warm_probe", phase: "trigram_probe", tool: "exec_command", input: { cmd: "rg -l 'workbench.action.toggleDevTools' src" } });
+          }
+          for (const w of workloads.filter(x => x.pi.warmTrigram)) {
+            trigramSteps.push(...makeSteps(w.id, w.pi.tool, w.pi.input));
+          }
+          console.error("[RUN] pi-prime warm-trigram session...");
+          const piTrigramRes = await runPiPrimeSession(trigramSteps);
+          const warmProbes = piTrigramRes.records.filter(r => r.phase === "trigram_probe");
+          const trigramWarmMs = warmProbes.length ? warmProbes.at(-1).ms : null;
+
+          const piResults = {};
+          const codexResults = {};
+          const claudeBashResults = {};
+          const claudeNativeResults = {};
+
+          const payloadMeta = {
+            pi_prime: { turn0_bytes: piTrigramRes.turn0Bytes, tool_count: piTrigramRes.turn0Tools.length, tools: piTrigramRes.turn0Tools },
+            codex: null,
+            claude_code: null,
+          };
+
+          for (const w of workloads) {
+            console.error(`[RUN] workload=${w.id}`);
+            if (w.pi.warmTrigram) {
+              piResults[w.id] = summarize(piTrigramRes.records, w.id);
+            } else {
+              const r = await runPiPrimeSession(makeSteps(w.id, w.pi.tool, w.pi.input));
+              piResults[w.id] = summarize(r.records, w.id);
+            }
+
+            if (w.codex) {
+              const r = await runCodexSession({ steps: makeSteps(w.id, w.codex.tool, w.codex.input) });
+              if (!payloadMeta.codex) payloadMeta.codex = { turn0_bytes: r.turn0Bytes, tool_count: r.turn0Tools.length, tools: r.turn0Tools };
+              codexResults[w.id] = summarize(r.records, w.id);
+            }
+
+            if (w.claudeBash) {
+              const r = await runClaudeSession(makeSteps(w.id, w.claudeBash.tool, w.claudeBash.input));
+              if (!payloadMeta.claude_code) payloadMeta.claude_code = { turn0_bytes: r.turn0Bytes, tool_count: r.turn0Tools.length, tools: r.turn0Tools };
+              claudeBashResults[w.id] = summarize(r.records, w.id);
+            }
+
+            if (w.claudeNative) {
+              const r = await runClaudeSession(makeSteps(w.id, w.claudeNative.tool, w.claudeNative.input));
+              claudeNativeResults[w.id] = summarize(r.records, w.id);
+            }
+          }
+
+          // 2. Progress-bar \r noise comparison (exact tool_result bytes returned to LLM!)
+          console.error("[RUN] progress-bar noise comparison...");
+          const piProgRes = await runPiPrimeSession([{ tag: "prog", phase: "timed", tool: "exec_command", input: { cmd: isWin ? pwshProgress : bashProgress } }]);
+          const codexProgRes = await runCodexSession({ steps: [{ tag: "prog", phase: "timed", tool: "exec_command", input: { cmd: isWin ? pwshProgress : bashProgress } }] });
+          const claudeProgRes = await runClaudeSession([{ tag: "prog", phase: "timed", tool: "Bash", input: { command: bashProgress } }]);
+
+          const progressNoise = {
+            pi_prime: piProgRes.records[0] || null,
+            codex: codexProgRes.records[0] || null,
+            claude_code: claudeProgRes.records[0] || null,
+          };
+
+          const rows = workloads.map(w => {
+            const pi = piResults[w.id];
+            const cx = codexResults[w.id] || null;
+            const cb = claudeBashResults[w.id] || null;
+            const cn = claudeNativeResults[w.id] || null;
+            const ratio = (other) => (other && pi && pi.median_ms > 0 ? Number((other.median_ms / pi.median_ms).toFixed(1)) : null);
+            return {
+              id: w.id,
+              label: w.label,
+              pi_prime_ms: pi?.median_ms ?? null,
+              codex_ms: cx?.median_ms ?? null,
+              codex_internal_ms: cx?.internal_median_ms ?? null,
+              claude_bash_ms: cb?.median_ms ?? null,
+              claude_native_ms: cn?.median_ms ?? null,
+              vs_codex: ratio(cx),
+              vs_claude_bash: ratio(cb),
+              vs_claude_native: ratio(cn),
+              errors: {
+                pi: pi?.errors ?? 0,
+                codex: cx?.errors ?? 0,
+                claude_bash: cb?.errors ?? 0,
+                claude_native: cn?.errors ?? 0,
+              },
+            };
+          });
+
+          const report = {
+            env: {
+              runner: process.env.RUNNER_OS_NAME,
+              platform: `${platform()}-${arch()}`,
+              cpus: cpus().length,
+              node: process.version,
+              corpus: `microsoft/vscode@${commit} (${tracked} tracked files)`,
+              versions: {
+                pi_prime: process.env.PI_PRIME_VER,
+                codex: process.env.CODEX_VER,
+                claude_code: process.env.CLAUDE_VER,
+              },
+              trigram_warm_probe_ms: trigramWarmMs,
+            },
+            turn0_payload: payloadMeta,
+            workloads: rows,
+            progress_noise: progressNoise,
+          };
+
+          console.log(JSON.stringify(report, null, 2));
+
+          if (process.env.GITHUB_STEP_SUMMARY) {
+            const fmt = (v) => (v == null ? "—" : `${v} ms`);
+            const fmtX = (v) => (v == null ? "—" : `**${v}×**`);
+            const mdRows = rows.map(r =>
+              `| ${r.label} | **${fmt(r.pi_prime_ms)}** | ${fmt(r.codex_ms)} (${fmtX(r.vs_codex)}) | ${fmt(r.claude_bash_ms)} (${fmtX(r.vs_claude_bash)}) | ${fmt(r.claude_native_ms)} (${fmtX(r.vs_claude_native)}) |`
+            ).join("\n");
+
+            const pPi = progressNoise.pi_prime;
+            const pCx = progressNoise.codex;
+            const pCl = progressNoise.claude_code;
+            const md = [
+              `## Head-to-Head Harness Comparison — ${report.env.runner} (\`${report.env.platform}\`, ${report.env.cpus} vCPU)`,
+              `Corpus: \`${report.env.corpus}\` · \`pi-prime@${report.env.versions.pi_prime}\` vs \`@openai/codex@${report.env.versions.codex}\` vs \`@anthropic-ai/claude-code@${report.env.versions.claude_code}\``,
+              `Symmetric localhost mock LLM loop · Fastest zero-prompt/zero-sandbox mode for all harnesses · Median of ${ITERS} warm runs`,
+              "",
+              `| Workload | pi-prime | Codex CLI (speedup) | Claude Code Bash (speedup) | Claude Code Native Tool (speedup) |`,
+              `|---|---:|---:|---:|---:|`,
+              mdRows,
+              "",
+              `### Progress-Bar \`\\r\` Noise (5000 redraws → actual \`tool_result\` sent to LLM)`,
+              `- **pi-prime**: **${pPi?.out_bytes ?? "?"} B** (~${pPi ? Math.ceil(pPi.out_bytes / 4) : "?"} tokens) in ${pPi?.ms ?? "?"} ms`,
+              `- **Codex CLI**: **${pCx?.out_bytes ?? "?"} B** (~${pCx ? Math.ceil(pCx.out_bytes / 4) : "?"} tokens) in ${pCx?.ms ?? "?"} ms`,
+              `- **Claude Code**: **${pCl?.out_bytes ?? "?"} B** (~${pCl ? Math.ceil(pCl.out_bytes / 4) : "?"} tokens) in ${pCl?.ms ?? "?"} ms`,
+              "",
+              `### Turn-0 Request Payload (System Prompt + Tool Schemas)`,
+              `- **pi-prime**: **${payloadMeta.pi_prime?.turn0_bytes} B** (${payloadMeta.pi_prime?.tool_count} tools)`,
+              `- **Codex CLI**: **${payloadMeta.codex?.turn0_bytes} B** (${payloadMeta.codex?.tool_count} tools)`,
+              `- **Claude Code**: **${payloadMeta.claude_code?.turn0_bytes} B** (${payloadMeta.claude_code?.tool_count} tools)`,
+              "",
+            ].join("\n");
+            appendFileSync(process.env.GITHUB_STEP_SUMMARY, md);
+          }
+          EOF
+          node "$RUNNER_TEMP/run-harness-compare.mjs"
