@@ -6,7 +6,7 @@ on:
       version:
         description: "Published npm version of pi-prime to benchmark"
         required: false
-        default: "0.1.19"
+        default: "0.1.20"
         type: string
 
 jobs:
@@ -54,7 +54,7 @@ jobs:
       - name: Install published pi-prime from npm
         shell: bash
         env:
-          BENCH_VERSION: ${{ inputs.version || '0.1.19' }}
+          BENCH_VERSION: ${{ inputs.version || '0.1.20' }}
         run: |
           mkdir -p "$RUNNER_TEMP/bench-pkg"
           cd "$RUNNER_TEMP/bench-pkg"
@@ -75,7 +75,7 @@ jobs:
       - name: Run standardized benchmark suite
         shell: bash
         env:
-          BENCH_VERSION: ${{ inputs.version || '0.1.19' }}
+          BENCH_VERSION: ${{ inputs.version || '0.1.20' }}
           RUNNER_OS_NAME: ${{ runner.os }}
         run: |
           cat <<'EOF' > "$RUNNER_TEMP/run-bench.mjs"
@@ -150,6 +150,12 @@ jobs:
             const shellCases = isWin
               ? [
                   {
+                    name: "gci_src_first20",
+                    label: "Early-stop file listing (GCI -Recurse -File -Name | Select -First 20)",
+                    cmd: "Get-ChildItem src -Recurse -File -Name | Select-Object -First 20",
+                    iters: 5,
+                  },
+                  {
                     name: "gci_src_names",
                     label: "List source files (Get-ChildItem -Recurse -File -Name)",
                     cmd: "Get-ChildItem src -Recurse -File -Name",
@@ -186,6 +192,12 @@ jobs:
                     iters: 5,
                   },
                   {
+                    name: "rg_files_first20",
+                    label: "Early-stop ripgrep files (rg --files src | Select -First 20)",
+                    cmd: "rg --files src | Select-Object -First 20",
+                    iters: 5,
+                  },
+                  {
                     name: "rg_n_targeted_trigram",
                     label: "Targeted grep via warm trigram (rg -n 'workbench.action.toggleDevTools' src)",
                     cmd: "rg -n 'workbench.action.toggleDevTools' src",
@@ -211,6 +223,18 @@ jobs:
                     name: "grep_rn_count",
                     label: "Count matches (grep -rn 'DisposableStore' src --include='*.ts' | wc -l)",
                     cmd: "grep -rn 'DisposableStore' src --include='*.ts' | wc -l",
+                    iters: 5,
+                  },
+                  {
+                    name: "find_head20",
+                    label: "Early-stop pre-order DFS (find src -type f -name '*.ts' | head -n 20)",
+                    cmd: "find src -type f -name '*.ts' | head -n 20",
+                    iters: 5,
+                  },
+                  {
+                    name: "rg_files_head20",
+                    label: "Early-stop ripgrep files (rg --files src | head -n 20)",
+                    cmd: "rg --files src | head -n 20",
                     iters: 5,
                   },
                   {
@@ -243,14 +267,16 @@ jobs:
 
             const shellResults = [];
             let trigramWarmed = false;
+            let trigramWarmProbeMs = null;
 
             for (const c of shellCases) {
               if (c.warmTrigram && !trigramWarmed) {
                 // Trigger background workspace trigram index build and wait until warm
-                await runPrime(rt, "rg -l 'registerAction2' src");
-                for (let i = 0; i < 30; i++) {
-                  await new Promise(r => setTimeout(r, 400));
-                  const probe = await runPrime(rt, "rg -l 'registerAction2' src");
+                await runPrime(rt, "rg -l 'workbench.action.toggleDevTools' src");
+                for (let i = 0; i < 45; i++) {
+                  await new Promise(r => setTimeout(r, 500));
+                  const probe = await runPrime(rt, "rg -l 'workbench.action.toggleDevTools' src");
+                  trigramWarmProbeMs = Number(probe.ms.toFixed(2));
                   if (probe.ms < 25) break;
                 }
                 trigramWarmed = true;
@@ -341,6 +367,7 @@ jobs:
                 node: process.version,
                 pi_prime: process.env.BENCH_VERSION,
                 corpus: `microsoft/vscode@${commit} (${tracked} tracked files)`,
+                trigram_warm_probe_ms: trigramWarmProbeMs,
               },
               shell_fast_path: shellResults,
               direct_exec: {
