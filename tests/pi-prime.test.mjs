@@ -40,12 +40,16 @@ test('fresh Pi sessions use the model-specific tool surface and honor explicit s
     t.after(() => session.dispose());
     await session.bindExtensions({});
     const requests = [];
+    const codemodeSections = [];
     const script = `
       await tools.write({ path: "probe.txt", content: "before" });
       await tools.edit({ path: "probe.txt", edits: [{ oldText: "before", newText: "after" }] });
       text(await tools.read({ path: "probe.txt" }));`;
     session.agent.streamFunction = (_model, context) => {
       requests.push(getCurrentTools(context.messages));
+      codemodeSections.push(context.messages
+        .filter(message => message.role === 'system')
+        .reduce((acc, message) => (message.sections && 'codemode' in message.sections ? (message.sections.codemode ?? '') : acc), ''));
       const call = model === gpt && !tools && requests.length === 1;
       const stream = createAssistantMessageEventStream();
       const stopReason = call ? 'toolUse' : 'stop';
@@ -58,6 +62,7 @@ test('fresh Pi sessions use the model-specific tool surface and honor explicit s
     };
     await session.prompt('Check the file tools.');
     const declared = new Map(requests[0].map(tool => [tool.name, tool.description]));
+    const codemodeSurface = `${codemodeSections[0] ?? ''}\n${declared.get('codemode') ?? ''}`;
     if (tools?.includes('read')) { assert.deepEqual([...declared.keys()], ['read']); return; }
     const codemode = !tools?.includes('-codemode'), only = codemode && model === gpt;
     assert.equal(declared.has('codemode'), codemode);
@@ -65,7 +70,10 @@ test('fresh Pi sessions use the model-specific tool surface and honor explicit s
     assert.equal(declared.has('tool_search'), !tools?.includes('-tool_search'));
     for (const name of ['read', 'edit', 'write']) {
       assert.equal(declared.has(name), !only, name);
-      if (codemode) assert.equal(new RegExp(`\\b${name}\\s*\\(`).test(declared.get('codemode')), only, name);
+      if (codemode) assert.equal(new RegExp(`### \`${name}\``).test(codemodeSurface), only, name);
+    }
+    if (codemode && !only && declared.has('exec_command')) {
+      assert.match(declared.get('exec_command'), /Codemode: `tools\.exec_command\(args\)` resolves to/);
     }
     if (only && !tools) {
       assert.equal(requests.length, 2);
@@ -158,6 +166,7 @@ test('pi-prime registers core tools, replaces built-in codemode/tool-search with
   assert.equal(JSON.parse(payload.messages[0].content).output, receipt);
 
   loaded.runtime.getAllTools = () => [...extension.tools.values()].map(tool => tool.definition);
+  loaded.runtime.getSettings = () => ({});
   let activeTools = ['codemode', 'tool_search'];
   loaded.runtime.getActiveTools = () => activeTools;
   loaded.runtime.setActiveTools = names => { activeTools = names; };

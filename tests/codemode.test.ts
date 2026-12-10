@@ -1681,3 +1681,137 @@ test("codemode hardens R2 concurrency edges: active-collector eviction, expired 
   assert.ok(!busyText.includes("OLD_BRANCH_SECRET_PATH"), `new branch busy must not leak prior preview: ${busyText}`);
   secretHold.release();
 });
+
+test("Pi 1.9.0 codemode sections, api() lookup, mid-run fallback, and zero listener leaks", async () => {
+  const definitions = new Map<string, ToolDefinition>();
+  const listeners = new Map<string, Function[]>();
+  let active = ["codemode", "read", "exec_command"];
+  const api = {
+    on: (name: string, handler: Function) => {
+      const list = listeners.get(name) ?? [];
+      list.push(handler);
+      listeners.set(name, list);
+      return () => {};
+    },
+    registerTool: (definition: ToolDefinition) => definitions.set(definition.name, definition),
+    registerToolRenderer() {},
+    registerCommand() {},
+    getSettings: () => ({ codemode: { inlineBudget: 0 } }),
+    getAllTools: () => [...definitions.values()].map(t => ({ ...t, exposure: t.exposure ?? "direct" })),
+    getActiveTools: () => active,
+    setActiveTools: (names: string[]) => { active = names; },
+  } as unknown as ExtensionAPI;
+
+  const readTool: ToolDefinition = {
+    name: "read", label: "Read", description: "Read plain text files.", exposure: "direct",
+    parameters: Type.Object({ path: Type.String({ description: "File path to read." }) }),
+    execute: async () => ({ content: [{ type: "text", text: "ok" }], details: undefined }),
+  };
+  const recallTool: ToolDefinition = {
+    name: "session_recall", label: "Recall", description: "Search historical conversation entries.", exposure: "deferred",
+    namespace: { name: "memory", description: "Session memory tools" },
+    parameters: Type.Object({ query: Type.Optional(Type.String()) }),
+    execute: async () => ({ content: [{ type: "text", text: "recalled" }], details: undefined }),
+  };
+  definitions.set(readTool.name, readTool);
+  definitions.set(recallTool.name, recallTool);
+  terminal(api);
+  codemode(api);
+
+  const beforeStartCount = listeners.get("before_agent_start")?.length ?? 0;
+  const emit = (name: string, event: any, ctx: any) => {
+    for (const handler of listeners.get(name) ?? []) handler(event, ctx);
+  };
+
+  // 1. Normal GPT before_agent_start writes direct declarations to sections.codemode and keeps tool description short.
+  const gptSections: Record<string, string> = {};
+  emit("before_agent_start", { systemPromptOptions: { sections: gptSections } }, { model: { id: "gpt-6.2-sol" } });
+  assert.ok(gptSections.codemode, "sections.codemode must be populated for GPT");
+  assert.match(gptSections.codemode, /### `read`/);
+  assert.match(gptSections.codemode, /### `exec_command`/);
+  assert.match(gptSections.codemode, /- memory: Session memory tools/);
+
+  const script = definitions.get("codemode")!;
+  const execTool = definitions.get("exec_command")!;
+  const loadout = {
+    declared: [script, readTool, execTool],
+    callable: [readTool, execTool, recallTool],
+    registered: [script, readTool, execTool, recallTool],
+    getExposure: (name: string) => definitions.get(name)?.exposure ?? "direct",
+    getNamespace: (name: string) => definitions.get(name)?.namespace,
+    getPromptGuidelines: (name: string) => definitions.get(name)?.promptGuidelines ?? [],
+  };
+  const gptPrepared = script.prepareLoadout!(loadout as never)!;
+  assert.deepEqual(gptPrepared.hiddenDeclarations, ["read", "exec_command"]);
+  assert.match(gptPrepared.descriptions!.codemode, /`codemode` section/);
+  assert.match(gptPrepared.descriptions!.codemode, /await api\(\.\.\.\)/);
+  assert.doesNotMatch(gptPrepared.descriptions!.codemode, /### `exec_command`/);
+
+  // 2. Normal non-GPT before_agent_start keeps direct tools visible; only structured-output tools get Codemode return hints.
+  const nonGptSections: Record<string, string> = {};
+  emit("before_agent_start", { systemPromptOptions: { sections: nonGptSections } }, { model: { id: "gemini-4-neon" } });
+  assert.ok(nonGptSections.codemode);
+  assert.doesNotMatch(nonGptSections.codemode, /### `read`/);
+  assert.match(nonGptSections.codemode, /- memory: Session memory tools/);
+  const nonGptPrepared = script.prepareLoadout!(loadout as never)!;
+  assert.equal(nonGptPrepared.hiddenDeclarations, undefined);
+  assert.equal(nonGptPrepared.descriptions?.read, undefined, "text-only tools must not repeat resolves-to-string");
+  assert.match(nonGptPrepared.descriptions!.exec_command, /Codemode: `tools\.exec_command\(args\)` resolves to/);
+
+  // 3. Mid-run switch non-GPT -> GPT (without another before_agent_start) attaches hidden tool declarations as fallback.
+  emit("model_select", {}, { model: { id: "gpt-6.2-sol" } });
+  const midRunPrepared = script.prepareLoadout!(loadout as never)!;
+  assert.deepEqual(midRunPrepared.hiddenDeclarations, ["read", "exec_command"]);
+  assert.match(midRunPrepared.descriptions!.codemode, /tools listed below/);
+  assert.match(midRunPrepared.descriptions!.codemode, /### `exec_command`/);
+  assert.match(midRunPrepared.descriptions!.codemode, /### `read`/);
+
+  // 3b. When GPT before_agent_start wrote read + exec_command into sections.codemode, a mid-run
+  // change to read's description (or a newly hidden direct tool) attaches only the delta without duplicating unchanged tools.
+  const gptDeltaSections: Record<string, string> = {};
+  emit("before_agent_start", { systemPromptOptions: { sections: gptDeltaSections } }, { model: { id: "gpt-6.2-sol" } });
+  assert.match(gptDeltaSections.codemode, /### `read`/);
+  const updatedRead = { ...readTool, description: "Read UTF-8 file contents (updated mid-run)." };
+  const deltaPrepared = script.prepareLoadout!({
+    ...loadout,
+    declared: [script, updatedRead, execTool],
+    callable: [updatedRead, execTool, recallTool],
+    registered: [script, updatedRead, execTool, recallTool],
+  } as never)!;
+  assert.match(deltaPrepared.descriptions!.codemode, /`codemode` section and listed below/);
+  assert.match(deltaPrepared.descriptions!.codemode, /### `read`/);
+  assert.match(deltaPrepared.descriptions!.codemode, /updated mid-run/);
+  assert.doesNotMatch(deltaPrepared.descriptions!.codemode, /### `exec_command`/);
+
+  // 3c. Mid-run removal of a previously written direct tool notes that it is no longer callable.
+  const removedPrepared = script.prepareLoadout!({
+    ...loadout,
+    declared: [script, readTool],
+    callable: [readTool, recallTool],
+    registered: [script, readTool, recallTool],
+  } as never)!;
+  assert.match(removedPrepared.descriptions!.codemode, /No longer callable this turn: exec_command\./);
+
+  // 4. Executing scripts supports Pi 1.9.0 api() lookup (including Chinese searchDescription aliases) and leaks zero listeners.
+  const execCtx = {
+    tools: [readTool, execTool, recallTool],
+    sessionManager: { getBranch: () => [] },
+    executeTool: async (name: string) => ({
+      toolCall: { id: `call-${name}` },
+      result: { content: [{ type: "text", text: `called:${name}` }], details: undefined },
+      isError: false,
+    }),
+  };
+  for (let i = 0; i < 3; i++) {
+    const res = await script.execute(`api-test-${i}`, {
+      code: `return { ns: await api("memory"), zh: await api({ query: "会话 历史" }), loose: await tools.Read({ path: "a.txt" }) };`,
+    }, undefined, undefined, execCtx as never);
+    assert.equal(res.isError, undefined, JSON.stringify(res.content));
+    const parsed = JSON.parse((res.content[1] as { text: string }).text);
+    assert.match(parsed.ns, /tools\.session_recall/);
+    assert.match(parsed.zh, /tools\.session_recall/);
+    assert.equal(parsed.loose, "called:read");
+  }
+  assert.equal(listeners.get("before_agent_start")?.length, beforeStartCount,
+    "codemode executions must never leak before_agent_start listeners");
+});

@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.1.22] - 2026-12-10
+
+- **Pi 1.9.0 runtime & SDK adaptation (`package.json`, `src/codemode.ts`, `src/tool-mode.ts`, `src/model-selector.ts`)**:
+  - Upgraded target `@earendil-works/pi-coding-agent` compatibility to `1.9.0` (`1.5.x–1.9.x`) while preserving zero runtime npm dependencies.
+  - Adapted `codemode` to Pi 1.9.0's `before_agent_start` `sections.codemode` prompt layout and `api(...)` discovery global: prevented per-execution `before_agent_start` listener leaks in `createIsolatedExecutor`, updated `codemode.md` path extraction for both Pi 1.5–1.8 and 1.9.0+, added `safeGetSettings` fallback for older hosts, tracked per-tool declaration signatures written to `sections.codemode` so mid-run model switches (`non-GPT -> GPT`) or tool updates append only missing/changed hidden direct declarations (and note mid-run removed direct tools) without duplicating unchanged declarations, and gated `api(...)` hints and legacy inline `Nested tools:` routing on host capability.
+  - Added Pi 1.9.0 `model.rank` and `model.label` support to `/model` (`src/model-selector.ts`): sorts provider models by custom drag order then `rank`, applies Pi's `rank * 5` fuzzy-search penalty, matches `label` in search, and displays `id [provider] · label` so `[google]` and `[google-ai-ultra]` stay distinguishable before long labels truncate on narrow terminals.
+- **Full `google-ai-ultra` OAuth coexistence (`src/google.ts`, `src/google-interactions-api.ts`, `src/compact.ts`)**:
+  - Preserved Pi 1.9.0's built-in `getApiProvider("google-interactions")` registration and `google-ai-ultra` OAuth/DPoP `:createPerUserQuota` transport untouched while keeping `pi-prime`'s API-key `"google"` `/interactions` dispatch and prompt caching intact.
+  - Isolated `google-ai-ultra` turns out of `turn_end` anchor persistence and `restoreGoogleInteractionHistory` (while preserving custom API-key provider alias persistence), stripped incompatible thought signatures cleanly across `google-ai-ultra` ↔ `google` switches, and omitted paid Cloud Billing `service_tier` injection during `compact.ts` handoffs on `google-ai-ultra`.
+- **Non-declarable MCP input schema filtering (`src/tool-discovery.ts`, `src/tool-search.ts`, `src/tool-diagnostics.ts`)**:
+  - Added zero-dependency `isDeclarableInputSchema` (matching `/^[a-zA-Z0-9_.-]{1,64}$/` on schema `properties`, traversing schema-map keywords `$defs`/`definitions`/`patternProperties`/`dependentSchemas`/`dependencies`, skipping literal data keywords `const`/`enum`/`default`/`examples`/`example` and `x-*` extensions, and guarding cyclic schemas) so MCP tools with non-declarable parameter names (such as `$vectorSearch`) are never activated via `tool_search` or recommended for direct loading and route cleanly to `codemode` when reachable.
+
 ## [0.1.21] - 2026-12-10
 
 - **Bounded `codemode` foreground waits with resumable background handles (`src/codemode.ts`)**:

@@ -1930,7 +1930,7 @@ export function restoreGoogleInteractionHistory(sessionId: string, branchEntries
 	// Build an index of projected Google Interactions assistant messages on this branch.
 	const projectedFingerprints = new Map<string, Set<string>>();
 	for (const raw of projectedMessages) {
-		if (!isRecord(raw) || raw.role !== "assistant" || raw.api !== GOOGLE_INTERACTIONS_API || typeof raw.responseId !== "string" || !raw.responseId) continue;
+		if (!isRecord(raw) || raw.role !== "assistant" || raw.api !== GOOGLE_INTERACTIONS_API || raw.provider === "google-ai-ultra" || typeof raw.responseId !== "string" || !raw.responseId) continue;
 		const fp = responseFingerprint(raw as unknown as AssistantMessage);
 		const ids = projectedFingerprints.get(raw.responseId) ?? new Set<string>();
 		ids.add(fp);
@@ -1985,6 +1985,7 @@ export function restoreGoogleInteractionHistory(sessionId: string, branchEntries
 			continue;
 		}
 		if (entry.type === "message" && isRecord(entry.message) && entry.message.role === "assistant"
+			&& entry.message.provider !== "google-ai-ultra"
 			&& entry.message.api === GOOGLE_INTERACTIONS_API && typeof entry.message.responseId === "string" && entry.message.responseId) {
 			const fp = responseFingerprint(entry.message as unknown as AssistantMessage);
 			if (!projectedFingerprints.get(entry.message.responseId)?.has(fp)) continue;

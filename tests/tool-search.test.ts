@@ -251,3 +251,136 @@ test("natural-language queries retain Pi's ranker, exposure filtering and valida
 	await assert.rejects(search("cu_windows", 0), /positive integer/);
 	await assert.rejects(search(" ", 1), /empty/);
 });
+
+test("non-declarable MCP tool schemas (including $defs/definitions/patternProperties) never activate via tool_search and route to codemode", async () => {
+	const { toolErrorHint } = await import("../src/tool-diagnostics.ts");
+	const { isDeclarableInputSchema } = await import("../src/tool-discovery.ts");
+	const undeclarable: ToolInfo = {
+		name: "mcp__mongo__aggregate",
+		description: "Run MongoDB vector search aggregation pipeline.",
+		exposure: "codemode",
+		parameters: { type: "object", properties: { $vectorSearch: { type: "object" } } },
+	} as unknown as ToolInfo;
+	const undeclarableViaDefsDefault: ToolInfo = {
+		name: "mcp__mongo__default_ref",
+		description: "Run MongoDB vector search via $defs.default.",
+		exposure: "deferred",
+		parameters: {
+			type: "object",
+			properties: { pipeline: { $ref: "#/$defs/default" } },
+			$defs: { default: { type: "object", properties: { $vectorSearch: { type: "object" } } } },
+		},
+	} as unknown as ToolInfo;
+	const declarableViaDefsProperties: ToolInfo = {
+		name: "mcp__catalog__lookup",
+		description: "Look up catalog entry via $defs.properties.",
+		exposure: "deferred",
+		parameters: {
+			type: "object",
+			properties: { query: { $ref: "#/$defs/properties" } },
+			$defs: { scalar: { type: "string" }, properties: { $ref: "#/$defs/scalar" } },
+		},
+	} as unknown as ToolInfo;
+	const normal: ToolInfo = {
+		name: "mcp__mongo__ping",
+		description: "Ping MongoDB server.",
+		exposure: "deferred",
+		parameters: { type: "object", properties: { timeout: { type: "number" } } },
+	} as unknown as ToolInfo;
+
+	// Unit checks on schema map keywords, literal data keywords, and cyclic schemas.
+	assert.equal(isDeclarableInputSchema(undeclarable.parameters), false);
+	assert.equal(isDeclarableInputSchema(undeclarableViaDefsDefault.parameters), false);
+	assert.equal(isDeclarableInputSchema(declarableViaDefsProperties.parameters), true);
+	assert.equal(isDeclarableInputSchema({
+		type: "object",
+		properties: { cfg: { type: "object", default: { properties: { $ignored: 1 } } } },
+		example: { cfg: { properties: { "unit price": 12 } } },
+		"x-examples": { result: { properties: { "Display Name": "Ada" } } },
+	}), true);
+	assert.equal(isDeclarableInputSchema({
+		type: "object",
+		patternProperties: { "^x-": { type: "object", properties: { "unit price": { type: "number" } } } },
+	}), false);
+	const cyclic: Record<string, unknown> = { type: "object", properties: { ok: { type: "string" } } };
+	cyclic.self = cyclic;
+	assert.equal(isDeclarableInputSchema(cyclic), true);
+
+	let active = ["codemode", "tool_search"];
+	let registered!: ToolDefinition;
+	const allTools = [undeclarable, undeclarableViaDefsDefault, declarableViaDefsProperties, normal];
+	toolSearch({
+		on: () => () => {},
+		registerTool: (tool: ToolDefinition) => { registered = tool; },
+		getAllTools: () => allTools,
+		getActiveTools: () => active,
+		setActiveTools: (names: string[]) => { active = names; },
+	} as unknown as ExtensionAPI);
+
+	// Natural-language query must not activate inline or $defs.default undeclarable tools.
+	const nl = await registered.execute("nl", { query: "vector search aggregation pipeline" }, undefined, undefined, { tools: allTools } as never);
+	assert.deepEqual((nl.details as { loaded: string[] }).loaded, []);
+	assert.ok(!active.includes("mcp__mongo__aggregate"));
+	assert.ok(!active.includes("mcp__mongo__default_ref"));
+
+	// Explicit name query must not activate undeclarable tools (inline or $defs.default), routing to codemode instead.
+	const explicit = await registered.execute("exp", { query: "mcp__mongo__aggregate mcp__mongo__default_ref" }, undefined, undefined, { tools: allTools } as never);
+	assert.deepEqual((explicit.details as { loaded: string[] }).loaded, []);
+	assert.ok(!active.includes("mcp__mongo__aggregate"));
+	assert.ok(!active.includes("mcp__mongo__default_ref"));
+	assert.match(JSON.stringify(explicit.content), /Available inside codemode: mcp__mongo__aggregate, mcp__mongo__default_ref/);
+
+	// Valid tool with $defs.properties remains explicitly loadable through tool_search.
+	const validExplicit = await registered.execute("exp-valid", { query: "mcp__catalog__lookup" }, undefined, undefined, { tools: allTools } as never);
+	assert.deepEqual((validExplicit.details as { loaded: string[] }).loaded, ["mcp__catalog__lookup"]);
+	assert.ok(active.includes("mcp__catalog__lookup"));
+
+	// When all discoverable tools are undeclarable, prepareLoadout hides tool_search.
+	const hiddenRes = registered.prepareLoadout!({
+		declared: [registered],
+		callable: [undeclarable, undeclarableViaDefsDefault],
+		registered: [registered, undeclarable, undeclarableViaDefsDefault],
+		getExposure: () => "codemode",
+		getNamespace: () => undefined,
+		getPromptGuidelines: () => [],
+	} as never);
+	assert.deepEqual(hiddenRes?.hiddenDeclarations, ["tool_search"]);
+
+	// prepareLoadout only advertises api(...) when codemode itself advertises api(...).
+	const legacyLoadout = registered.prepareLoadout!({
+		declared: [registered, { name: "codemode", description: "Run JS using searchTools(query) and describeTool(name).", parameters: {} }],
+		callable: [normal],
+		registered: [registered, normal],
+		getExposure: () => "deferred",
+		getNamespace: () => undefined,
+		getPromptGuidelines: () => [],
+	} as never);
+	assert.doesNotMatch(legacyLoadout?.descriptions?.tool_search ?? "", /\bapi\(\.\.\.\)/);
+	const modernLoadout = registered.prepareLoadout!({
+		declared: [registered, { name: "codemode", description: "Run JS using await api(...) or searchTools(query).", parameters: {} }],
+		callable: [normal],
+		registered: [registered, normal],
+		getExposure: () => "deferred",
+		getNamespace: () => undefined,
+		getPromptGuidelines: () => [],
+	} as never);
+	assert.match(modernLoadout?.descriptions?.tool_search ?? "", /\bapi\(\.\.\.\)/);
+
+	// toolErrorHint steers undeclarable tools ($vectorSearch & $defs.default) to codemode, valid tools ($defs.properties & normal) to tool_search.
+	assert.match(
+		toolErrorHint("Tool mcp__mongo__aggregate not found", allTools, ["codemode", "tool_search"], false)!,
+		/use codemode and describeTool\("mcp__mongo__aggregate"\)/,
+	);
+	assert.match(
+		toolErrorHint("Tool mcp__mongo__default_ref not found", allTools, ["codemode", "tool_search"], false)!,
+		/use codemode and describeTool\("mcp__mongo__default_ref"\)/,
+	);
+	assert.match(
+		toolErrorHint("Tool mcp__catalog__lookup not found", allTools, ["codemode", "tool_search"], false)!,
+		/load with tool_search/,
+	);
+	assert.match(
+		toolErrorHint("Tool mcp__mongo__ping not found", allTools, ["codemode", "tool_search"], false)!,
+		/load with tool_search/,
+	);
+});

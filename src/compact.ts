@@ -84,7 +84,7 @@ async function readConfig(signal: AbortSignal): Promise<CompactConfig> {
 	return { enabled, provider, model, thinking: level, serviceTier: optionalString("serviceTier", config.serviceTier), openRouterRouting };
 }
 
-function compactionPayload(payload: unknown, api: Api, tighten: boolean, serviceTier?: string, routing?: Record<string, unknown>): unknown {
+function compactionPayload(payload: unknown, api: Api, tighten: boolean, serviceTier?: string, routing?: Record<string, unknown>, provider?: string): unknown {
 	if (!isRecord(payload)) return payload;
 	const responses = api === "openai-responses" || api === "azure-openai-responses" || api === "openai-codex-responses";
 	let result = payload;
@@ -100,7 +100,8 @@ function compactionPayload(payload: unknown, api: Api, tighten: boolean, service
 			result = { ...result, config: { ...payload.config as object, responseMimeType: "application/json", responseJsonSchema: HANDOFF_SCHEMA } };
 		}
 	}
-	if (serviceTier && (responses || api === "openai-completions" || api === "google-interactions") && payload.service_tier === undefined) {
+	const supportsServiceTier = responses || api === "openai-completions" || (api === "google-interactions" && provider !== "google-ai-ultra");
+	if (serviceTier && supportsServiceTier && payload.service_tier === undefined) {
 		result = { ...result, service_tier: serviceTier };
 	}
 	return routing ? { ...result, provider: { ...routing } } : result;
@@ -394,7 +395,7 @@ export default function compact(pi: ExtensionAPI): void {
 			const summarize = async (parts: SourcePart[], tighten = false): Promise<string> => {
 				signal.throwIfAborted();
 				const systemPrompt = `${HANDOFF_PROMPT}\nKeep the handoff within ${summaryMaxChars} characters.\n${tighten ? "Return only the rewritten handoff." : CONSTRAINT_PROMPT}`;
-				const onPayload = (payload: unknown) => compactionPayload(payload, requestModel.api, tighten, config.serviceTier, routing);
+				const onPayload = (payload: unknown) => compactionPayload(payload, requestModel.api, tighten, config.serviceTier, routing, requestModel.provider);
 				const wireBytes = Buffer.byteLength(JSON.stringify(onPayload({})));
 				const source = packSource(parts, MAX_INPUT_BYTES - Buffer.byteLength(systemPrompt) - wireBytes - FRAMING_BYTES);
 				const context = normalizeContext({ systemPrompt, messages: [{ role: "user", content: source, timestamp: Date.now() }] });
@@ -408,7 +409,7 @@ export default function compact(pi: ExtensionAPI): void {
 						const response = await ctx.modelRegistry.streamSimple(requestModel, context, {
 							// SimpleStreamOptions represents disabled reasoning by omitting the option.
 							...(level !== "off" && { reasoning: level }),
-							...(config.serviceTier && { samplingParams: { service_tier: config.serviceTier } }),
+							...(config.serviceTier && requestModel.provider !== "google-ai-ultra" && { samplingParams: { service_tier: config.serviceTier } }),
 							maxTokens: Math.min(MAX_OUTPUT_TOKENS, requestModel.maxTokens > 0 ? requestModel.maxTokens : MAX_OUTPUT_TOKENS),
 							maxRetries: 0, // retryAssistantCall owns the retry budget for the whole draft.
 							signal, cacheRetention: "none", sessionId, onPayload,

@@ -1,6 +1,6 @@
 import { createToolSearchExtension, type ExtensionAPI, type ToolDefinition } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
-import { isDiscoverable, parseToolQuery, searchDescription } from "./tool-discovery.ts";
+import { isDeclarableInputSchema, isDiscoverable, parseToolQuery, searchDescription } from "./tool-discovery.ts";
 import { defaultToolOptions, isGptModel } from "./tool-mode.ts";
 
 const description = "Find tools by capability. Results show the current entry point or load a matching tool for direct calls on the next turn. Pass a short capability query or exact tool names separated by spaces.";
@@ -19,7 +19,7 @@ export default function toolSearch(pi: ExtensionAPI): void {
 		// Let the bundled ranker see callable tools, including direct ones, without changing the live selection.
 		getAllTools() {
 			const active = new Set(pi.getActiveTools());
-			return pi.getAllTools().filter(tool => isDiscoverable(tool) || (tool.exposure === "direct" && active.has(tool.name)))
+			return pi.getAllTools().filter(tool => (isDiscoverable(tool) && isDeclarableInputSchema(tool.parameters)) || (tool.exposure === "direct" && active.has(tool.name)))
 				.map(tool => ({ ...tool, description: searchDescription(tool), exposure: "deferred" as const }));
 		},
 		getActiveTools: () => [],
@@ -34,11 +34,15 @@ export default function toolSearch(pi: ExtensionAPI): void {
 				parameters,
 				executionMode: "sequential",
 				prepareLoadout(loadout) {
-					if (!loadout.callable.some(tool => isDiscoverable({ exposure: loadout.getExposure(tool.name) }))) {
+					if (!loadout.callable.some(tool => isDiscoverable({ exposure: loadout.getExposure(tool.name) }) && isDeclarableInputSchema(tool.parameters))) {
 						return { hiddenDeclarations: [tool.name] };
 					}
-					return { descriptions: { [tool.name]: description + (loadout.declared.some(tool => tool.name === "codemode")
-						? " For calls inside codemode, use searchTools(query) and describeTool(name)." : "") } };
+					const codemodeTool = loadout.declared.find(tool => tool.name === "codemode");
+					return { descriptions: { [tool.name]: description + (codemodeTool
+						? /\bapi\s*\(/.test(codemodeTool.description)
+							? " For calls inside codemode, use api(...), searchTools(query), or describeTool(name)."
+							: " For calls inside codemode, use searchTools(query) and describeTool(name)."
+						: "") } };
 				},
 				async execute(...args) {
 					const { query, limit = defaultLimit } = args[1];
@@ -50,7 +54,10 @@ export default function toolSearch(pi: ExtensionAPI): void {
 					const route = (name: string) => {
 						const info = registered.get(name);
 						if (!info) return;
-						if (isDiscoverable(info)) return "load";
+						if (isDiscoverable(info)) {
+							if (isDeclarableInputSchema(info.parameters)) return "load";
+							return active.has("codemode") && ctx?.tools?.some(t => t.name === name) ? "scripted" : undefined;
+						}
 						if (!active.has(name)) return;
 						if (info.exposure === "model-only" || (!scriptTools && info.exposure === "direct")) return "direct";
 						if (scriptTools?.has(name)) return "scripted";
@@ -61,9 +68,11 @@ export default function toolSearch(pi: ExtensionAPI): void {
 					const added = selected.filter(name => !active.has(name) && route(name) === "load");
 					if (added.length) pi.setActiveTools([...pi.getActiveTools(), ...added]);
 					const available = new Set(pi.getActiveTools());
-					const visible = selected.filter(name => available.has(name));
+					const visible = selected.filter(name => available.has(name) || route(name) === "scripted");
 					const loaded: string[] = [];
 					const lines: string[] = [];
+					const codemodeInfo = registered.get("codemode");
+					const scriptLookup = codemodeInfo && /\bapi\s*\(/.test(codemodeInfo.description) ? "api(name) / describeTool(name)" : "describeTool(name)";
 					for (let i = 0; i < visible.length;) {
 						const name = visible[i++], entry = route(name);
 						if (entry === "load") {
@@ -73,7 +82,7 @@ export default function toolSearch(pi: ExtensionAPI): void {
 							const group = [name];
 							while (i < visible.length && route(visible[i]) === entry) group.push(visible[i++]);
 							lines.push(entry === "direct" ? `Already available for direct calls: ${group.join(", ")}.`
-								: `Available inside codemode: ${group.join(", ")}. Call tools.<name>(args) directly, or use describeTool(name) if unlisted.`);
+								: `Available inside codemode: ${group.join(", ")}. Call tools.<name>(args) directly, or use ${scriptLookup} if unlisted.`);
 						}
 					}
 					const unavailable = explicit ? names.filter(name => registered.has(name) && !route(name)) : [];

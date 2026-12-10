@@ -1011,3 +1011,36 @@ test('downstream submit handler synchronously expanding an alias to /model opens
     });
   }
 });
+
+test('Pi 1.9.0 model rank and label sort provider models, display labels, preserve provider on narrow widths, and rank fuzzy search matches', async () => {
+  const rankedModels = [
+    { provider: 'llama', id: 'qwen3.8-draft', name: 'Qwen 3.8 Draft', label: 'draft for main', rank: 5 },
+    { provider: 'llama', id: 'qwen3.8-cache', name: 'Qwen 3.8 Cache', label: 'hf cache', rank: 2 },
+    { provider: 'llama', id: 'qwen3.8-preset', name: 'Qwen 3.8 Preset', label: 'preset', rank: 0 },
+    { provider: 'google', id: 'gemini-4-neon', name: 'Gemini 4 Neon', label: 'Daily coding and review', rank: 0 },
+    { provider: 'google-ai-ultra', id: 'gemini-4-neon', name: 'Gemini 4 Neon', label: 'Daily coding and review', rank: 0 },
+  ];
+  const result = await withSelector(({ component: c }) => {
+    // Drill into llama provider: preset (rank 0) sorts ahead of hf cache (rank 2) and draft (rank 5).
+    choose(c, '  llama');
+    assert.ok(row(c, 'qwen3.8-preset [llama] · preset') < row(c, 'qwen3.8-cache [llama] · hf cache'));
+    assert.ok(row(c, 'qwen3.8-cache [llama] · hf cache') < row(c, 'qwen3.8-draft [llama] · draft for main'));
+    // Esc back to root and verify narrow 40-col global search keeps [google] vs [google-ai-ultra] visible before truncating long labels.
+    c.handleInput('\x1b');
+    c.handleInput('gemini-4-neon');
+    const narrow = c.render(40).join('\n');
+    assert.ok(narrow.includes('gemini-4-neon [google]'), narrow);
+    assert.ok(narrow.includes('gemini-4-neon [google-ai-ultra]'), narrow);
+    for (let i = 0; i < 13; i++) c.handleInput('\x7f');
+    // Search by label ("hf cache").
+    c.handleInput('hf cache');
+    assert.match(c.render(100)[row(c, 'qwen3.8-cache [llama] · hf cache')], /^→/);
+    // Clear query and search "qwen3.8": rank 0 preset beats draft/cache among similar fuzzy matches.
+    for (let i = 0; i < 8; i++) c.handleInput('\x7f');
+    c.handleInput('qwen3.8');
+    assert.ok(row(c, 'qwen3.8-preset [llama] · preset') < row(c, 'qwen3.8-draft [llama] · draft for main'));
+    c.handleInput('\r');
+  }, undefined, { favorites: [], modelRegistry: { getAvailable: () => rankedModels } });
+  assert.deepEqual(result.notices, []);
+  assert.deepEqual(result.selections, [rankedModels[2]]);
+});

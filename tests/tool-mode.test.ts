@@ -83,13 +83,18 @@ test("native tools with optional codemode and GPT codemode-only survive switches
       const names = declared.map(tool => tool.name);
       assert.ok(names.includes("codemode"), names.join(", "));
       const scriptDescription = declared.find(tool => tool.name === "codemode")!.description;
+      const codemodeSection = context.messages
+        .filter(message => message.role === "system")
+        .reduce<string>((acc, message) => (message.sections && "codemode" in message.sections ? (message.sections.codemode ?? "") : acc), "");
+      const codemodeSurface = `${codemodeSection}\n${scriptDescription}`;
       assert.match(scriptDescription, /\bimage\s*\(/);
       assert.match(scriptDescription, /\bstore\s*\(/);
       for (const name of ["read", "write", "edit"]) {
         const native = declared.find(tool => tool.name === name);
         assert.equal(!!native, !gpt, names.join(", "));
-        assert.equal(new RegExp(`\\b${name}\\s*\\(`).test(scriptDescription), gpt, `codemode declaration for ${name}`);
-        if (native) assert.ok(native.description.includes(`tools.${name}`), native.description);
+        if (gpt || turns === 0) assert.equal(new RegExp(`### \`${name}\``).test(codemodeSurface), gpt, `codemode declaration for ${name}`);
+        else assert.ok(!new RegExp(`### \`${name}\``).test(scriptDescription), `mid-run non-GPT codemode description must not inline ${name}`);
+        if (native) assert.ok(!native.description.includes("resolves to a string"), native.description);
       }
       assert.ok(names.includes("tool_search"));
       assert.doesNotMatch(session.systemPrompt, /session_recall/);
@@ -187,6 +192,8 @@ text(await Promise.allSettled([tools.read({path: ${JSON.stringify(input.path)}})
   switchAfterTool = models[0];
   await exercise();
   assert.equal(session.model?.id, models[0].id);
+  // Next turn's before_agent_start clears the GPT-only codemode section now that the session is back on non-GPT.
+  await exercise();
   const restricted = await create(SessionManager.inMemory(directory), models[1], ["read"]);
   assert.deepEqual(restricted.getActiveToolNames(), ["read"]);
   assert.ok(!restricted.getAllTools().some(tool => tool.name === "codemode" || tool.name === "write"));
@@ -264,8 +271,10 @@ test("recall activates after successful compaction and follows the current branc
     session.agent.streamFunction = (current, context) => {
       const tools = getCurrentTools(context.messages);
       assert.equal(tools.some(tool => tool.name === "session_recall"), enabled && !isGptModel(current));
-      const script = tools.find(tool => tool.name === "codemode")!;
-      assert.equal(script.description.includes("session_recall"), enabled);
+      const codemodeSection = context.messages
+        .filter(message => message.role === "system")
+        .reduce<string>((acc, message) => (message.sections && "codemode" in message.sections ? (message.sections.codemode ?? "") : acc), "");
+      assert.equal(codemodeSection.includes("session_recall"), enabled && isGptModel(current));
       assert.equal(session.systemPrompt.includes("session_recall"), enabled);
       assert.doesNotMatch(session.systemPrompt, /tool_search.*session_recall/);
       const stream = createAssistantMessageEventStream();

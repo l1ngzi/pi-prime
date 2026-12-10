@@ -7,6 +7,9 @@ import { fuzzyFilter, Input, Key, matchesKey, truncateToWidth, visibleWidth, typ
 interface Preferences { favorites: string[]; order: string[]; thinking?: Record<string, ModelThinkingLevel> }
 type Item = { key: string; model: Model<Api> } | { key: string; provider: string };
 const modelKey = (model: Model<Api>) => `${model.provider}/${model.id}`;
+const modelDisplay = (model: Model<Api>) => model.label ? `${model.id} [${model.provider}] · ${model.label}` : `${model.id} [${model.provider}]`;
+// Matches Pi 1.9.0's model-search.ts: half a word-boundary match per rank step so lower rank wins among near-equal matches.
+const RANK_SEARCH_PENALTY = 5;
 
 function readPreferences(): Preferences {
 	const path = join(getAgentDir(), "pi-prime-models.json");
@@ -240,12 +243,17 @@ export default function (pi: ExtensionAPI) {
 				function ordered() {
 					const ranks = new Map(preferences.order.map((key, i) => [key, i]));
 					return [...models].sort((a, b) => (ranks.get(modelKey(a)) ?? Infinity) - (ranks.get(modelKey(b)) ?? Infinity)
-						|| a.provider.localeCompare(b.provider) || a.id.localeCompare(b.id));
+						|| a.provider.localeCompare(b.provider) || (a.rank ?? 0) - (b.rank ?? 0) || a.id.localeCompare(b.id));
 				}
 				function filter(keep?: string) {
 					const query = input.getValue().trim();
 					const available = ordered().filter(model => provider ? model.provider === provider : !!query || preferences.favorites.includes(modelKey(model)));
-					let matches = fuzzyFilter(available, query, model => `${modelKey(model)} ${model.name}`);
+					let matches = fuzzyFilter(
+						available,
+						query,
+						model => `${modelKey(model)} ${model.name}${model.label ? ` ${model.label}` : ""}`,
+						model => (model.rank ?? 0) * RANK_SEARCH_PENALTY,
+					);
 					if (provider && query) {
 						const matching = new Set(matches);
 						matches = available.filter(model => matching.has(model));
@@ -327,7 +335,7 @@ export default function (pi: ExtensionAPI) {
 						rows = new Map();
 						let section = "";
 						const modelSection = input.getValue().trim() ? "Models" : "Favorites";
-						const labelWidth = Math.min(Math.max(0, width - 11), Math.max(0, ...items.map(item => "model" in item ? visibleWidth(`${item.model.id} [${item.model.provider}]`) + 2 : 0)));
+						const labelWidth = Math.min(Math.max(0, width - 11), Math.max(0, ...items.map(item => "model" in item ? visibleWidth(modelDisplay(item.model)) + 2 : 0)));
 						for (let i = start; i < Math.min(start + maxVisible, items.length); i++) {
 							const item = items[i];
 							if (!provider) {
@@ -336,7 +344,7 @@ export default function (pi: ExtensionAPI) {
 							}
 							const cursor = i === index ? "→ " : "  ";
 							const current = ctx.model && ("model" in item ? modelKey(ctx.model) === item.key : ctx.model.provider === item.provider);
-							const label = "model" in item ? `${item.model.id} [${item.model.provider}]` : item.provider;
+							const label = "model" in item ? modelDisplay(item.model) : item.provider;
 							let text = cursor + label;
 							let suffix = "";
 							if ("model" in item && isFavorite(item)) {

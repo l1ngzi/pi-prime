@@ -931,6 +931,18 @@ test("Google merges its JSON schema into config and other APIs can return fenced
 			assert.equal(call.payload(base), base);
 		}
 	}
+
+	// google-ai-ultra uses Pi's :createPerUserQuota subscription endpoint, so service_tier must not be injected.
+	const ultraModel = { ...active, provider: "google-ai-ultra", id: "gemini-4-neon", api: "google-interactions" as const, reasoning: true };
+	const ultra = setup({ model: ultraModel, reply: () => assistant(draft("Ultra handoff")) });
+	const ultraResult = await ultra.success();
+	assert.match(ultraResult.summary, /^Ultra handoff/);
+	assert.equal(ultra.calls[0].options.samplingParams, undefined);
+	assert.deepEqual(ultra.calls[0].payload({ model: "gemini-4-neon", store: false }), {
+		model: "gemini-4-neon",
+		store: false,
+		response_format: { type: "text", mime_type: "application/json", schema },
+	});
 });
 
 test("ModelRuntime sends Interactions structured output on the draft and preserves the tier on its plain-text rewrite", async t => {

@@ -113,6 +113,7 @@ test("bundled Pi loads both Google modules with only the public virtual SDK", as
 		"@earendil-works/pi-ai/compat": await import("@earendil-works/pi-ai/compat"),
 		"@earendil-works/pi-coding-agent": await import("@earendil-works/pi-coding-agent"),
 	} });
+	const preExisting = getApiProvider(GOOGLE_INTERACTIONS_API);
 	const provider = await register(await jiti.import<typeof google>(entry, { default: true }));
 	assert.equal(provider.id, "google");
 	assert.equal(provider.baseUrl, model.baseUrl);
@@ -125,7 +126,14 @@ test("bundled Pi loads both Google modules with only the public virtual SDK", as
 	assert.ok(registered);
 	await register();
 	assert.equal(getApiProvider(GOOGLE_INTERACTIONS_API), registered);
-	assert.equal((await registered.stream(model, hello, { apiKey: "offline", fetch: mock.fetch }).result()).responseId, "reply");
+	if (preExisting) {
+		// Pi 1.9.0+ registers its own built-in google-interactions API (:createPerUserQuota for google-ai-ultra).
+		// pi-prime must leave that global API provider untouched while dispatching "google" API-key calls directly.
+		assert.equal(registered, preExisting);
+		assert.equal((await provider.stream(model, hello, { apiKey: "offline", fetch: mock.fetch }).result()).responseId, "reply");
+	} else {
+		assert.equal((await registered.stream(model, hello, { apiKey: "offline", fetch: mock.fetch }).result()).responseId, "reply");
+	}
 	assert.equal(mock.requests.length, 2);
 	for (const m of [{ ...model, type: "image" as const, output: ["image" as const], api: "google-generative-ai" },
 		{ ...model, compat: undefined, type: "classifier" as const, api: "google-generative-ai" }, { ...model, api: "google-vertex" }]) {
@@ -2861,4 +2869,134 @@ test("AgentSession persists continuation anchors across process restarts, toolUs
 	const stressBody = await payload({ messages: alternating });
 	assert.ok(performance.now() - started < 2000, "planner must remain linear on repeated folds");
 	assert.equal(stressBody.tools.find((t: any) => t.name === "tool_search")?.description, "desc-59");
+});
+
+test("pi-prime leaves Pi 1.9.0 google-ai-ultra OAuth provider, endpoint, and turn_end isolation intact", async t => {
+	const dir = await tempDir(t);
+	const credentials = new InMemoryCredentialStore();
+	await credentials.modify("google", async () => ({ type: "api_key", key: "api-key-1" }));
+	await credentials.modify("google-ai-ultra", async () => ({
+		type: "oauth",
+		access: "ultra-access-token",
+		refresh: "ultra-refresh-token",
+		expires: Date.now() + 3_600_000,
+	}));
+	const runtime = await ModelRuntime.create({ credentials, modelsPath: null, modelsStore: new InMemoryModelsStore(), refreshOnCreate: false });
+	let turnEndHandler: ((event: any, ctx: any) => any) | undefined;
+	await google({
+		registerProvider: (provider: Provider) => runtime.registerNativeProvider(provider),
+		on(event: string, handler: any) { if (event === "turn_end") turnEndHandler = handler; },
+	} as unknown as ExtensionAPI);
+
+	// 1. google-ai-ultra stays untouched with Pi's built-in OAuth subscription provider and 4 models.
+	const ultraProvider = runtime.getProvider("google-ai-ultra");
+	assert.ok(ultraProvider, "Pi 1.9.0 must provide google-ai-ultra");
+	assert.equal(ultraProvider.auth.oauth?.isSubscription, true);
+	const ultraModel = runtime.getModel("google-ai-ultra", "gemini-4-neon")!;
+	assert.ok(ultraModel);
+	assert.equal(ultraModel.api, GOOGLE_INTERACTIONS_API);
+	assert.equal(ultraModel.provider, "google-ai-ultra");
+
+	// 2. Streaming through google-ai-ultra hits :createPerUserQuota with Bearer auth and store: false.
+	const ultraMock = transport(() => sse(
+		start(0, { type: "thought", signature: "dWx0cmEtc2ln" }),
+		delta(0, { type: "thought_summary", content: text("ultra thinking") }),
+		stop(0),
+		start(1, { type: "model_output" }),
+		delta(1, { type: "text", text: "ultra reply" }),
+		stop(1),
+		completed("ultra-id-1", [], "completed", { total_input_tokens: 10, total_output_tokens: 5 }),
+	));
+	const ultraRes = await runtime.streamSimple(ultraModel, hello, { reasoning: "high", fetch: ultraMock.fetch }).result();
+	assert.equal(ultraRes.stopReason, "stop", ultraRes.errorMessage);
+	assert.equal(ultraRes.responseId, "ultra-id-1");
+	assert.equal(ultraMock.requests.length, 1);
+	assert.ok(ultraMock.requests[0].url.endsWith("/interactions:createPerUserQuota"), ultraMock.requests[0].url);
+	assert.equal(ultraMock.requests[0].headers.get("authorization"), "Bearer ultra-access-token");
+	assert.equal(ultraMock.requests[0].headers.get("x-goog-api-key"), null);
+	assert.equal(ultraMock.requests[0].body.store, false);
+
+	// 3. turn_end skips branch traversal and persistence completely for google-ai-ultra turns.
+	let leafReads = 0;
+	const turnEndResult = turnEndHandler?.(
+		{ message: ultraRes, messageEntryId: "ultra-entry", entries: [] },
+		{ sessionManager: { getSessionId: () => "mixed-session", getLeafId: () => { leafReads++; return "ultra-entry"; }, getEntry: () => undefined } },
+	);
+	assert.equal(turnEndResult, undefined);
+	assert.equal(leafReads, 0, "turn_end must ignore google-ai-ultra messages without walking the branch");
+
+	// 4. Switching from google-ai-ultra to pi-prime's google API-key model in the same transcript
+	// strips ultra's thought signature and hits /interactions with x-goog-api-key.
+	const apiKeyModel = runtime.getModel("google", "gemini-4-neon")!;
+	const apiKeyMock = transport(() => reply("api-key-turn-1"));
+	const apiKeyRes = await runtime.streamSimple(apiKeyModel, context(user("hello"), ultraRes, user("continue on api key")), {
+		sessionId: "mixed-session",
+		fetch: apiKeyMock.fetch,
+	}).result();
+	assert.equal(apiKeyRes.stopReason, "stop", apiKeyRes.errorMessage);
+	assert.equal(apiKeyMock.requests.length, 1);
+	assert.ok(apiKeyMock.requests[0].url.endsWith("/interactions"), apiKeyMock.requests[0].url);
+	assert.equal(apiKeyMock.requests[0].headers.get("x-goog-api-key"), "api-key-1");
+	assert.equal(apiKeyMock.requests[0].body.store, true);
+	assert.ok(!apiKeyMock.requests[0].body.input.some((s: any) => s.type === "thought"),
+		"thought signatures from google-ai-ultra must not leak to google API-key requests");
+
+	// 5. Custom API-key provider aliases using pi-prime's Interactions adapter keep turn_end persistence.
+	const aliasModel = { ...apiKeyModel, provider: "office-gemini" };
+	const aliasMock = transport(() => reply("alias-turn-1"));
+	const aliasRes = await stream(aliasModel, hello, {
+		apiKey: "alias-key",
+		sessionId: "alias-session",
+		fetch: aliasMock.fetch,
+	}).result();
+	assert.equal(aliasRes.stopReason, "stop", aliasRes.errorMessage);
+	const aliasTurnEnd = turnEndHandler?.(
+		{ message: aliasRes, messageEntryId: "alias-entry", entries: [] },
+		{ sessionManager: { getSessionId: () => "alias-session", getLeafId: () => "alias-entry", getEntry: () => ({ id: "alias-entry", parentId: null }) } },
+	);
+	assert.equal(aliasTurnEnd?.entries?.length, 1);
+	assert.equal(aliasTurnEnd?.entries?.[0]?.customType, GOOGLE_INTERACTION_ENTRY_TYPE);
+
+	// 6. Reverse switch (google API-key -> google-ai-ultra) hits :createPerUserQuota cleanly and
+	// cross-process branch restoration ignores google-ai-ultra messages while keeping google anchors.
+	const backToUltraMock = transport(() => sse(completed("ultra-id-2", [output("back on ultra")])));
+	const backToUltraRes = await runtime.streamSimple(
+		ultraModel,
+		context(user("hello"), ultraRes, user("continue on api key"), apiKeyRes, user("back to ultra")),
+		{ fetch: backToUltraMock.fetch },
+	).result();
+	assert.equal(backToUltraRes.stopReason, "stop", backToUltraRes.errorMessage);
+	assert.ok(backToUltraMock.requests[0].url.endsWith("/interactions:createPerUserQuota"));
+	assert.equal(backToUltraMock.requests[0].body.store, false);
+
+	const apiKeyAnchor = turnEndHandler?.(
+		{ message: apiKeyRes, messageEntryId: "api-key-entry", entries: [] },
+		{ sessionManager: { getSessionId: () => "mixed-session", getLeafId: () => "api-key-entry", getEntry: () => ({ id: "api-key-entry", parentId: null }) } },
+	)?.entries?.[0];
+	assert.ok(apiKeyAnchor, "api-key google turn must persist an anchor");
+	clearGoogleInteractionState("mixed-session");
+	restoreGoogleInteractionHistory(
+		"mixed-session",
+		[
+			{ type: "message", id: "u1", parentId: null, timestamp: "", message: user("hello") },
+			{ type: "message", id: "ultra-entry", parentId: "u1", timestamp: "", message: ultraRes },
+			{ type: "message", id: "u2", parentId: "ultra-entry", timestamp: "", message: user("continue on api key") },
+			{ type: "message", id: "api-key-entry", parentId: "u2", timestamp: "", message: apiKeyRes },
+			{ type: "custom", id: "anchor-entry", parentId: "api-key-entry", timestamp: "", customType: GOOGLE_INTERACTION_ENTRY_TYPE, data: apiKeyAnchor.data },
+			{ type: "message", id: "u3", parentId: "anchor-entry", timestamp: "", message: user("back to ultra") },
+			{ type: "message", id: "ultra-entry-2", parentId: "u3", timestamp: "", message: backToUltraRes },
+		],
+		[user("hello"), ultraRes, user("continue on api key"), apiKeyRes, user("back to ultra"), backToUltraRes],
+		{ force: true },
+	);
+	const resumedMock = transport(() => reply("api-key-resumed"));
+	const resumedRes = await runtime.streamSimple(
+		apiKeyModel,
+		context(user("hello"), ultraRes, user("continue on api key"), apiKeyRes, user("back to ultra"), backToUltraRes, user("after restart")),
+		{ sessionId: "mixed-session", fetch: resumedMock.fetch },
+	).result();
+	assert.equal(resumedRes.stopReason, "stop", resumedRes.errorMessage);
+	assert.equal(resumedMock.requests[0].body.previous_interaction_id, apiKeyRes.responseId,
+		"restoration must resume from the persisted api-key google anchor and ignore google-ai-ultra responseIds");
+	void dir;
 });

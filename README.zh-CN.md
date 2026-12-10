@@ -88,8 +88,8 @@ pi install npm:pi-prime
 | **无损严格文件 I/O** | 严格 UTF-8 校验与 UTF-16/NUL 二进制拦截，精确编辑完整保留混合换行符与 UTF-8 BOM，校验 Windows 保留名，兼容图片 `autoResize`。 |
 | **自适应 Code Mode 与 Tool Search** | 无缝接管内置扩展：GPT 系自动走 `codemode: only`，其他模型保留直调工具，默认 12 秒前台等待超预算自动转后台并交回可续取 `job_id` 句柄，附带 QuickJS 源码行号诊断与嵌套调用恢复日志。 |
 | **精简压缩与约束记忆** | 精简交接摘要保留目标、决定与下一步；用户约束按分支持久化，压缩后可通过 `session_recall({constraints:true})`、`{entryId}` 或 BM25 `{query}` 召回。 |
-| **Provider 与 Prompt Cache 可靠性** | 注入 cgroup 感知的 CPU/内存提示；修复 OpenRouter Claude inline tools 与临时 `402` 重试；Gemini Interactions API 跨 `tool_search`、对话中 `system_input`、`/resume` 与断流重连全程保前缀缓存。 |
-| **TUI 体验与实时视觉脱敏** | 升级 `/model`（`Ctrl+L`）支持全局搜索、收藏、排序与按模型持久化 thinking level，底栏实时 `≈ tok/s`；渲染层自动遮蔽密钥/JWT/私钥/凭据，绝不改动模型输入与落盘日志。 |
+| **Provider 与 Prompt Cache 可靠性** | 注入 cgroup 感知的 CPU/内存提示；修复 OpenRouter Claude inline tools 与临时 `402` 重试；与 Pi 内置 `google-ai-ultra` 登录完全兼容；API Key 版 Gemini Interactions 跨 `tool_search`、对话中 `system_input`、`/resume` 与断流重连全程保前缀缓存。 |
+| **TUI 体验与实时视觉脱敏** | 升级 `/model`（`Ctrl+L`）支持全局搜索、Pi `rank`/`label` 排序展示、收藏、拖拽排序与按模型持久化 thinking level，底栏实时 `≈ tok/s`；渲染层自动遮蔽密钥/JWT/私钥/凭据，绝不改动模型输入与落盘日志。 |
 
 <details>
 <summary>查看六项升级总览分享海报（4:5 英文版画海报）</summary>
@@ -104,8 +104,8 @@ pi install npm:pi-prime
 
 ## 安装与配置
 
-- **环境要求**：`@earendil-works/pi-coding-agent` `1.5.x–1.8.x` · Node.js `>=22.19.0` · Windows 需 PowerShell 7（`pwsh`），Linux/macOS 需 `bash` *（Rust/Cargo 可选，6 平台预编译产物自带 `SHA256SUMS.txt` 校验）*。
-- **不改配置临时试用**：`pi -e npm:pi-prime` · **固定版本标签**：`pi install git:github.com/l1ngzi/pi-prime@v0.1.21`。
+- **环境要求**：`@earendil-works/pi-coding-agent` `1.5.x–1.9.x` · Node.js `>=22.19.0` · Windows 需 PowerShell 7（`pwsh`），Linux/macOS 需 `bash` *（Rust/Cargo 可选，6 平台预编译产物自带 `SHA256SUMS.txt` 校验）*。
+- **不改配置临时试用**：`pi -e npm:pi-prime` · **固定版本标签**：`pi install git:github.com/l1ngzi/pi-prime@v0.1.22`。
 - **消除内置扩展替换提示**：在 `pi config` 的 **Built-in** 中关闭 `codemode` 和 `tool-search`（或在 `~/.pi/agent/settings.json` 的 `extensions` 中加入 `"-builtin:codemode", "-builtin:tool-search"`）。
 
 <details>

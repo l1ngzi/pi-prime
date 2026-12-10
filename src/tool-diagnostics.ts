@@ -1,5 +1,5 @@
 import type { ToolInfo } from "@earendil-works/pi-coding-agent";
-import { isDiscoverable } from "./tool-discovery.ts";
+import { isDeclarableInputSchema, isDiscoverable } from "./tool-discovery.ts";
 
 /** Map the wrapper's generated line back to the user's source. */
 export function scriptDiagnostic(source: string, error: string): string {
@@ -56,7 +56,7 @@ export function closestToolNames(missing: string, names: readonly string[]): str
 }
 
 /** Tell the model how to reach a matching tool from the call path that failed. */
-export function toolErrorHint(error: string, tools: readonly Pick<ToolInfo, "name" | "exposure">[], active: readonly string[], scriptOnly = false): string | undefined {
+export function toolErrorHint(error: string, tools: readonly (Pick<ToolInfo, "name" | "exposure"> & { parameters?: unknown })[], active: readonly string[], scriptOnly = false): string | undefined {
 	const missing = /^Tool ([\p{L}\p{M}\p{N}_$.:/-]+) not found$/u.exec(error)?.[1];
 	if (!missing) return;
 	const routes = new Map<string, string>();
@@ -66,7 +66,7 @@ export function toolErrorHint(error: string, tools: readonly Pick<ToolInfo, "nam
 		const script = active.includes("codemode") && (isDiscoverable(tool) || (exposure === "direct" && active.includes(name)));
 		if (active.includes(name) && !(scriptOnly && script)) {
 			routes.set(name, `call ${name} directly`);
-		} else if (!scriptOnly && isDiscoverable(tool) && active.includes("tool_search")) {
+		} else if (!scriptOnly && isDiscoverable(tool) && isDeclarableInputSchema(tool.parameters) && active.includes("tool_search")) {
 			routes.set(name, `load with tool_search({query:${JSON.stringify(name)}}), then call ${name} directly`);
 		} else if (script) {
 			routes.set(name, `use codemode and describeTool(${JSON.stringify(name)}) to get its script call`);

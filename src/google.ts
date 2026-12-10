@@ -39,6 +39,8 @@ export default async function google(pi: ExtensionAPI): Promise<void> {
 	const runtime = await ModelRuntime.create({ credentials: new InMemoryCredentialStore(), modelsPath: null, refreshOnCreate: false });
 	const provider = runtime.getProvider("google");
 	if (!provider) throw new Error("Built-in Google provider is unavailable.");
+	// Pi 1.9.0+ registers its own "google-interactions" API for google-ai-ultra (:createPerUserQuota OAuth).
+	// Keep Pi's built-in entry untouched when present; our "google" provider dispatches API-key /interactions directly.
 	if (!getApiProvider(GOOGLE_INTERACTIONS_API)) registerApiProvider({ api: GOOGLE_INTERACTIONS_API, stream, streamSimple });
 	pi.registerProvider({
 		...provider,
@@ -76,7 +78,7 @@ export default async function google(pi: ExtensionAPI): Promise<void> {
 	pi.on("turn_end", (event, ctx) => {
 		if (event.message.role !== "assistant") return;
 		const assistant = event.message as AssistantMessage;
-		if (assistant.api !== GOOGLE_INTERACTIONS_API || !assistant.responseId) return;
+		if (assistant.provider === "google-ai-ultra" || assistant.api !== GOOGLE_INTERACTIONS_API || !assistant.responseId) return;
 		const sm = ctx.sessionManager;
 		const sessionId = sm?.getSessionId?.();
 		if (!sessionId || !isEntryOnCurrentBranch(sm, event.messageEntryId)) return;
