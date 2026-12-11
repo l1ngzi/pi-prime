@@ -14,6 +14,7 @@ export type OpenToolBlock = {
 	block: ToolCall;
 	args: ToolCallArgumentsStream;
 	initial?: string;
+	hydrated?: boolean;
 	wireId?: string;
 };
 export type OpenBlock = OpenThinkingBlock | OpenTextBlock | OpenToolBlock;
@@ -37,39 +38,69 @@ export function argumentText(value: unknown): string | undefined {
 	return isRecord(value) && Object.keys(value).length ? JSON.stringify(value) : undefined;
 }
 
-function isCompleteArgumentJson(text: string | undefined): boolean {
-	if (!text?.trim()) return false;
-	const probe = new ToolCallArgumentsStream();
-	probe.append(text);
-	return !probe.finish().argumentsError;
+function hasMissingRequiredParams(
+	args: Record<string, unknown>,
+	requiredToolParams: ReadonlyMap<string, string[]>,
+	toolName: string,
+): boolean {
+	const required = requiredToolParams.get(toolName);
+	if (!required?.length) return false;
+	return required.some(key => !Object.hasOwn(args, key) || args[key] === undefined);
 }
 
 export function hasCompleteToolArgs(
 	state: OpenToolBlock,
 	strict: boolean,
 	requiredToolParams: ReadonlyMap<string, string[]>,
+	toolName = state.block.name,
 ): boolean {
 	const streamed = state.args.text.trim();
+	const requiresParams = (requiredToolParams.get(toolName)?.length ?? 0) > 0;
 	if (streamed) {
 		const finished = state.args.finish();
 		if (!finished.argumentsError) {
-			if (strict && Object.keys(finished.arguments).length === 0 && (requiredToolParams.get(state.block.name)?.length ?? 0) > 0) {
-				return false;
+			if (strict && hasMissingRequiredParams(finished.arguments, requiredToolParams, toolName)) {
+				const parsedInitial = state.hydrated && state.initial ? parseArgumentRecord(state.initial) : undefined;
+				return Boolean(parsedInitial && !hasMissingRequiredParams(parsedInitial, requiredToolParams, toolName));
 			}
 			return true;
 		}
 		// Streamed JSON is truncated/invalid: only a hydrated replacement (initial) makes it complete.
-		if (!state.initial || !isCompleteArgumentJson(state.initial)) return false;
-		if (isEmptyArgumentObject(state.initial)) {
-			return "{}".startsWith(streamed) && (requiredToolParams.get(state.block.name)?.length ?? 0) === 0;
+		const parsedInitial = state.initial ? parseArgumentRecord(state.initial) : undefined;
+		if (!parsedInitial) return false;
+		if (Object.keys(parsedInitial).length === 0) {
+			return "{}".startsWith(streamed) && !requiresParams;
+		}
+		if (strict && hasMissingRequiredParams(parsedInitial, requiredToolParams, toolName)) {
+			return false;
 		}
 		return true;
 	}
-	if (!isCompleteArgumentJson(state.initial)) return false;
-	if (strict && isEmptyArgumentObject(state.initial) && (requiredToolParams.get(state.block.name)?.length ?? 0) > 0) {
+	const parsedInitial = state.initial ? parseArgumentRecord(state.initial) : undefined;
+	if (!parsedInitial) return false;
+	if (strict && hasMissingRequiredParams(parsedInitial, requiredToolParams, toolName)) {
 		return false;
 	}
 	return true;
+}
+
+export function shouldReplaceToolArgs(
+	state: OpenToolBlock,
+	requiredToolParams: ReadonlyMap<string, string[]>,
+): state is OpenToolBlock & { initial: string } {
+	if (!state.initial) return false;
+	if (!state.args.text.trim()) return true;
+	const finished = state.args.finish();
+	if (finished.argumentsError) return true;
+	if (!state.hydrated || !hasMissingRequiredParams(finished.arguments, requiredToolParams, state.block.name)) {
+		return false;
+	}
+	const parsedInitial = parseArgumentRecord(state.initial);
+	if (!parsedInitial || Object.keys(parsedInitial).length === 0) return false;
+	const required = requiredToolParams.get(state.block.name) ?? [];
+	const missingBefore = required.filter(key => !Object.hasOwn(finished.arguments, key) || finished.arguments[key] === undefined).length;
+	const missingAfter = required.filter(key => !Object.hasOwn(parsedInitial, key) || parsedInitial[key] === undefined).length;
+	return missingAfter < missingBefore;
 }
 
 export function hasVisibleAssistantOutput(output: AssistantMessage): boolean {
@@ -95,6 +126,9 @@ function toolArgumentsStatus(
 		const trimmed = partialStreamedText.trim();
 		if (trimmed && !"{}".startsWith(trimmed)) return "snapshot carried incomplete function call arguments";
 		if ((requiredToolParams.get(name)?.length ?? 0) > 0) return "snapshot carried empty arguments for tool with required parameters";
+	}
+	if (hasMissingRequiredParams(parsed, requiredToolParams, name)) {
+		return "snapshot carried arguments missing required parameters";
 	}
 	return undefined;
 }
@@ -203,7 +237,12 @@ export function planTextMatches(blocks: ReadonlyMap<number, OpenBlock>, steps: r
 	return { byStep, byBlock };
 }
 
-export function planToolMatches(blocks: ReadonlyMap<number, OpenBlock>, steps: readonly Snapshot[]) {
+export function planToolMatches(
+	blocks: ReadonlyMap<number, OpenBlock>,
+	steps: readonly Snapshot[],
+	strict = false,
+	requiredToolParams?: ReadonlyMap<string, string[]>,
+) {
 	const tools = [...blocks.values()].filter((state): state is OpenToolBlock => state.kind === "tool");
 	const entries = steps.map((step, index) => [index, step] as const).filter(([, step]) => step.type === "function_call");
 	const { byStep, byBlock, bind } = createMatchPlan<OpenToolBlock>();
@@ -225,7 +264,14 @@ export function planToolMatches(blocks: ReadonlyMap<number, OpenBlock>, steps: r
 		if (!stepObj) return step.arguments === undefined;
 		if (Object.keys(stepObj).length === 0) return !tool.args.finish().argumentsError || "{}".startsWith(streamed);
 		const finished = tool.args.finish();
-		if (!finished.argumentsError) return canonicalJson(finished.arguments) === canonicalJson(stepObj);
+		if (!finished.argumentsError) {
+			if (strict && requiredToolParams
+				&& hasMissingRequiredParams(finished.arguments, requiredToolParams, tool.block.name || step.name || "")) {
+				return Object.entries(finished.arguments).every(([key, value]) =>
+					Object.hasOwn(stepObj, key) && canonicalJson(value) === canonicalJson(stepObj[key]));
+			}
+			return canonicalJson(finished.arguments) === canonicalJson(stepObj);
+		}
 		const partialEntries = Object.entries(tool.block.arguments);
 		if (!partialEntries.length) return true;
 		return partialEntries.every(([key, value]) => {
@@ -305,14 +351,14 @@ export function checkSnapshotReadiness(
 		}
 		return undefined;
 	}
-	const { byStep: toolByStep, byBlock: toolByBlock } = planToolMatches(blocks, steps);
+	const { byStep: toolByStep, byBlock: toolByBlock } = planToolMatches(blocks, steps, strict, requiredToolParams);
 	for (const state of blocks.values()) {
 		if (state.kind !== "tool" || state.closed) continue;
 		const step = toolByBlock.get(state);
 		if (!step) return "snapshot omitted streamed function call(s)";
 		const resolvedName = state.block.name || step.name || "";
 		if (!(state.wireId || step.id) || !resolvedName) return "snapshot omitted function call identity";
-		if (!hasCompleteToolArgs(state, strict, requiredToolParams)) {
+		if (!hasCompleteToolArgs(state, strict, requiredToolParams, resolvedName)) {
 			const argErr = toolArgumentsStatus(step, resolvedName, requiredToolParams, state.args.text);
 			if (argErr) return argErr;
 		}

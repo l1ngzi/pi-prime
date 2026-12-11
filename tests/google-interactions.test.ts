@@ -3008,3 +3008,269 @@ test("pi-prime leaves Pi 1.9.0 google-ai-ultra OAuth provider, endpoint, and tur
 		"restoration must resume from the persisted api-key google anchor and ignore google-ai-ultra responseIds");
 	void dir;
 });
+
+test("strict hydration replaces streamed {} or partial-key objects missing required params while preserving complete and zero-required-param calls", async () => {
+	const lookupTool: Tool = {
+		name: "lookup", description: "Lookup query",
+		parameters: { type: "object", properties: { q: { type: "string" }, page: { type: "number" } }, required: ["q"] },
+	};
+	const emptyReqTool: Tool = {
+		name: "ping", description: "Ping",
+		parameters: { type: "object", properties: { note: { type: "string" } }, required: [] },
+	};
+	const noReqTool: Tool = {
+		name: "status", description: "Status",
+		parameters: { type: "object", properties: { verbose: { type: "boolean" } } },
+	};
+	const toolsCtx = normalizeContext({ messages: [user("hello")], tools: [lookupTool, emptyReqTool, noReqTool] });
+
+	// 1. Streamed "{}" on required-param tool triggers GET hydration and emits toolcall_end with hydrated { q: "hello" }.
+	const hydratedEmpty = wire((r, n) => {
+		if (n === 1) {
+			return sse(
+				{ ...created("bg-req-empty"), event_id: "e0" },
+				start(0, call("c1", "lookup")),
+				delta(0, { type: "arguments_delta", arguments: "{}" }, { event_id: "e1" }),
+				stop(0),
+				{ event_type: "interaction.completed", interaction: { id: "bg-req-empty", status: "requires_action" } },
+			);
+		}
+		if (r.method === "GET") {
+			return Response.json({
+				id: "bg-req-empty", status: "requires_action",
+				steps: [input("hello"), call("c1", "lookup", { q: "hello" })],
+			});
+		}
+		return reply("after-hydrated-empty");
+	});
+	const opts = { apiKey: "offline", sessionId: "r1-001-get", fetch: hydratedEmpty.fetch };
+	const run = await collect(stream(model, toolsCtx, opts));
+	assert.equal(run.result.stopReason, "toolUse", run.result.errorMessage);
+	assert.equal(hydratedEmpty.requests.filter(r => r.method === "GET").length, 1);
+	const endEvents = run.events.filter(e => e.type === "toolcall_end");
+	assert.equal(endEvents.length, 1);
+	assert.deepEqual(endEvents[0].toolCall, { type: "toolCall", id: "c1", name: "lookup", arguments: { q: "hello" } });
+	assert.deepEqual(run.result.content, [{ type: "toolCall", id: "c1", name: "lookup", arguments: { q: "hello" } }]);
+	assert.deepEqual(run.result.diagnostics?.map(d => [d.type, d.details]), [
+		["google_interaction_hydrated", { interactionId: "bg-req-empty", attempt: 1, recoveredArguments: 1 }],
+	]);
+	// Prefix hash of the hydrated turn matches the server's stored interaction on continuation.
+	await stream(model, normalizeContext({
+		messages: [user("hello"), run.result, { role: "toolResult", toolName: "lookup", toolCallId: "c1", content: [text("found")], isError: false, timestamp: 0 }],
+		tools: [lookupTool, emptyReqTool, noReqTool],
+	}), opts).result();
+	assert.equal(hydratedEmpty.requests[2].body.previous_interaction_id, "bg-req-empty");
+
+	// 2. Anonymous SSE call streaming "{}" for required-param tool matches GET snapshot and replaces {}.
+	const anonEmpty = wire((_r, n) => n === 1
+		? sse(
+			{ ...created("bg-anon-empty"), event_id: "e0" },
+			start(0, { type: "function_call", name: "lookup" }),
+			delta(0, { type: "arguments_delta", arguments: "{}" }, { event_id: "e1" }),
+			stop(0),
+			{ event_type: "interaction.completed", interaction: { id: "bg-anon-empty", status: "requires_action" } },
+		)
+		: Response.json({ id: "bg-anon-empty", status: "requires_action", steps: [input("hello"), call("real-c1", "lookup", { q: "hello" })] }));
+	const anonRun = await collect(stream(model, toolsCtx, { apiKey: "offline", sessionId: "r1-001-anon", fetch: anonEmpty.fetch }));
+	assert.equal(anonRun.result.stopReason, "toolUse", anonRun.result.errorMessage);
+	assert.deepEqual(anonRun.events.filter(e => e.type === "toolcall_end").map(e => e.toolCall), [
+		{ type: "toolCall", id: "real-c1", name: "lookup", arguments: { q: "hello" } },
+	]);
+
+	// 3. Inline interaction.completed snapshot providing { q: "inline" } resolves streamed "{}" without an extra GET.
+	const inlineEmpty = wire(() => sse(
+		{ ...created("bg-inline-empty"), event_id: "e0" },
+		start(0, call("c2", "lookup")),
+		delta(0, { type: "arguments_delta", arguments: "{}" }, { event_id: "e1" }),
+		stop(0),
+		completed("bg-inline-empty", [call("c2", "lookup", { q: "inline" })], "requires_action"),
+	));
+	const inlineRun = await collect(stream(model, toolsCtx, { apiKey: "offline", sessionId: "r1-001-inline", fetch: inlineEmpty.fetch }));
+	assert.equal(inlineRun.result.stopReason, "toolUse", inlineRun.result.errorMessage);
+	assert.equal(inlineEmpty.requests.length, 1);
+	assert.deepEqual(inlineRun.events.filter(e => e.type === "toolcall_end").map(e => e.toolCall), [
+		{ type: "toolCall", id: "c2", name: "lookup", arguments: { q: "inline" } },
+	]);
+
+	// 4. Zero-required-param tools (empty required: [] or omitted required) streaming "{}" close immediately with {} and zero GETs.
+	for (const toolName of ["ping", "status"] as const) {
+		const zeroMock = wire(() => sse(
+			{ ...created("bg-zero-" + toolName), event_id: "e0" },
+			start(0, call("z1", toolName)),
+			delta(0, { type: "arguments_delta", arguments: "{}" }, { event_id: "e1" }),
+			stop(0),
+			{ event_type: "interaction.completed", interaction: { id: "bg-zero-" + toolName, status: "requires_action" } },
+		));
+		const zeroRun = await collect(stream(model, toolsCtx, { apiKey: "offline", sessionId: "r1-001-" + toolName, fetch: zeroMock.fetch }));
+		assert.equal(zeroRun.result.stopReason, "toolUse", toolName);
+		assert.equal(zeroMock.requests.length, 1, toolName);
+		assert.deepEqual(zeroRun.events.filter(e => e.type === "toolcall_end").map(e => e.toolCall), [
+			{ type: "toolCall", id: "z1", name: toolName, arguments: {} },
+		], toolName);
+	}
+
+	// 5. Non-empty valid JSON missing required param ({"page":1} missing "q") retries lagging GET and emits { page: 1, q: "hello" }.
+	const partialKeys = wire((r, n) => {
+		if (n === 1) {
+			return sse(
+				{ ...created("bg-partial-keys"), event_id: "e0" },
+				start(0, call("c-part", "lookup")),
+				delta(0, { type: "arguments_delta", arguments: '{"page":1}' }, { event_id: "e1" }),
+				stop(0),
+				{ event_type: "interaction.completed", interaction: { id: "bg-partial-keys", status: "requires_action" } },
+			);
+		}
+		if (r.method === "GET" && n === 2) {
+			return Response.json({
+				id: "bg-partial-keys", status: "requires_action",
+				steps: [input("hello"), call("c-part", "lookup", { page: 1 })],
+			});
+		}
+		if (r.method === "GET") {
+			return Response.json({
+				id: "bg-partial-keys", status: "requires_action",
+				steps: [input("hello"), call("c-part", "lookup", { page: 1, q: "hello" })],
+			});
+		}
+		return reply("after-partial-keys");
+	});
+	const partialOpts = { apiKey: "offline", sessionId: "r2-001-partial", maxRetryDelayMs: 1, fetch: partialKeys.fetch };
+	const partialRun = await collect(stream(model, toolsCtx, partialOpts));
+	assert.equal(partialRun.result.stopReason, "toolUse", partialRun.result.errorMessage);
+	assert.equal(partialKeys.requests.filter(r => r.method === "GET").length, 2);
+	const partialEnds = partialRun.events.filter(e => e.type === "toolcall_end");
+	assert.equal(partialEnds.length, 1);
+	assert.deepEqual(partialEnds[0].toolCall, { type: "toolCall", id: "c-part", name: "lookup", arguments: { page: 1, q: "hello" } });
+	assert.deepEqual(partialRun.result.content, [{ type: "toolCall", id: "c-part", name: "lookup", arguments: { page: 1, q: "hello" } }]);
+	assert.deepEqual(partialRun.result.diagnostics?.map(d => [d.type, d.details]), [
+		["google_interaction_hydrated", { interactionId: "bg-partial-keys", attempt: 2, recoveredArguments: 1 }],
+	]);
+
+	// Anonymous SSE call streaming {"page":1} also matches GET snapshot and replaces with { page: 1, q: "hello" }.
+	const anonPartial = wire((_r, n) => n === 1
+		? sse(
+			{ ...created("bg-anon-part"), event_id: "e0" },
+			start(0, { type: "function_call", name: "lookup" }),
+			delta(0, { type: "arguments_delta", arguments: '{"page":1}' }, { event_id: "e1" }),
+			stop(0),
+			{ event_type: "interaction.completed", interaction: { id: "bg-anon-part", status: "requires_action" } },
+		)
+		: Response.json({ id: "bg-anon-part", status: "requires_action", steps: [input("hello"), call("anon-p1", "lookup", { page: 1, q: "hello" })] }));
+	const anonPartialRun = await collect(stream(model, toolsCtx, { apiKey: "offline", sessionId: "r2-001-anon-part", fetch: anonPartial.fetch }));
+	assert.equal(anonPartialRun.result.stopReason, "toolUse", anonPartialRun.result.errorMessage);
+	assert.deepEqual(anonPartialRun.events.filter(e => e.type === "toolcall_end").map(e => e.toolCall), [
+		{ type: "toolCall", id: "anon-p1", name: "lookup", arguments: { page: 1, q: "hello" } },
+	]);
+
+	// Normal call already containing all required params makes zero GET requests.
+	const completeReq = wire(() => sse(
+		{ ...created("bg-complete-req"), event_id: "e0" },
+		start(0, call("c-ok", "lookup")),
+		delta(0, { type: "arguments_delta", arguments: '{"page":1,"q":"ready"}' }, { event_id: "e1" }),
+		stop(0),
+		{ event_type: "interaction.completed", interaction: { id: "bg-complete-req", status: "requires_action" } },
+	));
+	const completeReqRun = await collect(stream(model, toolsCtx, { apiKey: "offline", sessionId: "r2-001-ok", fetch: completeReq.fetch }));
+	assert.equal(completeReqRun.result.stopReason, "toolUse");
+	assert.equal(completeReq.requests.length, 1);
+	assert.deepEqual(completeReqRun.events.filter(e => e.type === "toolcall_end").map(e => e.toolCall), [
+		{ type: "toolCall", id: "c-ok", name: "lookup", arguments: { page: 1, q: "ready" } },
+	]);
+});
+
+test("completion and GET snapshots recover unmatched trailing model_output steps without duplicating matched or reformatted text", async () => {
+	// 1. Streamed text block A matched in interaction.completed [A, B] -> A stays at contentIndex 0 once, B recovered at contentIndex 1.
+	const inlineTwo = wire(() => sse(
+		{ ...created("bg-two-text"), event_id: "e0" },
+		start(0, output("")),
+		delta(0, { type: "text", text: "Block A" }, { event_id: "e1" }),
+		stop(0),
+		completed("bg-two-text", [output("Block A"), output("Block B")]),
+	));
+	const inlineRun = await collect(stream(model, hello, { apiKey: "offline", sessionId: "r1-006-inline", fetch: inlineTwo.fetch }));
+	assert.equal(inlineRun.result.stopReason, "stop", inlineRun.result.errorMessage);
+	assert.equal(inlineTwo.requests.length, 1);
+	assert.deepEqual(inlineRun.result.content, [text("Block A"), text("Block B")]);
+	assert.deepEqual(
+		inlineRun.events
+			.filter((e): e is Extract<AssistantMessageEvent, { type: "text_start" | "text_delta" | "text_end" }> =>
+				e.type === "text_start" || e.type === "text_delta" || e.type === "text_end")
+			.map(e => e.type === "text_start" ? [e.type, e.contentIndex]
+				: e.type === "text_delta" ? [e.type, e.contentIndex, e.delta]
+				: [e.type, e.contentIndex, e.content]),
+		[
+			["text_start", 0], ["text_delta", 0, "Block A"], ["text_end", 0, "Block A"],
+			["text_start", 1], ["text_delta", 1, "Block B"], ["text_end", 1, "Block B"],
+		],
+	);
+
+	// 2. Interleaved blocks during GET hydration ([A, toolCall, B]) preserve existing contentIndices for A (0) and toolCall (1) and recover B at 2.
+	const getInterleaved = wire((r, n) => n === 1
+		? sse(
+			{ ...created("bg-interleaved"), event_id: "e0" },
+			start(0, output("Intro")), stop(0),
+			start(1, call("c1", "read")), stop(1),
+			{ event_type: "interaction.completed", interaction: { id: "bg-interleaved", status: "requires_action" } },
+		)
+		: r.method === "GET" ? Response.json({
+			id: "bg-interleaved", status: "requires_action",
+			steps: [input("hello"), output("Intro"), call("c1", "read", { id: "42" }), output("Outro")],
+		}) : reply());
+	const interleavedRun = await collect(stream(model, hello, { apiKey: "offline", sessionId: "r1-006-get", fetch: getInterleaved.fetch }));
+	assert.equal(interleavedRun.result.stopReason, "toolUse", interleavedRun.result.errorMessage);
+	assert.deepEqual(interleavedRun.result.content, [
+		text("Intro"),
+		{ type: "toolCall", id: "c1", name: "read", arguments: { id: "42" } },
+		text("Outro"),
+	]);
+	assert.deepEqual(interleavedRun.events.filter(e => e.type === "text_end").map(e => [e.contentIndex, e.content]), [
+		[0, "Intro"], [2, "Outro"],
+	]);
+	assert.deepEqual(interleavedRun.events.filter(e => e.type === "toolcall_end").map(e => [e.contentIndex, e.toolCall.arguments]), [
+		[1, { id: "42" }],
+	]);
+
+	// 3. Streamed combined/reformatted text that does NOT match snapshot steps [part1, part2] is never duplicated.
+	const reformatted = await collect(stream(model, hello, {
+		apiKey: "offline",
+		fetch: async () => sse(
+			start(0, output("Hello world")), stop(0),
+			completed("reformatted-id", [output("Hello "), output("world")]),
+		),
+	}));
+	assert.equal(reformatted.result.stopReason, "stop");
+	assert.deepEqual(reformatted.result.content, [text("Hello world")]);
+
+	// 4. Unmatched earlier/middle snapshot model_output steps before a later matched streamed block are never appended out of order.
+	const onlyTail = await collect(stream(model, hello, {
+		apiKey: "offline",
+		fetch: async () => sse(
+			start(1, output("Block B")), stop(1),
+			completed("only-b", [output("Block A"), output("Block B")]),
+		),
+	}));
+	assert.equal(onlyTail.result.stopReason, "stop");
+	assert.deepEqual(onlyTail.result.content, [text("Block B")]);
+
+	const skippedMiddle = await collect(stream(model, hello, {
+		apiKey: "offline",
+		fetch: async () => sse(
+			start(0, output("Block A")), stop(0),
+			start(2, output("Block C")), stop(2),
+			completed("skip-mid", [output("Block A"), output("Block B"), output("Block C")]),
+		),
+	}));
+	assert.equal(skippedMiddle.result.stopReason, "stop");
+	assert.deepEqual(skippedMiddle.result.content, [text("Block A"), text("Block C")]);
+
+	const skippedMiddleWithTrailing = await collect(stream(model, hello, {
+		apiKey: "offline",
+		fetch: async () => sse(
+			start(0, output("Block A")), stop(0),
+			start(2, output("Block C")), stop(2),
+			completed("skip-mid-trail", [output("Block A"), output("Block B"), output("Block C"), output("Block D")]),
+		),
+	}));
+	assert.equal(skippedMiddleWithTrailing.result.stopReason, "stop");
+	assert.deepEqual(skippedMiddleWithTrailing.result.content, [text("Block A"), text("Block C"), text("Block D")]);
+});

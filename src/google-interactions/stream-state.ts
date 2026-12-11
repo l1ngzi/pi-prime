@@ -7,7 +7,7 @@ import { fallbackReason, formatWireError, InteractionError, rejectsContinuation 
 import { sseFrames, StreamDropped } from "./http.ts";
 import {
 	argumentText, checkSnapshotReadiness, hasCompleteToolArgs, hasVisibleAssistantOutput,
-	isEmptyArgumentObject, planTextMatches, planThoughtMatches, planToolMatches,
+	isEmptyArgumentObject, planTextMatches, planThoughtMatches, planToolMatches, shouldReplaceToolArgs,
 	type OpenBlock, type OpenToolBlock,
 } from "./reconcile.ts";
 import {
@@ -314,7 +314,7 @@ export class InteractionStream {
 				this.events.push({ type: "text_end", content: state.block.text, ...event });
 				break;
 			case "tool":
-				if (state.initial && (!state.args.text || Boolean(state.args.finish().argumentsError))) {
+				if (shouldReplaceToolArgs(state, this.requiredToolParams)) {
 					const replaced = state.args.replace(state.initial);
 					state.block.arguments = replaced.arguments;
 					if (replaced.delta) {
@@ -342,10 +342,12 @@ export class InteractionStream {
 		const nextArgs = argumentText(step.arguments);
 		if (nextArgs !== undefined) {
 			state.initial = nextArgs;
+			state.hydrated = true;
 		} else if (isEmptyArgumentObject(step.arguments)) {
 			const streamed = state.args.text.trim();
 			if (streamed && "{}".startsWith(streamed) && Boolean(state.args.finish().argumentsError)) {
 				state.initial = "{}";
+				state.hydrated = true;
 			}
 		}
 	}
@@ -372,8 +374,16 @@ export class InteractionStream {
 		// until its final snapshot so toolcall_end always carries executable arguments.
 		const thoughtMatches = planThoughtMatches(this.blocks, steps);
 		const textMatches = planTextMatches(this.blocks, steps);
-		const toolMatches = planToolMatches(this.blocks, steps);
-		const hasAnyNonEmptyText = [...this.blocks.values()].some(state => state.kind === "text" && state.block.text.length > 0);
+		const toolMatches = planToolMatches(this.blocks, steps, this.strict, this.requiredToolParams);
+		const allNonEmptyTextMatched = [...this.blocks.values()].every(state => {
+			if (state.kind !== "text" || !state.block.text) return true;
+			const matched = textMatches.byBlock.get(state);
+			return matched !== undefined && stepText(matched.content) === state.block.text;
+		});
+		let maxMatchedTextStepIndex = -1;
+		for (const stepIndex of textMatches.byStep.keys()) {
+			maxMatchedTextStepIndex = Math.max(maxMatchedTextStepIndex, stepIndex);
+		}
 		let nextFreeIndex = Math.max(-1, ...this.blocks.keys()) + 1;
 		const allocateSlot = (preferred: number) => {
 			const slot = this.blocks.has(preferred) ? nextFreeIndex++ : preferred;
@@ -405,7 +415,7 @@ export class InteractionStream {
 					}
 					return;
 				}
-				if (!hasAnyNonEmptyText) {
+				if (allNonEmptyTextMatched && index > maxMatchedTextStepIndex) {
 					const opened = this.open(allocateSlot(index), step);
 					if (opened?.kind === "text" && opened.block.text) summary.recoveredText++;
 				}
@@ -414,7 +424,8 @@ export class InteractionStream {
 			if (step.type !== "function_call") return;
 			const state = toolMatches.byStep.get(index);
 			if (state) {
-				const hadComplete = this.hasCompleteArgs(state);
+				const resolvedName = state.block.name || step.name || "";
+				const hadComplete = hasCompleteToolArgs(state, this.strict, this.requiredToolParams, resolvedName);
 				const hadIdentity = Boolean(state.wireId && state.block.name);
 				this.hydrateCall(state, step);
 				if (!hadComplete && this.hasCompleteArgs(state)) summary.recoveredArguments++;
