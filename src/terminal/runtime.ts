@@ -1,14 +1,15 @@
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { randomInt } from "node:crypto";
 import { accessSync, constants, statSync } from "node:fs";
-import { readdir, rm, rmdir, utimes } from "node:fs/promises";
+import { open, readdir, rm, rmdir, utimes, type FileHandle } from "node:fs/promises";
 import { delimiter, dirname, isAbsolute, join, resolve } from "node:path";
 import { createInterface } from "node:readline";
 import { fileURLToPath } from "node:url";
-import { MAX_OUTPUT_BYTES, OutputBuffer } from "./output.ts";
+import { MAX_OUTPUT_BYTES, OutputBuffer, plainText } from "./output.ts";
 import { planDirectExec, type DirectExecPlan } from "./direct-exec.ts";
 import { FsRuntime } from "./fs-runtime.ts";
 import { tryExecuteFastPath } from "./fast-path.ts";
+import { classifyCommandIntent, foldTerminalOutput, MAX_FOLD_LOG_BYTES, type FoldedDisplay } from "./smart-fold.ts";
 import { artifactDirectory } from "../artifacts.ts";
 
 const WINDOWS = process.platform === "win32";
@@ -98,6 +99,7 @@ interface Session {
   pendingInputs: number;
   pendingInterrupts: number;
   lastUsed: number;
+  deliveredBytes: number;
   exitCode: number | null;
   exitDeadline?: number;
   terminationReason?: "ctrl_c";
@@ -144,6 +146,34 @@ async function withLock<T>(locks: Map<number, Promise<void>>, id: number, signal
   } finally {
     release();
     void current.then(() => { if (locks.get(id) === current) locks.delete(id); });
+  }
+}
+
+const modelDisplays = new WeakMap<TerminalOutput, FoldedDisplay>();
+
+export function getModelDisplay(output: TerminalOutput): FoldedDisplay | undefined {
+  return modelDisplays.get(output);
+}
+
+async function readBoundedLog(logPath: string, maxBytes: number): Promise<string | null> {
+  let handle: FileHandle | undefined;
+  try {
+    handle = await open(logPath, "r");
+    const st = await handle.stat();
+    if (!st.isFile() || st.size === 0 || st.size > maxBytes) return null;
+    const buf = Buffer.allocUnsafe(maxBytes + 1);
+    let total = 0;
+    while (total < buf.length) {
+      const { bytesRead } = await handle.read(buf, total, buf.length - total, total);
+      if (bytesRead === 0) break;
+      total += bytesRead;
+    }
+    if (total === 0 || total > maxBytes) return null;
+    return plainText(buf.subarray(0, total).toString("utf8"));
+  } catch {
+    return null;
+  } finally {
+    await handle?.close().catch(() => {});
   }
 }
 
@@ -302,7 +332,7 @@ export class TerminalRuntime {
         : undefined;
       await this.request({ op: "spawn", session_id: id, cmd, cwd, tty, ...(direct ? { direct } : {}) });
       const session: Session = {
-        id, cmd, tty, cwd, busy: true, pendingInputs: 0, pendingInterrupts: 0, lastUsed: performance.now(), exitCode: null,
+        id, cmd, tty, cwd, busy: true, pendingInputs: 0, pendingInterrupts: 0, lastUsed: performance.now(), deliveredBytes: 0, exitCode: null,
         logPath: join(this.outputDirectory, `${id}.log`), keepLog: false,
         decoder: new TextDecoder(), waiters: new Set(),
       };
@@ -366,9 +396,35 @@ export class TerminalRuntime {
         ...(exitCode !== undefined && session.terminationReason ? { termination_reason: session.terminationReason } : {}),
       };
     };
+    const finalize = async ({ exitCode, cancelled, outputClosed = false }: { exitCode?: number; cancelled?: boolean; outputClosed?: boolean } = {}): Promise<TerminalOutput> => {
+      let folded: FoldedDisplay | null = null;
+      const intent = !session.tty && !cancelled && output.maxBytes > 0 && logAvailable
+        ? classifyCommandIntent(session.cmd)
+        : null;
+      if (intent) {
+        let source: string | null = null;
+        if (!output.truncated) {
+          source = output.text;
+        } else if (session.deliveredBytes === 0 && !session.logTruncated && outputClosed) {
+          source = await readBoundedLog(session.logPath, MAX_FOLD_LOG_BYTES);
+          if (this.sessions.get(session.id) !== session) return this.completedResult(session.id, started);
+        }
+        if (source) {
+          folded = foldTerminalOutput(source, intent, output.maxBytes, output.originalBytes);
+          if (folded) {
+            session.keepLog = true;
+            this.retainedLogs.add(session.logPath);
+          }
+        }
+      }
+      const completed = result({ exitCode, cancelled, final: true });
+      session.deliveredBytes += output.originalBytes;
+      if (folded) modelDisplays.set(completed, folded);
+      return completed;
+    };
     while (true) {
       // Cancellation can arrive after the native TTY accepted input but before the first poll.
-      if (signal?.aborted && !session.tty) return result({ cancelled: true });
+      if (signal?.aborted && !session.tty) return await finalize({ cancelled: true });
       if (this.sessions.get(session.id) !== session) return this.completedResult(session.id, started);
       // Subscribe before polling so an output notification cannot be lost
       // between draining the native buffer and starting the wait.
@@ -400,12 +456,12 @@ export class TerminalRuntime {
         } else output.append(Buffer.from(session.decoder.decode(tail, { stream: true })));
         session.exitCode = poll.exit_code ?? session.exitCode;
         if (poll.failure) output.append(Buffer.from(`\n${poll.failure}`));
-        if (signal?.aborted) return result({ cancelled: true });
+        if (signal?.aborted) return await finalize({ cancelled: true });
         if (session.exitCode !== null) {
           session.exitDeadline ??= performance.now() + 50;
           if (poll.output_closed || performance.now() >= session.exitDeadline) {
             output.append(Buffer.from(session.decoder.decode()));
-            const completed = result({ exitCode: session.exitCode });
+            const completed = await finalize({ exitCode: session.exitCode, outputClosed: poll.output_closed });
             await this.close(session.id);
             return completed;
           }
@@ -426,7 +482,7 @@ export class TerminalRuntime {
             update(result({ final: false }));
           }
         }
-        if (now >= deadline || now >= (quietDeadline ?? Infinity) || session.pendingInterrupts > 0 || (polling && session.pendingInputs > 0) || signal?.aborted) return result({ cancelled: signal?.aborted });
+        if (now >= deadline || now >= (quietDeadline ?? Infinity) || session.pendingInterrupts > 0 || (polling && session.pendingInputs > 0) || signal?.aborted) return await finalize({ cancelled: signal?.aborted });
         // Re-arm when the poll introduces an earlier exit, quiet or update deadline.
         if (waitUntil > Math.min(session.exitDeadline ?? Infinity, quietDeadline ?? Infinity, nextUpdateDeadline())) continue;
         await wait.promise;

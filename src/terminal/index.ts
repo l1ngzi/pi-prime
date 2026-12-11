@@ -21,7 +21,7 @@ import {
 } from "./fs-runtime.ts";
 import { terminalOutputSchema } from "./output.ts";
 import { execRenderers, writeRenderers } from "./render.ts";
-import { MAX_WAIT_MS, resolveBinaryPath, shellPath, TerminalRuntime, type TerminalOutput } from "./runtime.ts";
+import { getModelDisplay, MAX_WAIT_MS, resolveBinaryPath, shellPath, TerminalRuntime, type TerminalOutput } from "./runtime.ts";
 
 const waitTime = (usage: string) => Type.Optional(Type.Integer({
   minimum: 0,
@@ -74,11 +74,14 @@ function result(output: TerminalOutput) {
     : output.termination_reason === "ctrl_c" ? `Terminated (Ctrl+C) · exit ${output.exit_code}` : `Exit ${output.exit_code}`;
   if (output.interrupt_sent && !output.termination_reason) status += " · Ctrl+C sent";
   if (output.stdin_pending_bytes) status += ` · ${output.stdin_pending_bytes} stdin bytes pending`;
+  const display = getModelDisplay(output);
   const text = [
     status,
-    output.truncated ? `Output truncated (~${output.original_token_count} tokens).` : "",
+    display
+      ? `${display.summary}${display.truncated ? " (output truncated)." : "."}`
+      : output.truncated ? `Output truncated (~${output.original_token_count} tokens).` : "",
     output.full_output_path ? `${output.log_truncated ? "Partial log" : "Full output"}: ${output.full_output_path}` : "",
-    output.output,
+    display ? display.text : output.output,
   ].filter(Boolean).join("\n");
   return {
     content: [{ type: "text" as const, text }],
