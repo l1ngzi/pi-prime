@@ -40,6 +40,10 @@ pub fn service_status() -> Value {
         "version":null,"binary_version":env!("CARGO_PKG_VERSION"),"elevated":false,"pipe":PIPE_NAME})
 }
 
+pub(in crate::fs) fn default_true() -> bool {
+    true
+}
+
 fn check_cancel(cancel: &AtomicBool) -> Result<()> {
     ensure!(!cancel.load(Ordering::Relaxed), "Operation aborted");
     Ok(())

@@ -897,8 +897,7 @@ fn warm_only_returns_immediately_on_cold_triggers_background_warm_and_hits_hot_c
     let dev = device.clone();
     let cold = m
         .query_volume_with(
-            b'Q',
-            42,
+            (b'Q', 42),
             policy,
             &RUN,
             None,
@@ -918,8 +917,7 @@ fn warm_only_returns_immediately_on_cold_triggers_background_warm_and_hits_hot_c
         let dev = device.clone();
         if let Some(entries) = m
             .query_volume_with(
-                b'Q',
-                42,
+                (b'Q', 42),
                 policy,
                 &RUN,
                 None,
@@ -948,8 +946,7 @@ fn warm_only_returns_immediately_on_cold_triggers_background_warm_and_hits_hot_c
     let dev = device.clone();
     let refreshed = m
         .query_volume_with(
-            b'Q',
-            42,
+            (b'Q', 42),
             policy,
             &RUN,
             None,
@@ -1192,8 +1189,7 @@ fn warm_only_cold_without_trigger_preserves_four_volume_lru() {
     let dev = device.clone();
     let miss = m
         .query_volume_with(
-            b'E',
-            42,
+            (b'E', 42),
             QueryPolicy {
                 warm_only: true,
                 trigger_warm: false,

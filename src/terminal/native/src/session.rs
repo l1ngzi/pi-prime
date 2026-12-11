@@ -2,7 +2,7 @@
 use crate::unix;
 use crate::{
     MAX_ERROR_CHARS, MAX_LOG_BYTES, SCRIPT_THRESHOLD, ScriptFile, bounded, direct, emit, output,
-    shell_args, utf8_floor_boundary, wake,
+    shell_args, wake,
 };
 #[cfg(windows)]
 use crate::{extended_windows_path, resolve_windows_cwd, win, windows_input};
@@ -10,12 +10,15 @@ use anyhow::{Context, Result, bail};
 use base64::{Engine, engine::general_purpose::STANDARD};
 #[cfg(windows)]
 use portable_pty::PtySystem;
-use portable_pty::{CommandBuilder, MasterPty, PtySize};
+use portable_pty::{CommandBuilder, MasterPty, PtyPair, PtySize};
 #[cfg(windows)]
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+#[cfg(windows)]
 use std::collections::HashMap;
+use std::ffi::OsString;
 use std::fs::File;
+#[cfg(windows)]
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -29,11 +32,7 @@ pub(super) struct State {
     pub(super) pending: output::Output,
     pub(super) pending_stdin_bytes: usize,
     pub(super) script: ScriptFile,
-    pub(super) log: Option<File>,
-    pub(super) log_bytes: usize,
-    pub(super) log_tail: Vec<u8>,
-    pub(super) log_truncated: bool,
-    pub(super) log_closed: bool,
+    pub(super) log: output::BoundedUtf8Log<File>,
     pub(super) exit_code: Option<i32>,
     pub(super) failure: Option<String>,
     pub(super) readers: usize,
@@ -41,82 +40,14 @@ pub(super) struct State {
 
 impl State {
     pub(super) fn write_log_chunk(&mut self, bytes: &[u8]) {
-        if bytes.is_empty() || self.log_closed || self.log.is_none() {
-            return;
-        }
-        if self.log_truncated || self.log_bytes >= MAX_LOG_BYTES {
-            self.log_truncated = true;
-            return;
-        }
-        let remaining = MAX_LOG_BYTES - self.log_bytes;
-        // Fast path: well below the 16 MiB cap with no buffered UTF-8 tail.
-        if self.log_tail.is_empty() && bytes.len() + 4 <= remaining {
-            if let Some(log) = &mut self.log {
-                if let Err(error) = log.write_all(bytes) {
-                    self.failure = Some(format!("Output log: {error}"));
-                    self.log_truncated = true;
-                    self.log_bytes = MAX_LOG_BYTES;
-                } else {
-                    self.log_bytes += bytes.len();
-                }
-            }
-            return;
-        }
-        // Near or crossing the 16 MiB boundary: preserve UTF-8 codepoint boundaries across chunks.
-        let mut combined = std::mem::take(&mut self.log_tail);
-        combined.extend_from_slice(bytes);
-        if combined.len() <= remaining {
-            let complete = utf8_floor_boundary(&combined, combined.len());
-            if complete > 0
-                && let Some(log) = &mut self.log
-            {
-                if let Err(error) = log.write_all(&combined[..complete]) {
-                    self.failure = Some(format!("Output log: {error}"));
-                    self.log_truncated = true;
-                    self.log_bytes = MAX_LOG_BYTES;
-                    return;
-                }
-                self.log_bytes += complete;
-            }
-            self.log_tail.extend_from_slice(&combined[complete..]);
-        } else {
-            let cut = utf8_floor_boundary(&combined, remaining);
-            if cut > 0
-                && let Some(log) = &mut self.log
-                && let Err(error) = log.write_all(&combined[..cut])
-            {
-                self.failure = Some(format!("Output log: {error}"));
-            }
-            self.log_bytes = MAX_LOG_BYTES;
-            self.log_truncated = true;
+        if let Err(error) = self.log.write_chunk(bytes) {
+            self.failure = Some(format!("Output log: {error}"));
         }
     }
 
     pub(super) fn finish_log(&mut self) {
-        if self.log_closed {
-            return;
-        }
-        self.log_closed = true;
-        if self.log_tail.is_empty() || self.log_truncated {
-            self.log_tail.clear();
-            return;
-        }
-        let tail = std::mem::take(&mut self.log_tail);
-        let available = MAX_LOG_BYTES.saturating_sub(self.log_bytes);
-        let take = tail.len().min(available);
-        if take > 0
-            && let Some(log) = &mut self.log
-        {
-            if let Err(error) = log.write_all(&tail[..take]) {
-                self.failure = Some(format!("Output log: {error}"));
-                self.log_truncated = true;
-                self.log_bytes = MAX_LOG_BYTES;
-                return;
-            }
-            self.log_bytes += take;
-        }
-        if take < tail.len() {
-            self.log_truncated = true;
+        if let Err(error) = self.log.finish() {
+            self.failure = Some(format!("Output log: {error}"));
         }
     }
 
@@ -200,11 +131,13 @@ pub(super) struct Tty {
     pub(super) group: Arc<unix::ProcessGroup>,
 }
 
+#[cfg(windows)]
+type PipeGroup = win::JobObject;
+#[cfg(unix)]
+type PipeGroup = unix::ProcessGroup;
+
 pub(super) enum Backend {
-    #[cfg(windows)]
-    Pipe(Arc<win::JobObject>),
-    #[cfg(unix)]
-    Pipe(Arc<unix::ProcessGroup>),
+    Pipe(Arc<PipeGroup>),
     Tty(Tty),
 }
 
@@ -256,8 +189,8 @@ impl Session {
             "exit_code": state.exit_code,
             "failure": state.failure.as_deref().map(|err| bounded(err, MAX_ERROR_CHARS)),
             "output_closed": state.readers == 0,
-            "log_available": state.log.is_some(),
-            "log_truncated": state.log_truncated,
+            "log_available": state.log.has_writer(),
+            "log_truncated": state.log.truncated(),
         })
     }
 
@@ -359,10 +292,9 @@ pub(super) struct Utf8DirectSpec {
     pub(super) normalize_exit_code: bool,
 }
 
-#[cfg(windows)]
-pub(super) fn finish_pipe_session(
+fn finish_pipe_session(
     mut child: tokio::process::Child,
-    job: Arc<win::JobObject>,
+    job: Arc<PipeGroup>,
     id: u64,
     discard_stderr: bool,
     normalize_exit_code: bool,
@@ -372,7 +304,7 @@ pub(super) fn finish_pipe_session(
     let state = Arc::new(Mutex::new(State {
         script,
         pending: output::Output::new(true),
-        log: log.take(),
+        log: output::BoundedUtf8Log::new(log.take(), MAX_LOG_BYTES),
         readers: if discard_stderr { 1 } else { 2 },
         ..State::default()
     }));
@@ -388,7 +320,10 @@ pub(super) fn finish_pipe_session(
         let result = async {
             let status = child.wait().await?;
             wait_job.preserve_descendants()?;
+            #[cfg(windows)]
             let mut code = status.code().unwrap_or(-1);
+            #[cfg(unix)]
+            let mut code = unix::exit_code(status);
             if normalize_exit_code && code != 0 {
                 code = 1;
             }
@@ -421,59 +356,147 @@ pub(super) fn spawn_pipe_session(
             Stdio::piped()
         });
     #[cfg(windows)]
-    {
+    let (child, job) = {
         let job = Arc::new(win::JobObject::create()?);
         // Unlike post-spawn assignment, suspended launch cannot miss a child
         // created immediately by the target. Failure is explicit, never uncontained.
         let child = job.spawn_contained(&mut command)?;
-        finish_pipe_session(
-            child,
-            job,
-            id,
-            discard_stderr,
-            normalize_exit_code,
-            script,
-            log,
-        )
+        (child, job)
+    };
+    #[cfg(unix)]
+    let (child, job) = {
+        let (child, job) = unix::ProcessGroup::spawn_contained(&mut command)?;
+        (child, Arc::new(job))
+    };
+    finish_pipe_session(
+        child,
+        job,
+        id,
+        discard_stderr,
+        normalize_exit_code,
+        script,
+        log,
+    )
+}
+
+fn is_direct_env_allowed(k: &str, v: Option<&str>) -> bool {
+    if k.is_empty() || k.contains('=') || k.contains('\0') {
+        return false;
+    }
+    if v.is_some_and(|s| s.contains('\0')) {
+        return false;
+    }
+    #[cfg(windows)]
+    {
+        let low = k.to_ascii_lowercase();
+        if matches!(
+            low.as_str(),
+            "path"
+                | "pathext"
+                | "systemroot"
+                | "comspec"
+                | "windir"
+                | "home"
+                | "userprofile"
+                | "psmodulepath"
+                | "tmp"
+                | "temp"
+                | "appdata"
+                | "localappdata"
+        ) || low.starts_with("pi_prime_")
+        {
+            return false;
+        }
     }
     #[cfg(unix)]
+    if matches!(
+        k,
+        "UID"
+            | "EUID"
+            | "PPID"
+            | "GROUPS"
+            | "OPTIND"
+            | "OPTARG"
+            | "RANDOM"
+            | "SRANDOM"
+            | "SECONDS"
+            | "LINENO"
+            | "EPOCHSECONDS"
+            | "EPOCHREALTIME"
+            | "DIRSTACK"
+            | "FUNCNAME"
+            | "PIPESTATUS"
+            | "HISTCMD"
+            | "HISTFILESIZE"
+            | "HISTSIZE"
+            | "HISTCONTROL"
+            | "HISTIGNORE"
+            | "HISTTIMEFORMAT"
+            | "MAILCHECK"
+            | "TMOUT"
+            | "LINES"
+            | "COLUMNS"
+            | "COMPREPLY"
+            | "MAPFILE"
+            | "COPROC"
+            | "BASHPID"
+            | "BASHOPTS"
+            | "SHELLOPTS"
+            | "BASH_VERSINFO"
+            | "PATH"
+            | "BASH_ENV"
+            | "CDPATH"
+            | "EXECIGNORE"
+            | "IFS"
+            | "ENV"
+            | "HOME"
+            | "PWD"
+            | "OLDPWD"
+            | "SHLVL"
+            | "GLOBIGNORE"
+            | "FIGNORE"
+            | "HISTFILE"
+            | "TMPDIR"
+            | "POSIXLY_CORRECT"
+            | "PROMPT_COMMAND"
+            | "HOSTFILE"
+            | "INPUTRC"
+            | "TIMEFORMAT"
+            | "IGNOREEOF"
+            | "FUNCNEST"
+            | "CHILD_MAX"
+            | "_"
+    ) || k.starts_with("BASH_")
+        || k.starts_with("COMP_")
+        || k.starts_with("READLINE_")
+        || k.starts_with("LD_")
+        || k.starts_with("DYLD_")
+        || k.starts_with("PI_PRIME_")
     {
-        let (mut child, job) = unix::ProcessGroup::spawn_contained(&mut command)?;
-        let job = Arc::new(job);
-        let state = Arc::new(Mutex::new(State {
-            script,
-            pending: output::Output::new(true),
-            log: log.take(),
-            readers: if discard_stderr { 1 } else { 2 },
-            ..State::default()
-        }));
-        let stdout = child.stdout.take().context("missing stdout")?;
-        let mut readers = vec![read_pipe(stdout, Arc::clone(&state), id)];
-        if !discard_stderr {
-            let stderr = child.stderr.take().context("missing stderr")?;
-            readers.push(read_pipe(stderr, Arc::clone(&state), id));
-        }
-        let wait_state = Arc::clone(&state);
-        let wait_job = Arc::clone(&job);
-        tokio::spawn(async move {
-            let result = async {
-                let status = child.wait().await?;
-                wait_job.preserve_descendants()?;
-                let mut code = unix::exit_code(status);
-                if normalize_exit_code && code != 0 {
-                    code = 1;
-                }
-                Ok(code)
-            }
-            .await;
-            State::exited(&wait_state, id, result);
-        });
-        Ok(Session {
-            state,
-            backend: Backend::Pipe(job),
-            readers,
-        })
+        return false;
     }
+    true
+}
+
+fn is_valid_direct_spec(spec: &direct::DirectExec) -> bool {
+    !spec.program.is_empty()
+        && !spec.program.contains('\0')
+        && !spec.args.iter().any(|a| a.contains('\0'))
+        && !has_parent_dir(&spec.cwd)
+        && !spec.locations.iter().any(|p| has_parent_dir(p))
+        && !spec.oldpwd.as_deref().is_some_and(has_parent_dir)
+        && spec
+            .env
+            .iter()
+            .all(|(k, v)| is_direct_env_allowed(k, v.as_deref()))
+}
+
+fn apply_noninteractive_env(command: &mut tokio::process::Command) {
+    command
+        .env("TERM", "dumb")
+        .env("NO_COLOR", "1")
+        .env("PAGER", "cat")
+        .env("GIT_PAGER", "cat");
 }
 
 pub(super) fn try_spawn_direct(
@@ -486,111 +509,8 @@ pub(super) fn try_spawn_direct(
 ) -> Result<Option<Session>> {
     #[cfg(not(windows))]
     let _ = (shell, cmd, orig_cwd);
-    if spec.program.is_empty()
-        || spec.program.contains('\0')
-        || spec.args.iter().any(|a| a.contains('\0'))
-        || has_parent_dir(&spec.cwd)
-        || spec.locations.iter().any(|p| has_parent_dir(p))
-        || spec.oldpwd.as_deref().is_some_and(has_parent_dir)
-    {
+    if !is_valid_direct_spec(spec) {
         return Ok(None);
-    }
-    for (k, v) in &spec.env {
-        if k.is_empty() || k.contains('=') || k.contains('\0') {
-            return Ok(None);
-        }
-        if v.as_deref().is_some_and(|s| s.contains('\0')) {
-            return Ok(None);
-        }
-        #[cfg(windows)]
-        {
-            let low = k.to_ascii_lowercase();
-            if matches!(
-                low.as_str(),
-                "path"
-                    | "pathext"
-                    | "systemroot"
-                    | "comspec"
-                    | "windir"
-                    | "home"
-                    | "userprofile"
-                    | "psmodulepath"
-                    | "tmp"
-                    | "temp"
-                    | "appdata"
-                    | "localappdata"
-            ) || low.starts_with("pi_prime_")
-            {
-                return Ok(None);
-            }
-        }
-        #[cfg(unix)]
-        if matches!(
-            k.as_str(),
-            "UID"
-                | "EUID"
-                | "PPID"
-                | "GROUPS"
-                | "OPTIND"
-                | "OPTARG"
-                | "RANDOM"
-                | "SRANDOM"
-                | "SECONDS"
-                | "LINENO"
-                | "EPOCHSECONDS"
-                | "EPOCHREALTIME"
-                | "DIRSTACK"
-                | "FUNCNAME"
-                | "PIPESTATUS"
-                | "HISTCMD"
-                | "HISTFILESIZE"
-                | "HISTSIZE"
-                | "HISTCONTROL"
-                | "HISTIGNORE"
-                | "HISTTIMEFORMAT"
-                | "MAILCHECK"
-                | "TMOUT"
-                | "LINES"
-                | "COLUMNS"
-                | "COMPREPLY"
-                | "MAPFILE"
-                | "COPROC"
-                | "BASHPID"
-                | "BASHOPTS"
-                | "SHELLOPTS"
-                | "BASH_VERSINFO"
-                | "PATH"
-                | "BASH_ENV"
-                | "CDPATH"
-                | "EXECIGNORE"
-                | "IFS"
-                | "ENV"
-                | "HOME"
-                | "PWD"
-                | "OLDPWD"
-                | "SHLVL"
-                | "GLOBIGNORE"
-                | "FIGNORE"
-                | "HISTFILE"
-                | "TMPDIR"
-                | "POSIXLY_CORRECT"
-                | "PROMPT_COMMAND"
-                | "HOSTFILE"
-                | "INPUTRC"
-                | "TIMEFORMAT"
-                | "IGNOREEOF"
-                | "FUNCNEST"
-                | "CHILD_MAX"
-                | "_"
-        ) || k.starts_with("BASH_")
-            || k.starts_with("COMP_")
-            || k.starts_with("READLINE_")
-            || k.starts_with("LD_")
-            || k.starts_with("DYLD_")
-            || k.starts_with("PI_PRIME_")
-        {
-            return Ok(None);
-        }
     }
 
     // Run directory and PATH metadata resolution off the bridge loop with a tight wall-clock cap
@@ -658,11 +578,8 @@ pub(super) fn try_spawn_direct(
             .arg("--utf8-direct-exec")
             .arg(&meta_json)
             .args(&spec.args)
-            .current_dir(orig_cwd)
-            .env("TERM", "dumb")
-            .env("NO_COLOR", "1")
-            .env("PAGER", "cat")
-            .env("GIT_PAGER", "cat");
+            .current_dir(orig_cwd);
+        apply_noninteractive_env(&mut command);
         return spawn_pipe_session(command, id, false, false, ScriptFile::default(), log).map(Some);
     }
 
@@ -677,12 +594,8 @@ pub(super) fn try_spawn_direct(
         }
     }
 
-    command
-        .current_dir(&direct_cwd)
-        .env("TERM", "dumb")
-        .env("NO_COLOR", "1")
-        .env("PAGER", "cat")
-        .env("GIT_PAGER", "cat");
+    command.current_dir(&direct_cwd);
+    apply_noninteractive_env(&mut command);
     for (k, v) in &spec.env {
         match v {
             Some(val) => {
@@ -716,6 +629,220 @@ pub(super) fn try_spawn_direct(
     }
 }
 
+fn validate_spawn_cwd(cwd: &Path) -> Result<PathBuf> {
+    #[cfg(windows)]
+    {
+        resolve_windows_cwd(cwd)
+    }
+    #[cfg(not(windows))]
+    {
+        anyhow::ensure!(
+            cwd.is_dir(),
+            "workdir is not a directory: {}",
+            cwd.display()
+        );
+        Ok(cwd.to_path_buf())
+    }
+}
+
+fn spawn_pty_child(
+    shell: &Path,
+    args: &[OsString],
+    spawn_cwd: &Path,
+) -> Result<(PtyPair, Box<dyn portable_pty::Child + Send + Sync>)> {
+    #[cfg(windows)]
+    anyhow::ensure!(win::conpty_supported(), "Windows ConPTY is unavailable");
+    let size = PtySize {
+        rows: 30,
+        cols: 120,
+        pixel_width: 0,
+        pixel_height: 0,
+    };
+    #[cfg(windows)]
+    let pair = win::ConPtySystem::default().openpty(size)?;
+    #[cfg(unix)]
+    let pair = portable_pty::native_pty_system().openpty(size)?;
+    let mut command = CommandBuilder::new(
+        #[cfg(windows)]
+        std::env::current_exe().context("missing current executable path")?,
+        #[cfg(unix)]
+        shell,
+    );
+    #[cfg(windows)]
+    {
+        command.arg("--conpty-utf8-exec");
+        command.arg(shell);
+    }
+    #[cfg(unix)]
+    command.env_remove("BASH_ENV");
+    command.args(args);
+    command.cwd(spawn_cwd);
+    command.env("TERM", "dumb");
+    command.env("NO_COLOR", "1");
+    command.env("PAGER", "cat");
+    command.env("GIT_PAGER", "cat");
+    let child = pair.slave.spawn_command(command)?;
+    Ok((pair, child))
+}
+
+fn start_tty_io(
+    master: &dyn MasterPty,
+    mut stdin: StdinWriter,
+    state: &Arc<Mutex<State>>,
+    id: u64,
+) -> Result<(JoinHandle<()>, JoinHandle<()>)> {
+    #[cfg(windows)]
+    {
+        let mut reader = master.try_clone_reader()?;
+        let mut writer = master.take_writer()?;
+        let writer_task = tokio::task::spawn_blocking(move || {
+            let mut normalizer = windows_input::WindowsTtyInputNormalizer::default();
+            while let Some(bytes) = stdin.rx.blocking_recv() {
+                for chunk in bytes.chunks(1024) {
+                    if writer.write_all(&normalizer.normalize(chunk)).is_err()
+                        || writer.flush().is_err()
+                    {
+                        return;
+                    }
+                    stdin.written(chunk.len());
+                }
+            }
+        });
+        let reader_state = Arc::clone(state);
+        let reader_task = tokio::task::spawn_blocking(move || {
+            let mut buffer = [0u8; 8192];
+            loop {
+                match reader.read(&mut buffer) {
+                    Ok(0) => break,
+                    Ok(count) => State::push(&reader_state, id, &buffer[..count]),
+                    Err(_) => break,
+                }
+            }
+            State::reader_closed(&reader_state, id);
+        });
+        Ok((reader_task, writer_task))
+    }
+    #[cfg(unix)]
+    {
+        use std::os::fd::BorrowedFd;
+        use tokio::io::AsyncWriteExt;
+        use tokio::process::{ChildStdin, ChildStdout};
+        // Both duplicates share O_NONBLOCK. Let Tokio drive both directions so
+        // close can cancel them even while a descendant holds the slave open.
+        let raw = master.as_raw_fd().context("missing PTY master fd")?;
+        let fd = unsafe { BorrowedFd::borrow_raw(raw) }; // pair.master owns it
+        let reader = ChildStdout::from_std(fd.try_clone_to_owned()?.into())?;
+        let mut writer = ChildStdin::from_std(fd.try_clone_to_owned()?.into())?;
+        let writer_task = tokio::spawn(async move {
+            while let Some(bytes) = stdin.rx.recv().await {
+                for chunk in bytes.chunks(4096) {
+                    if writer.write_all(chunk).await.is_err() {
+                        return;
+                    }
+                    stdin.written(chunk.len());
+                }
+            }
+        });
+        Ok((read_pipe(reader, Arc::clone(state), id), writer_task))
+    }
+}
+
+fn spawn_tty_session(
+    shell: &Path,
+    args: &[OsString],
+    spawn_cwd: &Path,
+    id: u64,
+    script: ScriptFile,
+    log: &mut Option<File>,
+) -> Result<Session> {
+    let state = Arc::new(Mutex::new(State {
+        script,
+        pending: output::Output::new(false),
+        log: output::BoundedUtf8Log::new(log.take(), MAX_LOG_BYTES),
+        readers: 1,
+        ..State::default()
+    }));
+    let (pair, mut child) = spawn_pty_child(shell, args, spawn_cwd)?;
+    #[cfg(windows)]
+    let job = {
+        let child_ref: &dyn portable_pty::Child = child.as_ref();
+        let conpty = child_ref
+            .downcast_ref::<win::WinChild>()
+            .context("unexpected ConPTY child")?;
+        Arc::clone(&conpty.job)
+    };
+    #[cfg(unix)]
+    let group = Arc::new(unix::ProcessGroup::new(
+        child.process_id().context("missing PTY child pid")?,
+    )?);
+    let (writer_tx, rx) = mpsc::channel(128);
+    let stdin = StdinWriter {
+        rx,
+        state: Arc::clone(&state),
+        id,
+    };
+    let (reader, writer_task) = start_tty_io(pair.master.as_ref(), stdin, &state, id)?;
+    drop(pair.slave);
+    let wait_state = Arc::clone(&state);
+    #[cfg(unix)]
+    let wait_group = Arc::clone(&group);
+    tokio::task::spawn_blocking(move || {
+        #[cfg(windows)]
+        let result = child
+            .wait()
+            .map(|status| status.exit_code() as i32)
+            .map_err(Into::into);
+        #[cfg(unix)]
+        let result = (|| -> Result<i32> {
+            let code = unix::wait_tty(child.as_mut())?;
+            wait_group.preserve_descendants()?;
+            Ok(code)
+        })();
+        State::exited(&wait_state, id, result);
+    });
+    Ok(Session {
+        state,
+        backend: Backend::Tty(Tty {
+            _master: pair.master,
+            writer: writer_tx,
+            #[cfg(windows)]
+            job,
+            #[cfg(unix)]
+            group,
+        }),
+        readers: vec![reader, writer_task],
+    })
+}
+
+fn spawn_shell_pipe_session(
+    shell: &Path,
+    args: &[OsString],
+    spawn_cwd: &Path,
+    id: u64,
+    script: ScriptFile,
+    log: &mut Option<File>,
+) -> Result<Session> {
+    #[cfg(windows)]
+    let mut command = if direct::windows_oem_is_utf8() {
+        tokio::process::Command::new(shell)
+    } else {
+        let mut command = tokio::process::Command::new(
+            std::env::current_exe().context("missing current executable path")?,
+        );
+        command.arg("--conpty-utf8-exec").arg(shell);
+        command
+    };
+    #[cfg(unix)]
+    let mut command = {
+        let mut command = tokio::process::Command::new(shell);
+        command.env_remove("BASH_ENV");
+        command
+    };
+    command.args(args).current_dir(spawn_cwd);
+    apply_noninteractive_env(&mut command);
+    spawn_pipe_session(command, id, false, false, script, log)
+}
+
 pub(super) fn spawn(
     shell: &Path,
     log_dir: &Path,
@@ -725,17 +852,7 @@ pub(super) fn spawn(
     tty: bool,
     direct: Option<&direct::DirectExec>,
 ) -> Result<Session> {
-    #[cfg(windows)]
-    let spawn_cwd = resolve_windows_cwd(cwd)?;
-    #[cfg(not(windows))]
-    let spawn_cwd = {
-        anyhow::ensure!(
-            cwd.is_dir(),
-            "workdir is not a directory: {}",
-            cwd.display()
-        );
-        cwd.to_path_buf()
-    };
+    let spawn_cwd = validate_spawn_cwd(cwd)?;
     let mut log = Some(File::create(log_dir.join(format!("{id}.log")))?);
     if !tty
         && cmd.len() <= SCRIPT_THRESHOLD
@@ -746,171 +863,8 @@ pub(super) fn spawn(
     }
     let (args, script) = shell_args(log_dir, id, cmd, tty)?;
     if tty {
-        let state = Arc::new(Mutex::new(State {
-            script,
-            pending: output::Output::new(false),
-            log: log.take(),
-            readers: 1,
-            ..State::default()
-        }));
-        #[cfg(windows)]
-        anyhow::ensure!(win::conpty_supported(), "Windows ConPTY is unavailable");
-        let size = PtySize {
-            rows: 30,
-            cols: 120,
-            pixel_width: 0,
-            pixel_height: 0,
-        };
-        #[cfg(windows)]
-        let pair = win::ConPtySystem::default().openpty(size)?;
-        #[cfg(unix)]
-        let pair = portable_pty::native_pty_system().openpty(size)?;
-        let mut command = CommandBuilder::new(
-            #[cfg(windows)]
-            std::env::current_exe().context("missing current executable path")?,
-            #[cfg(unix)]
-            shell,
-        );
-        #[cfg(windows)]
-        {
-            command.arg("--conpty-utf8-exec");
-            command.arg(shell);
-        }
-        #[cfg(unix)]
-        command.env_remove("BASH_ENV");
-        command.args(&args);
-        command.cwd(&spawn_cwd);
-        command.env("TERM", "dumb");
-        command.env("NO_COLOR", "1");
-        command.env("PAGER", "cat");
-        command.env("GIT_PAGER", "cat");
-        let mut child = pair.slave.spawn_command(command)?;
-        #[cfg(windows)]
-        let job = {
-            let child: &dyn portable_pty::Child = child.as_ref();
-            let conpty = child
-                .downcast_ref::<win::WinChild>()
-                .context("unexpected ConPTY child")?;
-            Arc::clone(&conpty.job)
-        };
-        #[cfg(unix)]
-        let group = Arc::new(unix::ProcessGroup::new(
-            child.process_id().context("missing PTY child pid")?,
-        )?);
-        let (writer_tx, rx) = mpsc::channel(128);
-        let mut stdin = StdinWriter {
-            rx,
-            state: Arc::clone(&state),
-            id,
-        };
-        #[cfg(windows)]
-        let (reader, writer_task) = {
-            let mut reader = pair.master.try_clone_reader()?;
-            let mut writer = pair.master.take_writer()?;
-            let writer_task = tokio::task::spawn_blocking(move || {
-                let mut normalizer = windows_input::WindowsTtyInputNormalizer::default();
-                while let Some(bytes) = stdin.rx.blocking_recv() {
-                    for chunk in bytes.chunks(1024) {
-                        if writer.write_all(&normalizer.normalize(chunk)).is_err()
-                            || writer.flush().is_err()
-                        {
-                            return;
-                        }
-                        stdin.written(chunk.len());
-                    }
-                }
-            });
-            let reader_state = Arc::clone(&state);
-            let reader = tokio::task::spawn_blocking(move || {
-                let mut buffer = [0u8; 8192];
-                loop {
-                    match reader.read(&mut buffer) {
-                        Ok(0) => break,
-                        Ok(count) => State::push(&reader_state, id, &buffer[..count]),
-                        Err(_) => break,
-                    }
-                }
-                State::reader_closed(&reader_state, id);
-            });
-            (reader, writer_task)
-        };
-        #[cfg(unix)]
-        let (reader, writer_task) = {
-            use std::os::fd::BorrowedFd;
-            use tokio::io::AsyncWriteExt;
-            use tokio::process::{ChildStdin, ChildStdout};
-            // Both duplicates share O_NONBLOCK. Let Tokio drive both directions so
-            // close can cancel them even while a descendant holds the slave open.
-            let raw = pair.master.as_raw_fd().context("missing PTY master fd")?;
-            let fd = unsafe { BorrowedFd::borrow_raw(raw) }; // pair.master owns it
-            let reader = ChildStdout::from_std(fd.try_clone_to_owned()?.into())?;
-            let mut writer = ChildStdin::from_std(fd.try_clone_to_owned()?.into())?;
-            let writer_task = tokio::spawn(async move {
-                while let Some(bytes) = stdin.rx.recv().await {
-                    for chunk in bytes.chunks(4096) {
-                        if writer.write_all(chunk).await.is_err() {
-                            return;
-                        }
-                        stdin.written(chunk.len());
-                    }
-                }
-            });
-            (read_pipe(reader, Arc::clone(&state), id), writer_task)
-        };
-        drop(pair.slave);
-        let wait_state = Arc::clone(&state);
-        #[cfg(unix)]
-        let wait_group = Arc::clone(&group);
-        tokio::task::spawn_blocking(move || {
-            #[cfg(windows)]
-            let result = child
-                .wait()
-                .map(|status| status.exit_code() as i32)
-                .map_err(Into::into);
-            #[cfg(unix)]
-            let result = (|| -> Result<i32> {
-                let code = unix::wait_tty(child.as_mut())?;
-                wait_group.preserve_descendants()?;
-                Ok(code)
-            })();
-            State::exited(&wait_state, id, result);
-        });
-        Ok(Session {
-            state,
-            backend: Backend::Tty(Tty {
-                _master: pair.master,
-                writer: writer_tx,
-                #[cfg(windows)]
-                job,
-                #[cfg(unix)]
-                group,
-            }),
-            readers: vec![reader, writer_task],
-        })
+        spawn_tty_session(shell, &args, &spawn_cwd, id, script, &mut log)
     } else {
-        #[cfg(windows)]
-        let mut command = if direct::windows_oem_is_utf8() {
-            tokio::process::Command::new(shell)
-        } else {
-            let mut command = tokio::process::Command::new(
-                std::env::current_exe().context("missing current executable path")?,
-            );
-            command.arg("--conpty-utf8-exec").arg(shell);
-            command
-        };
-        #[cfg(unix)]
-        let mut command = {
-            let mut command = tokio::process::Command::new(shell);
-            command.env_remove("BASH_ENV");
-            command
-        };
-        command
-            .args(&args)
-            .current_dir(&spawn_cwd)
-            .env("TERM", "dumb")
-            .env("NO_COLOR", "1")
-            .env("PAGER", "cat")
-            .env("GIT_PAGER", "cat");
-        spawn_pipe_session(command, id, false, false, script, &mut log)
+        spawn_shell_pipe_session(shell, &args, &spawn_cwd, id, script, &mut log)
     }
 }

@@ -3,9 +3,8 @@ use super::super::ntfs_mft::{self};
 use super::*;
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use serde_json::{Value, json};
-use std::ffi::{OsStr, OsString};
+use std::ffi::OsStr;
 use std::io;
-use std::os::windows::ffi::OsStringExt;
 use std::os::windows::io::{AsRawHandle, OwnedHandle};
 use std::path::{Path, PathBuf};
 use std::ptr::{null, null_mut};
@@ -23,26 +22,25 @@ use super::lifecycle::{quoted, valid_target};
 use super::win_api::*;
 
 pub(super) struct Sc(pub(super) SC_HANDLE);
+
+#[derive(Clone)]
+struct ParsedServiceArgs {
+    path: PathBuf,
+    sid: Option<String>,
+    strict_acl: bool,
+}
+
+type CachedParsedArgs = Option<(Vec<u16>, Option<ParsedServiceArgs>)>;
+
 pub(super) struct ServiceConfig {
     pub(super) command: Vec<u16>,
     pub(super) account: Vec<u16>,
     pub(super) kind: u32,
     pub(super) start: u32,
     pub(super) error_control: u32,
+    parsed_cache: Mutex<CachedParsedArgs>,
 }
-// The caller owns the Win32 buffer containing this terminated string.
-pub(super) unsafe fn from_wide_z(p: *const u16) -> OsString {
-    if p.is_null() {
-        return OsString::new();
-    }
-    let mut len = 0;
-    unsafe {
-        while *p.add(len) != 0 {
-            len += 1;
-        }
-        OsString::from_wide(std::slice::from_raw_parts(p, len))
-    }
-}
+
 impl ServiceConfig {
     pub(super) fn metadata(target: &Path, sid: &str, strict_acl: bool) -> Self {
         let mut args: Vec<&OsStr> = vec![
@@ -60,11 +58,13 @@ impl ServiceConfig {
             kind: SERVICE_WIN32_OWN_PROCESS,
             start: SERVICE_AUTO_START,
             error_control: SERVICE_ERROR_NORMAL,
+            parsed_cache: Mutex::new(None),
         }
     }
-    pub(super) fn parse_service_args(&self) -> Option<(PathBuf, Option<String>, bool)> {
+
+    fn parse_command(command: &[u16]) -> Option<ParsedServiceArgs> {
         let mut argc = 0;
-        let argv = unsafe { (shell32().ok()?.argv)(self.command.as_ptr(), &mut argc) };
+        let argv = unsafe { (shell32().ok()?.argv)(command.as_ptr(), &mut argc) };
         if argv.is_null() {
             return None;
         }
@@ -95,20 +95,39 @@ impl ServiceConfig {
         }
         let path = PathBuf::from(&args[0]);
         valid_target(&path).ok()?;
-        Some((path, sid, strict_acl))
+        Some(ParsedServiceArgs {
+            path,
+            sid,
+            strict_acl,
+        })
     }
+
+    fn parsed_args(&self) -> Option<ParsedServiceArgs> {
+        let mut guard = self.parsed_cache.lock().unwrap();
+        if let Some((cached_cmd, parsed)) = guard.as_ref()
+            && cached_cmd == &self.command
+        {
+            return parsed.clone();
+        }
+        let parsed = Self::parse_command(&self.command);
+        *guard = Some((self.command.clone(), parsed.clone()));
+        parsed
+    }
+
     // An administrator may have repurposed the SCM entry. Its configuration
     // can be replaced, but only an identifiable installed copy is ours to remove.
     pub(super) fn installed_copy(&self) -> Option<PathBuf> {
-        self.parse_service_args().map(|(path, _, _)| path)
+        self.parsed_args().map(|p| p.path)
     }
+
     pub(super) fn user_sid(&self) -> Option<String> {
-        self.parse_service_args().and_then(|(_, sid, _)| sid)
+        self.parsed_args().and_then(|p| p.sid)
     }
+
     pub(super) fn strict_acl(&self) -> bool {
-        self.parse_service_args()
-            .is_some_and(|(_, _, strict)| strict)
+        self.parsed_args().is_some_and(|p| p.strict_acl)
     }
+
     pub(super) fn is_local_system(&self) -> bool {
         let n = self
             .account
@@ -122,16 +141,17 @@ impl ServiceConfig {
             || trimmed.eq_ignore_ascii_case(r".\LocalSystem")
             || trimmed.eq_ignore_ascii_case(r"NT AUTHORITY\SYSTEM")
     }
+
     pub(super) fn is_managed_by(&self, caller_sid: &str) -> Option<PathBuf> {
         if self.kind != SERVICE_WIN32_OWN_PROCESS
             || self.start != SERVICE_AUTO_START
             || self.error_control != SERVICE_ERROR_NORMAL
             || !self.is_local_system()
-            || self.user_sid().as_deref() != Some(caller_sid)
         {
             return None;
         }
-        self.installed_copy()
+        let parsed = self.parsed_args()?;
+        (parsed.sid.as_deref() == Some(caller_sid)).then_some(parsed.path)
     }
 }
 impl Sc {
@@ -217,6 +237,7 @@ impl Sc {
             kind: c.dwServiceType,
             start: c.dwStartType,
             error_control: c.dwErrorControl,
+            parsed_cache: Mutex::new(None),
         })
     }
     pub(super) fn configure(&self, c: &ServiceConfig) -> io::Result<()> {

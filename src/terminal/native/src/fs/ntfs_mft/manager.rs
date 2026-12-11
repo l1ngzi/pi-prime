@@ -199,14 +199,14 @@ impl Slot {
             if !g.writer && g.readers == 0 {
                 break;
             }
-            if let Some(end) = deadline {
-                if self.warming.load(Ordering::Acquire) || Instant::now() >= end {
-                    g.writers_waiting -= 1;
-                    if g.writers_waiting == 0 {
-                        self.cv.notify_all();
-                    }
-                    return Ok(None);
+            if let Some(end) = deadline
+                && (self.warming.load(Ordering::Acquire) || Instant::now() >= end)
+            {
+                g.writers_waiting -= 1;
+                if g.writers_waiting == 0 {
+                    self.cv.notify_all();
                 }
+                return Ok(None);
             }
             let wait = deadline.map_or(Duration::from_millis(10), |end| {
                 end.saturating_duration_since(Instant::now())
@@ -314,6 +314,114 @@ impl Drop for WarmerReservation {
     }
 }
 
+fn is_fresh_cached<'a>(read: &'a SlotReadGuard<'_>, serial: u64) -> Option<&'a VolumeIndex> {
+    let v = read.get()?;
+    if v.graph.serial == serial
+        && v.volume
+            .journal()
+            .ok()
+            .is_some_and(|end| end.id == v.mark.id && end.next == v.mark.next)
+    {
+        Some(&v.graph)
+    } else {
+        None
+    }
+}
+
+fn try_background_usn_catchup(
+    slot: &Slot,
+    serial: u64,
+    stop: &AtomicBool,
+    open: &(impl Fn() -> Result<Volume> + Send + Sync + 'static),
+) -> bool {
+    // If a warm graph already exists for this serial (e.g. after a bulk USN burst),
+    // read USN journal and changed MFT records OUTSIDE the slot write lock, then
+    // briefly take the write lock only to validate generation/watermark and apply.
+    let catchup_base = match slot.try_acquire_read_if_warm() {
+        WarmRead::Hit(read, obs_gen) => read
+            .get()
+            .and_then(|v| (v.graph.serial == serial).then_some((obs_gen, v.mark))),
+        WarmRead::Busy => return true,
+        WarmRead::Cold(_) => None,
+    };
+    let Some((obs_gen, start_mark)) = catchup_base else {
+        return false;
+    };
+    if let Ok(volume) = open()
+        && let Ok((new_cursor, updates)) = volume.read_usn_updates(start_mark, None, None, stop)
+    {
+        let Ok(mut write) = slot.acquire_write(stop) else {
+            return true;
+        };
+        if write.gen_at_acquire == obs_gen
+            && let Some(v) = write.get_mut().as_mut()
+            && v.graph.serial == serial
+            && v.mark.id == start_mark.id
+            && v.mark.next == start_mark.next
+        {
+            if new_cursor == start_mark.next || v.graph.apply_updates(updates).is_ok() {
+                v.mark.next = new_cursor;
+                slot.nodes.store(v.graph.count, Ordering::Relaxed);
+                write.finish_publish();
+                return true;
+            }
+            *write.get_mut() = None;
+            slot.nodes.store(0, Ordering::Relaxed);
+            return false;
+        }
+        // Another writer already advanced/replaced this slot.
+        return true;
+    }
+    stop.load(Ordering::Relaxed)
+}
+
+fn rebuild_snapshot_in_background(
+    slot: &Slot,
+    start_gen: u64,
+    stop: &AtomicBool,
+    open: &(impl Fn() -> Result<Volume> + Send + Sync + 'static),
+) {
+    // Build the full snapshot OUTSIDE the slot write lock so readers never block.
+    for attempt in 0..2 {
+        if stop.load(Ordering::Relaxed) {
+            return;
+        }
+        let Ok(volume) = open() else { return };
+        let Some(mut mark) = volume.journal().ok() else {
+            return;
+        };
+        let Ok(mut graph) = volume.snapshot(stop) else {
+            return;
+        };
+        if stop.load(Ordering::Relaxed) {
+            return;
+        }
+        if volume
+            .sync_usn_bounded(&mut graph, &mut mark, None, None, stop)
+            .is_err()
+        {
+            if attempt == 0 && !stop.load(Ordering::Relaxed) {
+                continue;
+            }
+            return;
+        }
+        if let Ok(mut write) = slot.acquire_write(stop)
+            && write.gen_at_acquire == start_gen
+        {
+            // Never overwrite a newer publish (e.g. a drive letter rebound while warming).
+            let count = graph.count;
+            *write.get_mut() = Some(Cached {
+                volume,
+                graph,
+                mark,
+            });
+            slot.nodes.store(count, Ordering::Relaxed);
+            write.finish_publish();
+        }
+        return;
+    }
+}
+
 impl NtfsVolumeManager {
     pub fn evict_idle(&self) {
         let evicted: Vec<Arc<Slot>> = {
@@ -365,8 +473,7 @@ impl NtfsVolumeManager {
         }
         let serial = volume_serial(letter)?;
         self.query_volume_with(
-            letter,
-            serial,
+            (letter, serial),
             policy,
             cancel,
             service_stop,
@@ -374,12 +481,9 @@ impl NtfsVolumeManager {
             query,
         )
     }
-    #[allow(clippy::too_many_arguments)]
     pub(super) fn spawn_warm(
         &self,
-        letter: u8,
-        serial: u64,
-        start_gen: u64,
+        (letter, serial, start_gen): (u8, u64, u64),
         slot: &Arc<Slot>,
         reserved: Option<WarmerReservation>,
         service_stop: Option<&'static AtomicBool>,
@@ -401,136 +505,39 @@ impl NtfsVolumeManager {
         if builder
             .spawn(move || {
                 let slot = slot_for_thread;
-                struct WarmGuard(Arc<Slot>, #[allow(dead_code)] WarmerReservation);
+                struct WarmGuard {
+                    slot: Arc<Slot>,
+                    _reservation: WarmerReservation,
+                }
                 impl Drop for WarmGuard {
                     fn drop(&mut self) {
-                        self.0.warming.store(false, Ordering::Release);
+                        self.slot.warming.store(false, Ordering::Release);
                     }
                 }
                 static NEVER_STOP: AtomicBool = AtomicBool::new(false);
-                let _guard = WarmGuard(Arc::clone(&slot), reservation);
-                let stop = service_stop.unwrap_or(&NEVER_STOP);
-                if stop.load(Ordering::Relaxed) {
-                    return;
-                }
-                // If a warm graph already exists for this serial (e.g. after a bulk USN burst),
-                // read USN journal and changed MFT records OUTSIDE the slot write lock, then
-                // briefly take the write lock only to validate generation/watermark and apply.
-                let catchup_base = match slot.try_acquire_read_if_warm() {
-                    WarmRead::Hit(read, obs_gen) => read
-                        .get()
-                        .and_then(|v| (v.graph.serial == serial).then_some((obs_gen, v.mark))),
-                    WarmRead::Busy => return,
-                    WarmRead::Cold(_) => None,
+                let _guard = WarmGuard {
+                    slot: Arc::clone(&slot),
+                    _reservation: reservation,
                 };
-                if let Some((obs_gen, start_mark)) = catchup_base {
-                    if let Ok(volume) = open()
-                        && let Ok((new_cursor, updates)) =
-                            volume.read_usn_updates(start_mark, None, None, stop)
-                    {
-                        if let Ok(mut write) = slot.acquire_write(stop) {
-                            if write.gen_at_acquire == obs_gen
-                                && let Some(v) = write.get_mut().as_mut()
-                                && v.graph.serial == serial
-                                && v.mark.id == start_mark.id
-                                && v.mark.next == start_mark.next
-                            {
-                                if new_cursor == start_mark.next
-                                    || v.graph.apply_updates(updates).is_ok()
-                                {
-                                    v.mark.next = new_cursor;
-                                    slot.nodes.store(v.graph.count, Ordering::Relaxed);
-                                    write.finish_publish();
-                                    return;
-                                }
-                                *write.get_mut() = None;
-                                slot.nodes.store(0, Ordering::Relaxed);
-                            } else {
-                                // Another writer already advanced/replaced this slot.
-                                return;
-                            }
-                        } else {
-                            return;
-                        }
-                    } else if stop.load(Ordering::Relaxed) {
-                        return;
-                    }
-                }
-                // Build the full snapshot OUTSIDE the slot write lock so readers never block.
-                for attempt in 0..2 {
-                    if stop.load(Ordering::Relaxed) {
-                        return;
-                    }
-                    let Ok(volume) = open() else { return };
-                    let Some(mut mark) = volume.journal().ok() else {
-                        return;
-                    };
-                    let Ok(mut graph) = volume.snapshot(stop) else {
-                        return;
-                    };
-                    if stop.load(Ordering::Relaxed) {
-                        return;
-                    }
-                    if volume
-                        .sync_usn_bounded(&mut graph, &mut mark, None, None, stop)
-                        .is_err()
-                    {
-                        if attempt == 0 && !stop.load(Ordering::Relaxed) {
-                            continue;
-                        }
-                        return;
-                    }
-                    if let Ok(mut write) = slot.acquire_write(stop) {
-                        // Never overwrite a newer publish (e.g. a drive letter rebound while warming).
-                        if write.gen_at_acquire == start_gen {
-                            let count = graph.count;
-                            *write.get_mut() = Some(Cached {
-                                volume,
-                                graph,
-                                mark,
-                            });
-                            slot.nodes.store(count, Ordering::Relaxed);
-                            write.finish_publish();
-                        }
-                    }
+                let stop = service_stop.unwrap_or(&NEVER_STOP);
+                if stop.load(Ordering::Relaxed)
+                    || try_background_usn_catchup(&slot, serial, stop, &open)
+                {
                     return;
                 }
+                rebuild_snapshot_in_background(&slot, start_gen, stop, &open);
             })
             .is_err()
         {
             slot.warming.store(false, Ordering::Release);
         }
     }
-    #[cfg(test)]
-    pub(super) fn query_volume<T>(
+
+    fn get_or_insert_slot(
         &self,
         letter: u8,
-        serial: u64,
-        cancel: &AtomicBool,
-        open: impl Fn() -> Result<Volume> + Send + Sync + 'static,
-        query: impl FnOnce(&VolumeIndex) -> Result<Option<T>>,
-    ) -> Result<Option<T>> {
-        self.query_volume_with(
-            letter,
-            serial,
-            QueryPolicy::default(),
-            cancel,
-            None,
-            open,
-            query,
-        )
-    }
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn query_volume_with<T>(
-        &self,
-        letter: u8,
-        serial: u64,
         policy: QueryPolicy,
-        cancel: &AtomicBool,
-        service_stop: Option<&'static AtomicBool>,
-        open: impl Fn() -> Result<Volume> + Send + Sync + 'static,
-        query: impl FnOnce(&VolumeIndex) -> Result<Option<T>>,
-    ) -> Result<Option<T>> {
+    ) -> Option<(Arc<Slot>, Option<WarmerReservation>)> {
         let mut evicted: Option<Arc<Slot>> = None;
         let mut pre_reserved: Option<WarmerReservation> = None;
         let slot = {
@@ -541,20 +548,15 @@ impl NtfsVolumeManager {
                 existing
             } else if policy.warm_only {
                 if !policy.trigger_warm {
-                    return Ok(None);
+                    return None;
                 }
                 // Reserve a background warmer budget slot atomically BEFORE evicting any hot LRU
                 // volume so concurrent cold probes cannot evict hot volumes and then fail reservation.
-                let Some(reservation) = WarmerReservation::try_acquire() else {
-                    return Ok(None);
-                };
+                let reservation = WarmerReservation::try_acquire()?;
                 if volumes.len() == 4 {
-                    let Some(idle) = volumes
+                    let idle = volumes
                         .iter()
-                        .position(|(_, _, s)| Arc::strong_count(s) == 1)
-                    else {
-                        return Ok(None);
-                    };
+                        .position(|(_, _, s)| Arc::strong_count(s) == 1)?;
                     evicted = volumes.remove(idle).map(|(_, _, s)| s);
                 }
                 pre_reserved = Some(reservation);
@@ -563,12 +565,9 @@ impl NtfsVolumeManager {
                 fresh
             } else {
                 if volumes.len() == 4 {
-                    let Some(idle) = volumes
+                    let idle = volumes
                         .iter()
-                        .position(|(_, _, s)| Arc::strong_count(s) == 1)
-                    else {
-                        return Ok(None);
-                    };
+                        .position(|(_, _, s)| Arc::strong_count(s) == 1)?;
                     evicted = volumes.remove(idle).map(|(_, _, s)| s);
                 }
                 let fresh = Arc::new(Slot::default());
@@ -578,52 +577,28 @@ impl NtfsVolumeManager {
         };
         // Drop any evicted volume index OUTSIDE the volumes mutex.
         drop(evicted);
-        if policy.warm_only {
-            if slot.warming.load(Ordering::Acquire) {
-                return Ok(None);
-            }
-            let (read, observed_gen) = match slot.try_acquire_read_if_warm() {
-                WarmRead::Hit(read, observed_gen) => (read, observed_gen),
-                WarmRead::Busy => return Ok(None),
-                WarmRead::Cold(start_gen) => {
-                    if policy.trigger_warm {
-                        self.spawn_warm(
-                            letter,
-                            serial,
-                            start_gen,
-                            &slot,
-                            pre_reserved,
-                            service_stop,
-                            open,
-                        );
-                    }
-                    return Ok(None);
-                }
-            };
-            let needs_usn = if let Some(v) = read.get()
-                && v.graph.serial == serial
-            {
-                match v.volume.journal() {
-                    Ok(end) if end.id == v.mark.id && end.next == v.mark.next => {
-                        return query(&v.graph);
-                    }
-                    Ok(end)
-                        if end.id == v.mark.id && (end.first..=end.next).contains(&v.mark.next) =>
-                    {
-                        true
-                    }
-                    _ => false,
-                }
-            } else {
-                false
-            };
-            drop(read);
-            if !needs_usn {
-                if policy.trigger_warm {
+        Some((slot, pre_reserved))
+    }
+
+    fn query_warm_only<T>(
+        &self,
+        (letter, serial): (u8, u64),
+        (slot, pre_reserved): (Arc<Slot>, Option<WarmerReservation>),
+        trigger_warm: bool,
+        (cancel, service_stop): (&AtomicBool, Option<&'static AtomicBool>),
+        open: impl Fn() -> Result<Volume> + Send + Sync + 'static,
+        query: impl FnOnce(&VolumeIndex) -> Result<Option<T>>,
+    ) -> Result<Option<T>> {
+        if slot.warming.load(Ordering::Acquire) {
+            return Ok(None);
+        }
+        let (read, observed_gen) = match slot.try_acquire_read_if_warm() {
+            WarmRead::Hit(read, observed_gen) => (read, observed_gen),
+            WarmRead::Busy => return Ok(None),
+            WarmRead::Cold(start_gen) => {
+                if trigger_warm {
                     self.spawn_warm(
-                        letter,
-                        serial,
-                        observed_gen,
+                        (letter, serial, start_gen),
                         &slot,
                         pre_reserved,
                         service_stop,
@@ -632,75 +607,27 @@ impl NtfsVolumeManager {
                 }
                 return Ok(None);
             }
-            let deadline = Some(Instant::now() + WARM_LOCK_WAIT);
-            let mut obs = observed_gen;
-            let mut write = loop {
-                match slot.acquire_write_or_fresh_read_with(cancel, obs, deadline)? {
-                    None => return Ok(None),
-                    Some(SlotAccess::Read(read, publish_gen)) => {
-                        obs = publish_gen;
-                        if let Some(v) = read.get()
-                            && v.graph.serial == serial
-                            && v.volume
-                                .journal()
-                                .ok()
-                                .is_some_and(|end| end.id == v.mark.id && end.next == v.mark.next)
-                        {
-                            return query(&v.graph);
-                        }
-                        if deadline.is_some_and(|end| Instant::now() >= end) {
-                            return Ok(None);
-                        }
-                    }
-                    Some(SlotAccess::Write(write)) => break write,
+        };
+        let needs_usn = if let Some(v) = read.get()
+            && v.graph.serial == serial
+        {
+            match v.volume.journal() {
+                Ok(end) if end.id == v.mark.id && end.next == v.mark.next => {
+                    return query(&v.graph);
                 }
-            };
-            check_cancel(cancel)?;
-            if let Some(v) = write.get_mut().as_mut()
-                && v.graph.serial == serial
-            {
-                match v.volume.sync_usn_bounded(
-                    &mut v.graph,
-                    &mut v.mark,
-                    Some(WARM_USN_CHANGE_LIMIT),
-                    Some(WARM_USN_MAX_PAGES),
-                    cancel,
-                ) {
-                    Ok(()) => {
-                        slot.nodes.store(v.graph.count, Ordering::Relaxed);
-                        let read = write.downgrade()?;
-                        return query(&read.get().unwrap().graph);
-                    }
-                    Err(e) if cancel.load(Ordering::Relaxed) => return Err(e),
-                    Err(e) if e.is::<UsnCatchupOverflow>() => {
-                        let start_gen = write.gen_at_acquire;
-                        drop(write);
-                        if policy.trigger_warm {
-                            self.spawn_warm(
-                                letter,
-                                serial,
-                                start_gen,
-                                &slot,
-                                pre_reserved,
-                                service_stop,
-                                open,
-                            );
-                        }
-                        return Ok(None);
-                    }
-                    Err(_) => {
-                        *write.get_mut() = None;
-                        slot.nodes.store(0, Ordering::Relaxed);
-                    }
+                Ok(end) if end.id == v.mark.id && (end.first..=end.next).contains(&v.mark.next) => {
+                    true
                 }
+                _ => false,
             }
-            let start_gen = write.gen_at_acquire;
-            drop(write);
-            if policy.trigger_warm {
+        } else {
+            false
+        };
+        drop(read);
+        if !needs_usn {
+            if trigger_warm {
                 self.spawn_warm(
-                    letter,
-                    serial,
-                    start_gen,
+                    (letter, serial, observed_gen),
                     &slot,
                     pre_reserved,
                     service_stop,
@@ -709,34 +636,98 @@ impl NtfsVolumeManager {
             }
             return Ok(None);
         }
+        let deadline = Some(Instant::now() + WARM_LOCK_WAIT);
+        let mut obs = observed_gen;
+        let mut write = loop {
+            match slot.acquire_write_or_fresh_read_with(cancel, obs, deadline)? {
+                None => return Ok(None),
+                Some(SlotAccess::Read(read, publish_gen)) => {
+                    obs = publish_gen;
+                    if let Some(graph) = is_fresh_cached(&read, serial) {
+                        return query(graph);
+                    }
+                    if deadline.is_some_and(|end| Instant::now() >= end) {
+                        return Ok(None);
+                    }
+                }
+                Some(SlotAccess::Write(write)) => break write,
+            }
+        };
+        check_cancel(cancel)?;
+        if let Some(v) = write.get_mut().as_mut()
+            && v.graph.serial == serial
+        {
+            match v.volume.sync_usn_bounded(
+                &mut v.graph,
+                &mut v.mark,
+                Some(WARM_USN_CHANGE_LIMIT),
+                Some(WARM_USN_MAX_PAGES),
+                cancel,
+            ) {
+                Ok(()) => {
+                    slot.nodes.store(v.graph.count, Ordering::Relaxed);
+                    let read = write.downgrade()?;
+                    return query(&read.get().unwrap().graph);
+                }
+                Err(e) if cancel.load(Ordering::Relaxed) => return Err(e),
+                Err(e) if e.is::<UsnCatchupOverflow>() => {
+                    let start_gen = write.gen_at_acquire;
+                    drop(write);
+                    if trigger_warm {
+                        self.spawn_warm(
+                            (letter, serial, start_gen),
+                            &slot,
+                            pre_reserved,
+                            service_stop,
+                            open,
+                        );
+                    }
+                    return Ok(None);
+                }
+                Err(_) => {
+                    *write.get_mut() = None;
+                    slot.nodes.store(0, Ordering::Relaxed);
+                }
+            }
+        }
+        let start_gen = write.gen_at_acquire;
+        drop(write);
+        if trigger_warm {
+            self.spawn_warm(
+                (letter, serial, start_gen),
+                &slot,
+                pre_reserved,
+                service_stop,
+                open,
+            );
+        }
+        Ok(None)
+    }
+
+    fn query_blocking<T>(
+        &self,
+        serial: u64,
+        slot: Arc<Slot>,
+        cancel: &AtomicBool,
+        open: impl Fn() -> Result<Volume> + Send + Sync + 'static,
+        query: impl FnOnce(&VolumeIndex) -> Result<Option<T>>,
+    ) -> Result<Option<T>> {
         let mut observed_gen = 0u64;
         // Fast concurrent shared-read path: if the cached graph is already at the latest
         // USN watermark, run immediately in parallel with other readers on the same volume.
         if slot.nodes.load(Ordering::Relaxed) != 0 {
             let (read, publish_gen) = slot.acquire_read(cancel)?;
             observed_gen = publish_gen;
-            if let Some(v) = read.get()
-                && v.graph.serial == serial
-                && v.volume
-                    .journal()
-                    .ok()
-                    .is_some_and(|end| end.id == v.mark.id && end.next == v.mark.next)
-            {
-                return query(&v.graph);
+            if let Some(graph) = is_fresh_cached(&read, serial) {
+                return query(graph);
             }
         }
         let mut write = loop {
             match slot.acquire_write_or_fresh_read(cancel, observed_gen)? {
                 SlotAccess::Read(read, publish_gen) => {
                     observed_gen = publish_gen;
-                    if let Some(v) = read.get()
-                        && v.graph.serial == serial
-                        && v.volume
-                            .journal()
-                            .ok()
-                            .is_some_and(|end| end.id == v.mark.id && end.next == v.mark.next)
-                    {
-                        return query(&v.graph);
+                    if let Some(graph) = is_fresh_cached(&read, serial) {
+                        return query(graph);
                     }
                 }
                 SlotAccess::Write(write) => break write,
@@ -789,5 +780,50 @@ impl NtfsVolumeManager {
             return query(&read.get().unwrap().graph);
         }
         unreachable!()
+    }
+
+    #[cfg(test)]
+    pub(super) fn query_volume<T>(
+        &self,
+        letter: u8,
+        serial: u64,
+        cancel: &AtomicBool,
+        open: impl Fn() -> Result<Volume> + Send + Sync + 'static,
+        query: impl FnOnce(&VolumeIndex) -> Result<Option<T>>,
+    ) -> Result<Option<T>> {
+        self.query_volume_with(
+            (letter, serial),
+            QueryPolicy::default(),
+            cancel,
+            None,
+            open,
+            query,
+        )
+    }
+
+    pub(super) fn query_volume_with<T>(
+        &self,
+        (letter, serial): (u8, u64),
+        policy: QueryPolicy,
+        cancel: &AtomicBool,
+        service_stop: Option<&'static AtomicBool>,
+        open: impl Fn() -> Result<Volume> + Send + Sync + 'static,
+        query: impl FnOnce(&VolumeIndex) -> Result<Option<T>>,
+    ) -> Result<Option<T>> {
+        let Some((slot, pre_reserved)) = self.get_or_insert_slot(letter, policy) else {
+            return Ok(None);
+        };
+        if policy.warm_only {
+            self.query_warm_only(
+                (letter, serial),
+                (slot, pre_reserved),
+                policy.trigger_warm,
+                (cancel, service_stop),
+                open,
+                query,
+            )
+        } else {
+            self.query_blocking(serial, slot, cancel, open, query)
+        }
     }
 }

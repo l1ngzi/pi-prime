@@ -211,6 +211,19 @@ pub(super) fn volume_serial(letter: u8) -> Result<u64> {
     Ok(serial.into())
 }
 
+pub(super) type UsnNodeUpdates = Vec<(u32, Option<MftNode>)>;
+
+// READ_USN_JOURNAL_DATA_V1, nonblocking and including unclosed files.
+fn build_usn_read_request(cursor: u64, journal_id: u64) -> [u8; 48] {
+    let mut request = [0; 48];
+    request[..8].copy_from_slice(&cursor.to_le_bytes());
+    request[8..12].copy_from_slice(&u32::MAX.to_le_bytes());
+    request[32..40].copy_from_slice(&journal_id.to_le_bytes());
+    request[40..42].copy_from_slice(&2u16.to_le_bytes());
+    request[42..44].copy_from_slice(&3u16.to_le_bytes());
+    request
+}
+
 impl Volume {
     pub(super) fn open(letter: u8, serial: u64) -> Result<Self> {
         let name: Vec<_> = format!(r"\\.\{}:", char::from(letter))
@@ -603,20 +616,20 @@ impl Volume {
     ) -> Result<()> {
         self.sync_usn_bounded(graph, mark, None, None, cancel)
     }
-    pub(super) fn read_usn_updates(
+    fn collect_usn_changed_ids(
         &self,
         start_mark: Journal,
         max_changes: Option<usize>,
         max_pages: Option<usize>,
         cancel: &AtomicBool,
-    ) -> Result<(u64, Vec<(u32, Option<MftNode>)>)> {
+    ) -> Result<(u64, HashSet<u32>)> {
         let end = self.journal()?;
         ensure!(
             start_mark.id == end.id && (end.first..=end.next).contains(&start_mark.next),
             "NTFS journal reset or wrapped"
         );
         if start_mark.next == end.next {
-            return Ok((start_mark.next, Vec::new()));
+            return Ok((start_mark.next, HashSet::new()));
         }
         let mut cursor = start_mark.next;
         let mut changed = HashSet::new();
@@ -627,13 +640,7 @@ impl Volume {
             if max_pages.is_some_and(|cap| pages_read >= cap) {
                 return Err(UsnCatchupOverflow.into());
             }
-            // READ_USN_JOURNAL_DATA_V1, nonblocking and including unclosed files.
-            let mut request = [0; 48];
-            request[..8].copy_from_slice(&cursor.to_le_bytes());
-            request[8..12].copy_from_slice(&u32::MAX.to_le_bytes());
-            request[32..40].copy_from_slice(&start_mark.id.to_le_bytes());
-            request[40..42].copy_from_slice(&2u16.to_le_bytes());
-            request[42..44].copy_from_slice(&3u16.to_le_bytes());
+            let request = build_usn_read_request(cursor, start_mark.id);
             let n = self
                 .device
                 .ioctl(FSCTL_READ_USN_JOURNAL, &request, &mut page)?;
@@ -645,6 +652,18 @@ impl Volume {
             ensure!(next > cursor, "NTFS journal stopped before watermark");
             cursor = next;
         }
+        Ok((cursor, changed))
+    }
+
+    pub(super) fn read_usn_updates(
+        &self,
+        start_mark: Journal,
+        max_changes: Option<usize>,
+        max_pages: Option<usize>,
+        cancel: &AtomicBool,
+    ) -> Result<(u64, UsnNodeUpdates)> {
+        let (cursor, changed) =
+            self.collect_usn_changed_ids(start_mark, max_changes, max_pages, cancel)?;
         let mut updates = Vec::with_capacity(changed.len());
         for id in changed {
             check_cancel(cancel)?;

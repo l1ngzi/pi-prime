@@ -1,7 +1,173 @@
 // Head/tail retention follows OpenAI Codex b8dceb0d, Apache-2.0.
 use std::collections::VecDeque;
+use std::io::Write;
 
 pub const MAX_BYTES: usize = 1024 * 1024;
+
+pub fn utf8_floor_boundary(bytes: &[u8], limit: usize) -> usize {
+    let limit = limit.min(bytes.len());
+    if limit == 0 {
+        return 0;
+    }
+    let mut lead = limit - 1;
+    let floor = limit.saturating_sub(4);
+    while lead > floor && (bytes[lead] & 0xC0) == 0x80 {
+        lead -= 1;
+    }
+    let b = bytes[lead];
+    let width = if b < 0x80 {
+        1
+    } else if (0xC2..=0xDF).contains(&b) {
+        2
+    } else if (0xE0..=0xEF).contains(&b) {
+        3
+    } else if (0xF0..=0xF4).contains(&b) {
+        4
+    } else {
+        return limit;
+    };
+    if lead + width > limit { lead } else { limit }
+}
+
+pub struct BoundedUtf8Log<W> {
+    writer: Option<W>,
+    max_bytes: usize,
+    written: usize,
+    tail: Vec<u8>,
+    truncated: bool,
+    closed: bool,
+}
+
+impl<W> Default for BoundedUtf8Log<W> {
+    fn default() -> Self {
+        Self::new(None, 0)
+    }
+}
+
+impl<W> BoundedUtf8Log<W> {
+    pub fn new(writer: Option<W>, max_bytes: usize) -> Self {
+        Self {
+            writer,
+            max_bytes,
+            written: 0,
+            tail: Vec::new(),
+            truncated: false,
+            closed: false,
+        }
+    }
+
+    #[cfg(test)]
+    pub fn with_written(writer: Option<W>, max_bytes: usize, written: usize) -> Self {
+        Self {
+            written,
+            ..Self::new(writer, max_bytes)
+        }
+    }
+
+    pub fn set_writer(&mut self, writer: W) {
+        self.writer = Some(writer);
+    }
+
+    pub fn take_writer(&mut self) -> Option<W> {
+        self.writer.take()
+    }
+
+    pub fn has_writer(&self) -> bool {
+        self.writer.is_some()
+    }
+
+    pub fn truncated(&self) -> bool {
+        self.truncated
+    }
+
+    pub fn mark_truncated(&mut self) {
+        self.truncated = true;
+    }
+}
+
+impl<W: Write> BoundedUtf8Log<W> {
+    pub fn write_chunk(&mut self, chunk: &[u8]) -> std::io::Result<()> {
+        if chunk.is_empty() || self.closed || self.writer.is_none() {
+            return Ok(());
+        }
+        if self.truncated || self.written >= self.max_bytes {
+            self.truncated = true;
+            self.tail.clear();
+            return Ok(());
+        }
+        let remaining = self.max_bytes - self.written;
+        // Fast path: well below max_bytes with no pending UTF-8 tail.
+        if self.tail.is_empty() && chunk.len() + 4 <= remaining {
+            if let Some(writer) = &mut self.writer {
+                if let Err(err) = writer.write_all(chunk) {
+                    self.truncated = true;
+                    self.written = self.max_bytes;
+                    return Err(err);
+                }
+                self.written += chunk.len();
+            }
+            return Ok(());
+        }
+        // Near or crossing max_bytes: preserve UTF-8 codepoint boundaries across chunks.
+        let mut combined = std::mem::take(&mut self.tail);
+        combined.extend_from_slice(chunk);
+        if combined.len() <= remaining {
+            let complete = utf8_floor_boundary(&combined, combined.len());
+            if complete > 0
+                && let Some(writer) = &mut self.writer
+            {
+                if let Err(err) = writer.write_all(&combined[..complete]) {
+                    self.truncated = true;
+                    self.written = self.max_bytes;
+                    return Err(err);
+                }
+                self.written += complete;
+            }
+            self.tail.extend_from_slice(&combined[complete..]);
+        } else {
+            let cut = utf8_floor_boundary(&combined, remaining);
+            let res = if cut > 0
+                && let Some(writer) = &mut self.writer
+            {
+                writer.write_all(&combined[..cut])
+            } else {
+                Ok(())
+            };
+            self.written = self.max_bytes;
+            self.truncated = true;
+            res?;
+        }
+        Ok(())
+    }
+
+    pub fn finish(&mut self) -> std::io::Result<()> {
+        if self.closed {
+            return Ok(());
+        }
+        self.closed = true;
+        if self.tail.is_empty() || self.truncated {
+            self.tail.clear();
+            return Ok(());
+        }
+        let tail = std::mem::take(&mut self.tail);
+        let available = self.max_bytes.saturating_sub(self.written);
+        let take = tail.len().min(available);
+        if take > 0
+            && let Some(writer) = &mut self.writer
+        {
+            if let Err(err) = writer.write_all(&tail[..take]) {
+                self.truncated = true;
+                self.written = self.max_bytes;
+                return Err(err);
+            }
+            self.written += take;
+        }
+        if take < tail.len() {
+            self.truncated = true;
+        }
+        Ok(())
+    }
+}
 
 #[derive(Default)]
 pub struct Output {

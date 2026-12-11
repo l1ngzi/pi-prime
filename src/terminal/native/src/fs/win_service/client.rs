@@ -222,28 +222,54 @@ pub(super) fn installed_service_strict_acl() -> bool {
     }
 }
 
-pub(in crate::fs) fn query_tree(
-    path: &Path,
-    opts: &TreeQueryOptions,
+fn build_service_request(
+    op: &str,
+    path_str: &str,
+    client_strict: bool,
     warm_only: bool,
     trigger_warm: bool,
+    mut base: Value,
+) -> Value {
+    base["op"] = json!(op);
+    base["path"] = json!(path_str);
+    base["strict_acl"] = json!(client_strict);
+    base["warm_only"] = json!(warm_only);
+    base["trigger_warm"] = json!(trigger_warm);
+    base
+}
+
+fn query_service_or_local<R>(
+    path: &Path,
+    op: &str,
+    base_request: Value,
+    (warm_only, trigger_warm, fail_on_access_denied): (bool, bool, bool),
     cancel: &AtomicBool,
-) -> Result<Option<TreeQueryResult>> {
+    local_query: impl FnOnce(&ntfs_mft::VolumeIndex, &CallerAuth, bool) -> Result<Option<R>>,
+) -> Result<Option<(R, &'static str)>>
+where
+    R: DeserializeOwned,
+{
     let Some(path_str) = path.to_str() else {
         return Ok(None);
     };
     let client_strict = env_strict_acl();
-    let mut request = serde_json::to_value(opts)?;
-    request["op"] = json!("query_tree_v2");
-    request["path"] = json!(path_str);
-    request["strict_acl"] = json!(client_strict);
-    request["warm_only"] = json!(warm_only);
-    request["trigger_warm"] = json!(trigger_warm);
-    match remote_outcome(request, !warm_only, cancel)? {
-        RemoteOutcome::Value(result) => return Ok(Some(result)),
-        RemoteOutcome::AccessDenied => return Err(access_denied().into()),
-        // Service already processed warm_only miss (including any background warm-up) or auth denial.
-        RemoteOutcome::AuthDenied | RemoteOutcome::Miss => return Ok(None),
+    let request = build_service_request(
+        op,
+        path_str,
+        client_strict,
+        warm_only,
+        trigger_warm,
+        base_request,
+    );
+    match remote_outcome::<R>(request, !warm_only, cancel)? {
+        RemoteOutcome::Value(result) => return Ok(Some((result, "mft_service"))),
+        RemoteOutcome::AccessDenied if fail_on_access_denied => {
+            return Err(access_denied().into());
+        }
+        // Service already processed warm_only miss (including background warm-up) or auth/ACL denial.
+        RemoteOutcome::AuthDenied | RemoteOutcome::AccessDenied | RemoteOutcome::Miss => {
+            return Ok(None);
+        }
         RemoteOutcome::Unavailable => {}
     }
     if elevated() {
@@ -255,14 +281,32 @@ pub(in crate::fs) fn query_tree(
         };
         let result = ntfs_mft::local()
             .query_with(path, policy, cancel, None, |g| {
-                g.query_tree(path, opts, &auth, strict, cancel)
+                local_query(g, &auth, strict)
             })
             .ok()
             .flatten();
         check_cancel(cancel)?;
-        return Ok(result);
+        return Ok(result.map(|v| (v, "mft")));
     }
     Ok(None)
+}
+
+pub(in crate::fs) fn query_tree(
+    path: &Path,
+    opts: &TreeQueryOptions,
+    warm_only: bool,
+    trigger_warm: bool,
+    cancel: &AtomicBool,
+) -> Result<Option<TreeQueryResult>> {
+    query_service_or_local(
+        path,
+        "query_tree_v2",
+        serde_json::to_value(opts)?,
+        (warm_only, trigger_warm, true),
+        cancel,
+        |g, auth, strict| g.query_tree(path, opts, auth, strict, cancel),
+    )
+    .map(|opt| opt.map(|(r, _)| r))
 }
 pub(in crate::fs) fn du(
     path: &Path,
@@ -271,88 +315,31 @@ pub(in crate::fs) fn du(
     trigger_warm: bool,
     cancel: &AtomicBool,
 ) -> Result<Option<Du>> {
-    let Some(path_str) = path.to_str() else {
-        return Ok(None);
-    };
-    let client_strict = env_strict_acl();
-    let mut request = serde_json::to_value(opts)?;
-    request["op"] = json!("shell_du_v2");
-    request["path"] = json!(path_str);
-    request["strict_acl"] = json!(client_strict);
-    request["warm_only"] = json!(warm_only);
-    request["trigger_warm"] = json!(trigger_warm);
-    match remote_outcome(request, !warm_only, cancel)? {
-        RemoteOutcome::Value(result) => return Ok(Some(result)),
-        // Preserve caller-token error_count handling in ops::du and avoid duplicate local warm-up.
-        RemoteOutcome::AuthDenied | RemoteOutcome::AccessDenied | RemoteOutcome::Miss => {
-            return Ok(None);
-        }
-        RemoteOutcome::Unavailable => {}
-    }
-    if elevated() {
-        let auth = CallerAuth::CurrentProcess;
-        let strict = client_strict || installed_service_strict_acl();
-        let policy = QueryPolicy {
-            warm_only,
-            trigger_warm,
-        };
-        let result = ntfs_mft::local()
-            .query_with(path, policy, cancel, None, |g| {
-                g.du(path, opts, &auth, strict, cancel)
-            })
-            .ok()
-            .flatten();
-        check_cancel(cancel)?;
-        return Ok(result);
-    }
-    Ok(None)
+    query_service_or_local(
+        path,
+        "shell_du_v2",
+        serde_json::to_value(opts)?,
+        (warm_only, trigger_warm, false),
+        cancel,
+        |g, auth, strict| g.du(path, opts, auth, strict, cancel),
+    )
+    .map(|opt| opt.map(|(r, _)| r))
 }
 pub(in crate::fs) fn walk(
     path: &Path,
     cancel: &AtomicBool,
 ) -> Result<Option<(Vec<MftTreeEntry>, &'static str)>> {
-    let Some(path_str) = path.to_str() else {
-        return Ok(None);
-    };
     let kind = crate::fs::platform::storage_kind(path);
     if kind == crate::fs::platform::StorageKind::Network {
         return Ok(None);
     }
     let warm_only = kind != crate::fs::platform::StorageKind::Hdd;
-    let trigger_warm = true;
-    let client_strict = env_strict_acl();
-    match remote_outcome(
-        json!({
-            "op":"walk_dir_v2",
-            "path":path_str,
-            "strict_acl":client_strict,
-            "warm_only":warm_only,
-            "trigger_warm":trigger_warm
-        }),
-        !warm_only,
+    query_service_or_local(
+        path,
+        "walk_dir_v2",
+        json!({}),
+        (warm_only, true, false),
         cancel,
-    )? {
-        RemoteOutcome::Value(entries) => return Ok(Some((entries, "mft_service"))),
-        RemoteOutcome::AuthDenied | RemoteOutcome::AccessDenied | RemoteOutcome::Miss => {
-            return Ok(None);
-        }
-        RemoteOutcome::Unavailable => {}
-    }
-    if elevated() {
-        let auth = CallerAuth::CurrentProcess;
-        let strict = client_strict || installed_service_strict_acl();
-        let policy = QueryPolicy {
-            warm_only,
-            trigger_warm,
-        };
-        let result = ntfs_mft::local()
-            .query_with(path, policy, cancel, None, |g| {
-                g.walk_tree(path, &auth, strict, cancel)
-            })
-            .ok()
-            .flatten();
-        check_cancel(cancel)?;
-        return Ok(result.map(|entries| (entries, "mft")));
-    }
-    Ok(None)
+        |g, auth, strict| g.walk_tree(path, auth, strict, cancel),
+    )
 }

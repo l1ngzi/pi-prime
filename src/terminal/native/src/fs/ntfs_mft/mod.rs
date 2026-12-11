@@ -57,6 +57,6 @@ impl std::fmt::Display for UnsupportedVolume {
 }
 impl std::error::Error for UnsupportedVolume {}
 
-pub(super) use index::MftTreeEntry;
+pub(super) use index::{MftTreeEntry, VolumeIndex};
 pub(super) use manager::{NtfsVolumeManager, local};
 pub(super) use record::same_route;

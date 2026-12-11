@@ -109,35 +109,9 @@ impl SpillFormatter {
     }
 }
 
-fn utf8_floor_boundary(bytes: &[u8], limit: usize) -> usize {
-    let limit = limit.min(bytes.len());
-    if limit == 0 {
-        return 0;
-    }
-    let mut lead = limit - 1;
-    let floor = limit.saturating_sub(4);
-    while lead > floor && (bytes[lead] & 0xC0) == 0x80 {
-        lead -= 1;
-    }
-    let b = bytes[lead];
-    let width = if b < 0x80 {
-        1
-    } else if (0xC2..=0xDF).contains(&b) {
-        2
-    } else if (0xE0..=0xEF).contains(&b) {
-        3
-    } else if (0xF0..=0xF4).contains(&b) {
-        4
-    } else {
-        return limit;
-    };
-    if lead + width > limit { lead } else { limit }
-}
-
 pub(super) struct SpillSink {
     log_path: PathBuf,
     max_output_bytes: usize,
-    max_log_bytes: usize,
     head_budget: usize,
     tail_budget: usize,
     head: Vec<u8>,
@@ -146,18 +120,15 @@ pub(super) struct SpillSink {
     tail_full: bool,
     omitted_bytes: u64,
     total_bytes: u64,
-    log: Option<BufWriter<File>>,
+    log: crate::output::BoundedUtf8Log<BufWriter<File>>,
     log_written: bool,
-    log_bytes: usize,
-    log_tail: Vec<u8>,
-    log_truncated: bool,
     committed: bool,
 }
 
 impl Drop for SpillSink {
     fn drop(&mut self) {
         if self.log_written && !self.committed {
-            self.log.take();
+            self.log.take_writer();
             let _ = std::fs::remove_file(&self.log_path);
         }
     }
@@ -170,7 +141,6 @@ impl SpillSink {
         Self {
             log_path: opts.log_path.clone(),
             max_output_bytes: opts.max_output_bytes,
-            max_log_bytes: opts.max_log_bytes,
             head_budget,
             tail_budget,
             head: Vec::new(),
@@ -179,11 +149,8 @@ impl SpillSink {
             tail_full: false,
             omitted_bytes: 0,
             total_bytes: 0,
-            log: None,
+            log: crate::output::BoundedUtf8Log::new(None, opts.max_log_bytes),
             log_written: false,
-            log_bytes: 0,
-            log_tail: Vec::new(),
-            log_truncated: false,
             committed: false,
         }
     }
@@ -211,56 +178,8 @@ impl SpillSink {
     }
 
     fn write_log_chunk(&mut self, chunk: &[u8]) {
-        if chunk.is_empty() || self.log.is_none() {
-            return;
-        }
-        if self.log_truncated || self.log_bytes >= self.max_log_bytes {
-            self.log_truncated = true;
-            self.log_tail.clear();
-            return;
-        }
-        let remaining = self.max_log_bytes - self.log_bytes;
-        // Fast path: well below max_log_bytes with no pending UTF-8 tail.
-        if self.log_tail.is_empty() && chunk.len() + 4 <= remaining {
-            if let Some(writer) = self.log.as_mut() {
-                if writer.write_all(chunk).is_ok() {
-                    self.log_bytes += chunk.len();
-                } else {
-                    self.log_truncated = true;
-                    self.log = None;
-                }
-            }
-            return;
-        }
-        // Near or crossing max_log_bytes: preserve UTF-8 codepoint boundaries across chunks.
-        let mut combined = std::mem::take(&mut self.log_tail);
-        combined.extend_from_slice(chunk);
-        if combined.len() <= remaining {
-            let complete = utf8_floor_boundary(&combined, combined.len());
-            if complete > 0
-                && let Some(writer) = self.log.as_mut()
-            {
-                if writer.write_all(&combined[..complete]).is_ok() {
-                    self.log_bytes += complete;
-                } else {
-                    self.log_truncated = true;
-                    self.log = None;
-                    return;
-                }
-            }
-            self.log_tail.extend_from_slice(&combined[complete..]);
-        } else {
-            let cut = utf8_floor_boundary(&combined, remaining);
-            if cut > 0
-                && let Some(writer) = self.log.as_mut()
-            {
-                if writer.write_all(&combined[..cut]).is_ok() {
-                    self.log_bytes += cut;
-                } else {
-                    self.log = None;
-                }
-            }
-            self.log_truncated = true;
+        if self.log.write_chunk(chunk).is_err() {
+            self.log.take_writer();
         }
     }
 
@@ -272,7 +191,7 @@ impl SpillSink {
             && self.total_bytes.saturating_add(bytes.len() as u64) > self.max_output_bytes as u64
         {
             let writer = self.open_log()?;
-            self.log = Some(writer);
+            self.log.set_writer(writer);
             self.log_written = true;
             // Flush all previously buffered bytes (still intact in head + tail) before appending `bytes`.
             let head = std::mem::take(&mut self.head);
@@ -353,28 +272,13 @@ impl SpillSink {
     }
 
     pub fn finish(mut self) -> Result<SpillResult> {
-        if !self.log_tail.is_empty() && !self.log_truncated {
-            let tail = std::mem::take(&mut self.log_tail);
-            let available = self.max_log_bytes.saturating_sub(self.log_bytes);
-            let take = tail.len().min(available);
-            if take > 0
-                && let Some(writer) = self.log.as_mut()
-            {
-                if writer.write_all(&tail[..take]).is_ok() {
-                    self.log_bytes += take;
-                } else {
-                    self.log_truncated = true;
-                    self.log = None;
-                }
-            }
-            if take < tail.len() {
-                self.log_truncated = true;
-            }
+        if self.log.finish().is_err() {
+            self.log.take_writer();
         }
-        if let Some(mut writer) = self.log.take()
+        if let Some(mut writer) = self.log.take_writer()
             && writer.flush().is_err()
         {
-            self.log_truncated = true;
+            self.log.mark_truncated();
         }
         let (t1, t2) = self.tail_slices();
         let tail_b64 = if t2.is_empty() {
@@ -392,7 +296,7 @@ impl SpillSink {
             omitted_bytes: self.omitted_bytes,
             total_bytes: self.total_bytes,
             log_written: self.log_written,
-            log_truncated: self.log_truncated,
+            log_truncated: self.log.truncated(),
         })
     }
 }

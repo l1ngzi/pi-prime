@@ -1,4 +1,5 @@
 use super::super::display_path;
+#[cfg(windows)]
 use super::super::platform::{self, DirEntryInfo};
 use super::super::shell_grep::{ShellGrepOptions, ShellGrepResult, shell_grep};
 use super::super::trigram::QueryPlan;

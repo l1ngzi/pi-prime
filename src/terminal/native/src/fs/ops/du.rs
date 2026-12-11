@@ -161,7 +161,21 @@ impl DuRows {
         rows
     }
 }
+#[cfg(windows)]
+type WinSubdirEntry = (u32, u32, Totals, usize);
+
+#[cfg(windows)]
+fn build_rel_utf16(scratch: &mut std::path::PathBuf, parent: &Path, name_utf16: &[u16]) {
+    use std::os::windows::ffi::OsStringExt;
+    scratch.clear();
+    if !parent.as_os_str().is_empty() {
+        scratch.push(parent);
+    }
+    scratch.push(std::ffi::OsString::from_wide(name_utf16));
+}
+
 impl DiskWalk<'_> {
+    #[cfg(not(windows))]
     fn collect(&self, path: &Path, depth: usize, dir: bool, total: Totals, order: &[usize]) {
         self.top.lock().unwrap().collect(
             self.opts,
@@ -172,6 +186,7 @@ impl DiskWalk<'_> {
             order,
         );
     }
+
     #[cfg(windows)]
     fn collect_rel(&self, rel: &Path, depth: usize, dir: bool, total: Totals, order: &[usize]) {
         self.top
@@ -179,6 +194,34 @@ impl DiskWalk<'_> {
             .unwrap()
             .collect(self.opts, rel, depth, dir, total, order);
     }
+
+    #[cfg(windows)]
+    fn unreadable_dir_totals(&self, mut item: Totals) -> Totals {
+        if self.opts.files_only_size {
+            item.logical_bytes = 0;
+            item.allocated_bytes = 0;
+        }
+        item.error_count += 1;
+        item
+    }
+
+    #[cfg(windows)]
+    fn record_dir_if_in_depth(
+        &self,
+        rel: &Path,
+        child_depth: usize,
+        total: Totals,
+        position: &mut Vec<usize>,
+    ) {
+        if child_depth <= self.opts.max_depth {
+            if self.opts.shell_order {
+                position.push(usize::MAX);
+            }
+            self.collect_rel(rel, child_depth, true, total, position);
+        }
+    }
+
+    #[cfg(not(windows))]
     fn counted(&self, e: &DirEntryInfo) -> bool {
         if self.opts.count_links || cfg!(unix) && e.nlink.is_none_or(|n| n <= 1) {
             return true;
@@ -202,7 +245,6 @@ impl DiskWalk<'_> {
             .insert((vol, id))
     }
     #[cfg(windows)]
-    #[allow(clippy::too_many_arguments)]
     fn scan_windows_dir(
         &self,
         handle: &platform::DirHandle,
@@ -211,8 +253,7 @@ impl DiskWalk<'_> {
         depth: usize,
         order: &[usize],
         volume: u64,
-    ) -> Result<(Totals, Vec<u16>, Vec<(u32, u32, Totals, usize)>)> {
-        use std::os::windows::ffi::OsStringExt;
+    ) -> Result<(Totals, Vec<u16>, Vec<WinSubdirEntry>)> {
         use std::path::PathBuf;
         check_cancel(self.cancel)?;
         if self.opts.files_only_size {
@@ -225,33 +266,30 @@ impl DiskWalk<'_> {
         } else {
             self.opts.skip_hidden
         };
+        use std::ops::ControlFlow;
         let mut names_buf: Vec<u16> = Vec::new();
-        let mut dirs: Vec<(u32, u32, Totals, usize)> = Vec::new();
+        let mut dirs: Vec<WinSubdirEntry> = Vec::new();
         let mut scratch_rel = PathBuf::new();
         let mut index: usize = 0;
-        let mut visit_err: Option<anyhow::Error> = None;
         let scan_res = platform::scan_dir_handle_streaming(handle, !self.opts.count_links, |raw| {
             let entry_index = index;
             index += 1;
-            if entry_index & 1023 == 0 {
-                if let Err(e) = check_cancel(self.cancel) {
-                    visit_err = Some(e);
-                    return Err(anyhow::anyhow!("__stop__"));
-                }
+            if entry_index & 1023 == 0
+                && let Err(e) = check_cancel(self.cancel)
+            {
+                return ControlFlow::Break(e);
             }
             if depth == 0 && self.opts.skip_root_dotfiles && raw.name_utf16.first() == Some(&46)
                 || skip_hidden && raw.is_hidden()
             {
-                return Ok(());
+                return ControlFlow::Continue(());
             }
+            let mut built_rel = false;
             if has_excludes {
-                scratch_rel.clear();
-                if !rel.as_os_str().is_empty() {
-                    scratch_rel.push(rel);
-                }
-                scratch_rel.push(std::ffi::OsString::from_wide(raw.name_utf16));
+                build_rel_utf16(&mut scratch_rel, rel, raw.name_utf16);
+                built_rel = true;
                 if self.excludes.matches(&scratch_rel) {
-                    return Ok(());
+                    return ControlFlow::Continue(());
                 }
             }
             let traversable = raw.traversable();
@@ -269,29 +307,19 @@ impl DiskWalk<'_> {
                 dirs.push((start, names_buf.len() as u32, item, entry_index));
             } else if self.counted_id(volume, raw.file_id) {
                 if self.opts.detect_links {
-                    if !has_excludes {
-                        scratch_rel.clear();
-                        if !rel.as_os_str().is_empty() {
-                            scratch_rel.push(rel);
-                        }
-                        scratch_rel.push(std::ffi::OsString::from_wide(raw.name_utf16));
+                    if !built_rel {
+                        build_rel_utf16(&mut scratch_rel, rel, raw.name_utf16);
+                        built_rel = true;
                     }
                     match platform::entry_info(&self.root.join(&scratch_rel)) {
                         Ok(exact) => item.multiple_links = exact.nlink.is_none_or(|n| n > 1),
-                        Err(e) => {
-                            visit_err = Some(e.into());
-                            return Err(anyhow::anyhow!("__stop__"));
-                        }
+                        Err(e) => return ControlFlow::Break(e.into()),
                     }
                 }
                 totals.add(item);
                 if depth < self.opts.max_depth && self.opts.include_files {
-                    if !has_excludes && !self.opts.detect_links {
-                        scratch_rel.clear();
-                        if !rel.as_os_str().is_empty() {
-                            scratch_rel.push(rel);
-                        }
-                        scratch_rel.push(std::ffi::OsString::from_wide(raw.name_utf16));
+                    if !built_rel {
+                        build_rel_utf16(&mut scratch_rel, rel, raw.name_utf16);
                     }
                     let mut position = order.to_vec();
                     if self.opts.shell_order {
@@ -302,19 +330,18 @@ impl DiskWalk<'_> {
             } else {
                 totals.multiple_links = true;
             }
-            Ok(())
+            ControlFlow::Continue(())
         });
-        if let Some(err) = visit_err {
-            return Err(err);
+        match scan_res {
+            Ok(ControlFlow::Continue(())) => Ok((totals, names_buf, dirs)),
+            Ok(ControlFlow::Break(err)) => Err(err),
+            Err(_) => {
+                totals.error_count += 1;
+                Ok((totals, Vec::new(), Vec::new()))
+            }
         }
-        if scan_res.is_err() {
-            totals.error_count += 1;
-            return Ok((totals, Vec::new(), Vec::new()));
-        }
-        Ok((totals, names_buf, dirs))
     }
     #[cfg(windows)]
-    #[allow(clippy::too_many_arguments)]
     fn visit_windows_iterative(
         &self,
         handle: platform::DirHandle,
@@ -333,7 +360,7 @@ impl DiskWalk<'_> {
             order: Vec<usize>,
             totals: Totals,
             names_buf: Vec<u16>,
-            dirs: Vec<(u32, u32, Totals, usize)>,
+            dirs: Vec<WinSubdirEntry>,
             next_dir: usize,
         }
         let has_excludes = !self.opts.exclude_globs.is_empty();
@@ -352,7 +379,7 @@ impl DiskWalk<'_> {
         }];
         while let Some(top) = stack.last_mut() {
             if top.next_dir < top.dirs.len() {
-                let (start, end, mut item, entry_index) = top.dirs[top.next_dir];
+                let (start, end, item, entry_index) = top.dirs[top.next_dir];
                 top.next_dir += 1;
                 let is_last = top.next_dir == top.dirs.len();
                 let parent_depth = top.depth;
@@ -411,23 +438,13 @@ impl DiskWalk<'_> {
                         });
                     }
                     Err(_) => {
-                        if self.opts.files_only_size {
-                            item.logical_bytes = 0;
-                            item.allocated_bytes = 0;
-                        }
-                        item.error_count += 1;
-                        if parent_depth < self.opts.max_depth {
-                            if self.opts.shell_order {
-                                child_order.push(usize::MAX);
-                            }
-                            self.collect_rel(
-                                &child_rel,
-                                parent_depth + 1,
-                                true,
-                                item,
-                                &child_order,
-                            );
-                        }
+                        let item = self.unreadable_dir_totals(item);
+                        self.record_dir_if_in_depth(
+                            &child_rel,
+                            parent_depth + 1,
+                            item,
+                            &mut child_order,
+                        );
                         top.totals.add(item);
                     }
                 }
@@ -435,15 +452,11 @@ impl DiskWalk<'_> {
                 let mut finished = stack.pop().unwrap();
                 if let Some(parent) = stack.last_mut() {
                     if parent.depth < self.opts.max_depth {
-                        if self.opts.shell_order {
-                            finished.order.push(usize::MAX);
-                        }
-                        self.collect_rel(
+                        self.record_dir_if_in_depth(
                             &finished.rel,
                             finished.depth,
-                            true,
                             finished.totals,
-                            &finished.order,
+                            &mut finished.order,
                         );
                     }
                     parent.totals.add(finished.totals);
@@ -455,7 +468,44 @@ impl DiskWalk<'_> {
         unreachable!()
     }
     #[cfg(windows)]
-    #[allow(clippy::too_many_arguments)]
+    fn visit_windows_child(
+        &self,
+        child_res: std::io::Result<platform::DirHandle>,
+        (rel, need_child_rel): (&Path, bool),
+        child_name: &[u16],
+        (item, entry_index): (Totals, usize),
+        (depth, order): (usize, &[usize]),
+        volume: u64,
+    ) -> Result<Totals> {
+        use std::os::windows::ffi::OsStringExt;
+        use std::path::PathBuf;
+        let child_rel = if need_child_rel {
+            rel.join(std::ffi::OsString::from_wide(child_name))
+        } else {
+            PathBuf::new()
+        };
+        let mut position = if self.opts.shell_order {
+            let mut p = order.to_vec();
+            p.push(entry_index);
+            p
+        } else {
+            Vec::new()
+        };
+        let total = match child_res {
+            Ok(child_handle) => self.visit_windows_handle(
+                child_handle,
+                &child_rel,
+                item,
+                depth + 1,
+                &position,
+                volume,
+            )?,
+            Err(_) => self.unreadable_dir_totals(item),
+        };
+        self.record_dir_if_in_depth(&child_rel, depth + 1, total, &mut position);
+        Ok(total)
+    }
+    #[cfg(windows)]
     fn visit_windows_handle(
         &self,
         handle: platform::DirHandle,
@@ -465,8 +515,6 @@ impl DiskWalk<'_> {
         order: &[usize],
         volume: u64,
     ) -> Result<Totals> {
-        use std::os::windows::ffi::OsStringExt;
-        use std::path::PathBuf;
         // Nested Rayon `into_par_iter` frames consume ~12 KiB each on Windows; switch to a
         // heap-backed iterative DFS at depth 32 to stay well below the 2 MiB worker stack.
         if depth >= 32 {
@@ -479,92 +527,20 @@ impl DiskWalk<'_> {
         if dirs.is_empty() {
             return Ok(totals);
         }
-        let open_and_visit = |parent: &platform::DirHandle,
-                              child_name: &[u16],
-                              mut item: Totals,
-                              entry_index: usize|
-         -> Result<Totals> {
-            check_cancel(self.cancel)?;
-            let child_rel = if need_child_rel {
-                rel.join(std::ffi::OsString::from_wide(child_name))
-            } else {
-                PathBuf::new()
-            };
-            let mut position = if self.opts.shell_order {
-                let mut p = order.to_vec();
-                p.push(entry_index);
-                p
-            } else {
-                Vec::new()
-            };
-            let total = match platform::open_dir_child(parent, child_name) {
-                Ok(child_handle) => self.visit_windows_handle(
-                    child_handle,
-                    &child_rel,
-                    item,
-                    depth + 1,
-                    &position,
-                    volume,
-                )?,
-                Err(_) => {
-                    if self.opts.files_only_size {
-                        item.logical_bytes = 0;
-                        item.allocated_bytes = 0;
-                    }
-                    item.error_count += 1;
-                    item
-                }
-            };
-            if depth < self.opts.max_depth {
-                if self.opts.shell_order {
-                    position.push(usize::MAX);
-                }
-                self.collect_rel(&child_rel, depth + 1, true, total, &position);
-            }
-            Ok(total)
-        };
         if dirs.len() == 1 {
             check_cancel(self.cancel)?;
-            let (start, end, mut item, entry_index) = dirs[0];
+            let (start, end, item, entry_index) = dirs[0];
             let child_name = &names_buf[start as usize..end as usize];
-            let child_rel = if need_child_rel {
-                rel.join(std::ffi::OsString::from_wide(child_name))
-            } else {
-                PathBuf::new()
-            };
-            let mut position = if self.opts.shell_order {
-                let mut p = order.to_vec();
-                p.push(entry_index);
-                p
-            } else {
-                Vec::new()
-            };
             let child_res = platform::open_dir_child(&handle, child_name);
             drop(handle);
-            let total = match child_res {
-                Ok(child_handle) => self.visit_windows_handle(
-                    child_handle,
-                    &child_rel,
-                    item,
-                    depth + 1,
-                    &position,
-                    volume,
-                )?,
-                Err(_) => {
-                    if self.opts.files_only_size {
-                        item.logical_bytes = 0;
-                        item.allocated_bytes = 0;
-                    }
-                    item.error_count += 1;
-                    item
-                }
-            };
-            if depth < self.opts.max_depth {
-                if self.opts.shell_order {
-                    position.push(usize::MAX);
-                }
-                self.collect_rel(&child_rel, depth + 1, true, total, &position);
-            }
+            let total = self.visit_windows_child(
+                child_res,
+                (rel, need_child_rel),
+                child_name,
+                (item, entry_index),
+                (depth, order),
+                volume,
+            )?;
             totals.add(total);
             return Ok(totals);
         }
@@ -573,8 +549,17 @@ impl DiskWalk<'_> {
         let children = dirs
             .into_par_iter()
             .map(|(start, end, item, entry_index)| -> Result<Totals> {
+                check_cancel(self.cancel)?;
                 let child_name = &names_buf[start as usize..end as usize];
-                open_and_visit(parent_handle, child_name, item, entry_index)
+                let child_res = platform::open_dir_child(parent_handle, child_name);
+                self.visit_windows_child(
+                    child_res,
+                    (rel, need_child_rel),
+                    child_name,
+                    (item, entry_index),
+                    (depth, order),
+                    volume,
+                )
             })
             .try_reduce(Totals::default, |mut a, b| {
                 a.add(b);
@@ -583,7 +568,7 @@ impl DiskWalk<'_> {
         totals.add(children);
         Ok(totals)
     }
-    #[cfg_attr(windows, allow(dead_code))]
+    #[cfg(not(windows))]
     fn scan_unix_dir(
         &self,
         path: &Path,
@@ -645,7 +630,7 @@ impl DiskWalk<'_> {
         }
         Ok((totals, dirs))
     }
-    #[cfg_attr(windows, allow(dead_code))]
+    #[cfg(not(windows))]
     fn visit_iterative(
         &self,
         path: &Path,
@@ -718,7 +703,7 @@ impl DiskWalk<'_> {
         }
         unreachable!()
     }
-    #[cfg_attr(windows, allow(dead_code))]
+    #[cfg(not(windows))]
     fn visit(
         &self,
         path: &Path,
@@ -818,15 +803,7 @@ pub fn du(
                         )
                     })?
                 }
-                Err(_) => {
-                    let mut t = Totals::entry(&info);
-                    if opts.files_only_size {
-                        t.logical_bytes = 0;
-                        t.allocated_bytes = 0;
-                    }
-                    t.error_count += 1;
-                    t
-                }
+                Err(_) => walk.unreadable_dir_totals(Totals::entry(&info)),
             }
         }
         #[cfg(not(windows))]

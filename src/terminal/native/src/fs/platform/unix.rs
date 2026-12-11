@@ -58,6 +58,35 @@ fn clear_errno() {
     }
 }
 
+trait StatU64 {
+    fn stat_u64(self) -> u64;
+}
+impl StatU64 for u64 {
+    fn stat_u64(self) -> u64 {
+        self
+    }
+}
+impl StatU64 for u32 {
+    fn stat_u64(self) -> u64 {
+        u64::from(self)
+    }
+}
+impl StatU64 for u16 {
+    fn stat_u64(self) -> u64 {
+        u64::from(self)
+    }
+}
+impl StatU64 for i32 {
+    fn stat_u64(self) -> u64 {
+        self as u64
+    }
+}
+impl StatU64 for i64 {
+    fn stat_u64(self) -> u64 {
+        self as u64
+    }
+}
+
 fn dir_entry_from_stat(name: OsString, st: &libc::stat) -> DirEntryInfo {
     let fmt = st.st_mode & libc::S_IFMT;
     DirEntryInfo {
@@ -70,8 +99,8 @@ fn dir_entry_from_stat(name: OsString, st: &libc::stat) -> DirEntryInfo {
         logical_size: u64::try_from(st.st_size).unwrap_or(0),
         allocated_size: u64::try_from(st.st_blocks).unwrap_or(0).saturating_mul(512),
         mtime_ns: i128::from(st.st_mtime) * 1_000_000_000 + i128::from(st.st_mtime_nsec),
-        file_id: Some((st.st_dev as u64, st.st_ino as u64)),
-        nlink: Some(st.st_nlink as u64),
+        file_id: Some((st.st_dev.stat_u64(), st.st_ino.stat_u64())),
+        nlink: Some(st.st_nlink.stat_u64()),
     }
 }
 

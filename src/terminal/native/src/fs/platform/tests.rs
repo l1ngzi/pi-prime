@@ -101,15 +101,16 @@ fn relative_nt_open_preserves_trailing_dots_reparse_boundaries_and_id_full() {
     let parent = open_dir_root(&root.0).unwrap();
 
     let mut seen = Vec::new();
-    scan_dir_handle_streaming(&parent, true, |raw| {
+    let flow = scan_dir_handle_streaming::<()>(&parent, true, |raw| {
         seen.push((
             String::from_utf16_lossy(raw.name_utf16),
             raw.file_id,
             raw.is_reparse_point(),
         ));
-        Ok(())
+        std::ops::ControlFlow::Continue(())
     })
     .unwrap();
+    assert_eq!(flow, std::ops::ControlFlow::Continue(()));
     assert!(seen.iter().any(|(n, id, _)| n == "sib" && *id != 0));
     assert!(seen.iter().any(|(n, id, _)| n == "sib." && *id != 0));
     assert!(seen.iter().any(|(n, _, rp)| n == "junc" && *rp));

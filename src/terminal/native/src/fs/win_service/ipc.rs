@@ -1,5 +1,6 @@
 #[cfg(test)]
 use super::super::PIPE_NAME;
+use super::super::default_true;
 use super::super::ntfs_mft::{self, NtfsVolumeManager, QueryPolicy};
 use super::super::ops::DuOptions;
 use super::super::tree::{TreeQueryOptions, TreeQueryResult};
@@ -304,23 +305,12 @@ pub(super) fn validate_client_token(tok: &OwnedHandle) -> io::Result<()> {
     let raw = tok.as_raw_handle().cast();
 
     // 1. Mandatory Integrity Level >= SECURITY_MANDATORY_MEDIUM_RID (0x2000).
-    let mut size = 0u32;
-    unsafe {
-        GetTokenInformation(raw, TokenIntegrityLevel, null_mut(), 0, &mut size);
-    }
-    if (size as usize) < size_of::<TOKEN_MANDATORY_LABEL>() {
-        return Err(access_denied());
-    }
-    let mut buf = vec![0usize; (size as usize).div_ceil(size_of::<usize>())];
-    ok(unsafe {
-        GetTokenInformation(
-            raw,
-            TokenIntegrityLevel,
-            buf.as_mut_ptr().cast(),
-            size,
-            &mut size,
-        )
-    })
+    let buf = query_token_info(
+        raw,
+        TokenIntegrityLevel,
+        size_of::<TOKEN_MANDATORY_LABEL>(),
+        size_of::<TOKEN_MANDATORY_LABEL>(),
+    )
     .map_err(|_| access_denied())?;
     let label = unsafe { &*buf.as_ptr().cast::<TOKEN_MANDATORY_LABEL>() };
     let sid = label.Label.Sid;
@@ -336,7 +326,7 @@ pub(super) fn validate_client_token(tok: &OwnedHandle) -> io::Result<()> {
         return Err(access_denied());
     }
     let rid = unsafe { *GetSidSubAuthority(sid, u32::from(sub_count - 1)) };
-    if rid < SECURITY_MANDATORY_MEDIUM_RID as u32 {
+    if rid < SECURITY_MANDATORY_MEDIUM_RID {
         return Err(access_denied());
     }
 
@@ -358,28 +348,12 @@ pub(super) fn validate_client_token(tok: &OwnedHandle) -> io::Result<()> {
     }
 
     // 3. Reject tokens carrying restricting SIDs (fail-closed on query failure, unlike IsTokenRestricted).
-    let mut rs_size = 0u32;
-    unsafe {
-        GetTokenInformation(raw, TokenRestrictedSids, null_mut(), 0, &mut rs_size);
-    }
-    if (rs_size as usize) < size_of::<u32>() {
-        return Err(access_denied());
-    }
-    let mut rs_buf = vec![
-        0usize;
-        (rs_size as usize)
-            .max(size_of::<TOKEN_GROUPS>())
-            .div_ceil(size_of::<usize>())
-    ];
-    ok(unsafe {
-        GetTokenInformation(
-            raw,
-            TokenRestrictedSids,
-            rs_buf.as_mut_ptr().cast(),
-            rs_size,
-            &mut rs_size,
-        )
-    })
+    let rs_buf = query_token_info(
+        raw,
+        TokenRestrictedSids,
+        size_of::<u32>(),
+        size_of::<TOKEN_GROUPS>(),
+    )
     .map_err(|_| access_denied())?;
     let restricted_count = unsafe { (*rs_buf.as_ptr().cast::<TOKEN_GROUPS>()).GroupCount };
     if restricted_count != 0 {
@@ -441,6 +415,28 @@ pub(super) struct Connection {
     busy: AtomicBool,
     cancel: AtomicBool,
 }
+fn run_mft_op<T>(
+    client: &Connection,
+    manager: &NtfsVolumeManager,
+    path: &Path,
+    (service_strict_acl, strict_acl): (bool, bool),
+    (warm_only, trigger_warm): (bool, bool),
+    service_stop: Option<&'static AtomicBool>,
+    query: impl FnOnce(&ntfs_mft::VolumeIndex, &CallerAuth, bool, &AtomicBool) -> Result<Option<T>>,
+) -> Result<Option<T>> {
+    let effective_strict = service_strict_acl || strict_acl;
+    let policy = QueryPolicy {
+        warm_only,
+        trigger_warm,
+    };
+    let cancel = &client.cancel;
+    client.caller_auth().and_then(|auth| {
+        manager.query_with(path, policy, cancel, service_stop, |g| {
+            query(g, &auth, effective_strict, cancel)
+        })
+    })
+}
+
 pub(super) fn handle(
     client: &Connection,
     service_strict_acl: bool,
@@ -483,7 +479,6 @@ pub(super) fn handle(
             }
         };
         client.busy.store(true, Ordering::Relaxed);
-        let cancel = &client.cancel;
         match op {
             Operation::Ping => send(
                 &mut writer,
@@ -496,24 +491,21 @@ pub(super) fn handle(
                 trigger_warm,
                 options,
             } => {
-                let effective_strict = service_strict_acl || strict_acl;
-                let policy = QueryPolicy {
-                    warm_only,
-                    trigger_warm,
-                };
-                let result = client
-                    .caller_auth()
-                    .and_then(|auth| {
-                        manager.query_with(&path, policy, cancel, service_stop, |g| {
-                            g.du(&path, &options, &auth, effective_strict, cancel)
-                        })
+                let result = run_mft_op(
+                    client,
+                    manager,
+                    &path,
+                    (service_strict_acl, strict_acl),
+                    (warm_only, trigger_warm),
+                    service_stop,
+                    |g, auth, strict, cancel| g.du(&path, &options, auth, strict, cancel),
+                )
+                .map(|r| {
+                    r.map(|mut du| {
+                        du.backend = "mft_service".into();
+                        du
                     })
-                    .map(|r| {
-                        r.map(|mut du| {
-                            du.backend = "mft_service".into();
-                            du
-                        })
-                    });
+                });
                 answer(&mut writer, id, result)?;
             }
             Operation::QueryTreeV2 {
@@ -534,26 +526,22 @@ pub(super) fn handle(
                     client.busy.store(false, Ordering::Relaxed);
                     continue;
                 }
-                let effective_strict = service_strict_acl || strict_acl;
-                let policy = QueryPolicy {
-                    warm_only,
-                    trigger_warm,
-                };
-                let result = client.caller_auth().and_then(|auth| {
-                    manager.query_with(&path, policy, cancel, service_stop, |g| {
-                        g.query_tree(&path, &options, &auth, effective_strict, cancel)
+                let result = run_mft_op(
+                    client,
+                    manager,
+                    &path,
+                    (service_strict_acl, strict_acl),
+                    (warm_only, trigger_warm),
+                    service_stop,
+                    |g, auth, strict, cancel| g.query_tree(&path, &options, auth, strict, cancel),
+                )
+                .map(|r| {
+                    r.map(|mut r| {
+                        r.backend = "mft_service".into();
+                        r
                     })
                 });
-                answer(
-                    &mut writer,
-                    id,
-                    result.map(|r| {
-                        r.map(|mut r| {
-                            r.backend = "mft_service".into();
-                            r
-                        })
-                    }),
-                )?;
+                answer(&mut writer, id, result)?;
             }
             Operation::WalkDirV2 {
                 path,
@@ -561,20 +549,16 @@ pub(super) fn handle(
                 warm_only,
                 trigger_warm,
             } => {
-                let effective_strict = service_strict_acl || strict_acl;
-                let policy = QueryPolicy {
-                    warm_only,
-                    trigger_warm,
-                };
-                answer(
-                    &mut writer,
-                    id,
-                    client.caller_auth().and_then(|auth| {
-                        manager.query_with(&path, policy, cancel, service_stop, |g| {
-                            g.walk_tree(&path, &auth, effective_strict, cancel)
-                        })
-                    }),
-                )?;
+                let result = run_mft_op(
+                    client,
+                    manager,
+                    &path,
+                    (service_strict_acl, strict_acl),
+                    (warm_only, trigger_warm),
+                    service_stop,
+                    |g, auth, strict, cancel| g.walk_tree(&path, auth, strict, cancel),
+                );
+                answer(&mut writer, id, result)?;
             }
         }
         client.busy.store(false, Ordering::Relaxed);

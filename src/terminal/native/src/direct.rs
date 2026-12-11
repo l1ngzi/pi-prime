@@ -89,6 +89,42 @@ type CacheKey = (u64, String, String);
 
 static RESOLVE_CACHE: OnceLock<Mutex<HashMap<CacheKey, CachedEntry>>> = OnceLock::new();
 
+fn lookup_resolve_cache(
+    key: &CacheKey,
+    verify_file: impl FnOnce(&Path) -> bool,
+) -> Option<Option<PathBuf>> {
+    let cache = RESOLVE_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut guard = cache.lock().ok()?;
+    let entry = guard.get(key).cloned()?;
+    let fresh = entry
+        .prefix_dirs
+        .iter()
+        .all(|(dir, stamp)| dir_mtime_ns(dir) == *stamp);
+    if fresh {
+        match (&entry.resolved, entry.resolved_stamp) {
+            (Some(path), Some(saved_stamp))
+                if verify_file(path) && file_stamp(path) == Some(saved_stamp) =>
+            {
+                return Some(Some(path.clone()));
+            }
+            (None, None) => return Some(None),
+            _ => {}
+        }
+    }
+    guard.remove(key);
+    None
+}
+
+fn store_resolve_cache(key: CacheKey, entry: CachedEntry) {
+    let cache = RESOLVE_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(mut guard) = cache.lock() {
+        if guard.len() >= 256 {
+            guard.clear();
+        }
+        guard.insert(key, entry);
+    }
+}
+
 fn hash_os_str(s: &OsStr) -> u64 {
     let mut hasher = DefaultHasher::new();
     s.hash(&mut hasher);
@@ -305,6 +341,24 @@ enum DirDecision {
 }
 
 #[cfg(windows)]
+fn decide_win_candidate(cand: PathBuf, ext_lower: &str) -> DirDecision {
+    match probe_win_file(&cand) {
+        WinProbe::File => {
+            if is_direct_win_ext(ext_lower)
+                && !is_legacy_quoting_exe(&cand)
+                && validate_win_console_pe(&cand)
+            {
+                DirDecision::Direct(cand)
+            } else {
+                DirDecision::DeferToShell
+            }
+        }
+        WinProbe::Opaque => DirDecision::DeferToShell,
+        WinProbe::Absent => DirDecision::Continue,
+    }
+}
+
+#[cfg(windows)]
 fn check_win_dir(dir: &Path, name: &str, pathext: &[String]) -> DirDecision {
     let base = dir.join(name);
     let existing_ext = base
@@ -320,34 +374,15 @@ fn check_win_dir(dir: &Path, name: &str, pathext: &[String]) -> DirDecision {
 
     // 2. If `name` already carries an extension (e.g. `git.exe`, `foo.ps1`, `foo.bar`):
     if let Some(ext) = existing_ext.as_deref() {
-        match probe_win_file(&base) {
-            WinProbe::File => {
-                if is_direct_win_ext(ext)
-                    && !is_legacy_quoting_exe(&base)
-                    && validate_win_console_pe(&base)
-                {
-                    return DirDecision::Direct(base);
-                }
-                return DirDecision::DeferToShell;
-            }
-            WinProbe::Opaque => return DirDecision::DeferToShell,
-            WinProbe::Absent => {}
+        match decide_win_candidate(base.clone(), ext) {
+            DirDecision::Continue => {}
+            hit => return hit,
         }
         // Dotted stem like `foo.bar` -> `foo.bar.exe` via PATHEXT.
         for pe in pathext {
-            let cand = append_ext(&base, pe);
-            match probe_win_file(&cand) {
-                WinProbe::File => {
-                    if is_direct_win_ext(pe)
-                        && !is_legacy_quoting_exe(&cand)
-                        && validate_win_console_pe(&cand)
-                    {
-                        return DirDecision::Direct(cand);
-                    }
-                    return DirDecision::DeferToShell;
-                }
-                WinProbe::Opaque => return DirDecision::DeferToShell,
-                WinProbe::Absent => {}
+            match decide_win_candidate(append_ext(&base, pe), pe) {
+                DirDecision::Continue => {}
+                hit => return hit,
             }
         }
         return DirDecision::Continue;
@@ -355,19 +390,9 @@ fn check_win_dir(dir: &Path, name: &str, pathext: &[String]) -> DirDecision {
 
     // 3. Extensionless name: check PATHEXT in exact order, then bare extensionless file.
     for pe in pathext {
-        let cand = append_ext(&base, pe);
-        match probe_win_file(&cand) {
-            WinProbe::File => {
-                if is_direct_win_ext(pe)
-                    && !is_legacy_quoting_exe(&cand)
-                    && validate_win_console_pe(&cand)
-                {
-                    return DirDecision::Direct(cand);
-                }
-                return DirDecision::DeferToShell;
-            }
-            WinProbe::Opaque => return DirDecision::DeferToShell,
-            WinProbe::Absent => {}
+        match decide_win_candidate(append_ext(&base, pe), pe) {
+            DirDecision::Continue => {}
+            hit => return hit,
         }
     }
     // An extensionless file in an earlier PATH directory beats a `.exe` in a later directory.
@@ -443,26 +468,10 @@ fn resolve_win_in_env(
         None
     };
 
-    if let Some(ref k) = key {
-        let cache = RESOLVE_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
-        if let Ok(mut guard) = cache.lock()
-            && let Some(entry) = guard.get(k).cloned()
-        {
-            let fresh = entry
-                .prefix_dirs
-                .iter()
-                .all(|(dir, stamp)| dir_mtime_ns(dir) == *stamp);
-            if fresh {
-                match (&entry.resolved, entry.resolved_stamp) {
-                    (Some(path), Some(saved_stamp)) if file_stamp(path) == Some(saved_stamp) => {
-                        return Some(path.clone());
-                    }
-                    (None, None) => return None,
-                    _ => {}
-                }
-            }
-            guard.remove(k);
-        }
+    if let Some(ref k) = key
+        && let Some(cached) = lookup_resolve_cache(k, |_| true)
+    {
+        return cached;
     }
 
     // PowerShell NEVER resolves bare command names from cwd unless cwd is in PATH.
@@ -496,20 +505,14 @@ fn resolve_win_in_env(
     if let Some(k) = key
         && !hit_unc
     {
-        let cache = RESOLVE_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
-        if let Ok(mut guard) = cache.lock() {
-            if guard.len() >= 256 {
-                guard.clear();
-            }
-            guard.insert(
-                k,
-                CachedEntry {
-                    resolved: resolved.clone(),
-                    resolved_stamp,
-                    prefix_dirs,
-                },
-            );
-        }
+        store_resolve_cache(
+            k,
+            CachedEntry {
+                resolved: resolved.clone(),
+                resolved_stamp,
+                prefix_dirs,
+            },
+        );
     }
 
     resolved
@@ -587,28 +590,10 @@ fn resolve_unix_in_env(
         None
     };
 
-    if let Some(ref k) = key {
-        let cache = RESOLVE_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
-        if let Ok(mut guard) = cache.lock()
-            && let Some(entry) = guard.get(k).cloned()
-        {
-            let fresh = entry
-                .prefix_dirs
-                .iter()
-                .all(|(dir, stamp)| dir_mtime_ns(dir) == *stamp);
-            if fresh {
-                match (&entry.resolved, entry.resolved_stamp) {
-                    (Some(path), Some(saved_stamp))
-                        if is_unix_executable(path) && file_stamp(path) == Some(saved_stamp) =>
-                    {
-                        return Some(path.clone());
-                    }
-                    (None, None) => return None,
-                    _ => {}
-                }
-            }
-            guard.remove(k);
-        }
+    if let Some(ref k) = key
+        && let Some(cached) = lookup_resolve_cache(k, is_unix_executable)
+    {
+        return cached;
     }
 
     let mut prefix_dirs = Vec::new();
@@ -637,20 +622,14 @@ fn resolve_unix_in_env(
     if let Some(k) = key
         && !saw_nonexec_shadow
     {
-        let cache = RESOLVE_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
-        if let Ok(mut guard) = cache.lock() {
-            if guard.len() >= 256 {
-                guard.clear();
-            }
-            guard.insert(
-                k,
-                CachedEntry {
-                    resolved: resolved.clone(),
-                    resolved_stamp,
-                    prefix_dirs,
-                },
-            );
-        }
+        store_resolve_cache(
+            k,
+            CachedEntry {
+                resolved: resolved.clone(),
+                resolved_stamp,
+                prefix_dirs,
+            },
+        );
     }
 
     resolved
@@ -703,34 +682,45 @@ pub fn is_fallback_spawn_error(err: &std::io::Error) -> bool {
         return true;
     }
     #[cfg(windows)]
-    if matches!(
-        err.raw_os_error(),
-        Some(
-            2 | 3
-                | 5
-                | 32
-                | 182
-                | 188
-                | 190
-                | 191
-                | 192
-                | 193
-                | 198
-                | 199
-                | 200
-                | 201
-                | 202
-                | 216
-                | 740
-                | 1260
-                | 1920
-                | 1921
-                | 14001
-        )
-    ) {
-        // Win32 CreateProcessW loader/access errors (not found, access/policy denied,
-        // sharing violation, bad/mismatched image format, UAC elevation, AppExecLink, SxS 14001).
-        return true;
+    {
+        use winapi::shared::winerror::{
+            ERROR_ACCESS_DENIED, ERROR_ACCESS_DISABLED_BY_POLICY,
+            ERROR_AUTODATASEG_EXCEEDS_64k as ERROR_AUTODATASEG_EXCEEDS_64K, ERROR_BAD_EXE_FORMAT,
+            ERROR_CANT_ACCESS_FILE, ERROR_CANT_RESOLVE_FILENAME, ERROR_ELEVATION_REQUIRED,
+            ERROR_EXE_MACHINE_TYPE_MISMATCH, ERROR_EXE_MARKED_INVALID, ERROR_FILE_NOT_FOUND,
+            ERROR_INFLOOP_IN_RELOC_CHAIN, ERROR_INVALID_EXE_SIGNATURE, ERROR_INVALID_MODULETYPE,
+            ERROR_INVALID_ORDINAL, ERROR_INVALID_SEGDPL, ERROR_INVALID_STARTING_CODESEG,
+            ERROR_PATH_NOT_FOUND, ERROR_RELOC_CHAIN_XEEDS_SEGLIM, ERROR_RING2SEG_MUST_BE_MOVABLE,
+            ERROR_SHARING_VIOLATION, ERROR_SXS_CANT_GEN_ACTCTX,
+        };
+        if matches!(
+            err.raw_os_error().and_then(|c| u32::try_from(c).ok()),
+            Some(
+                ERROR_FILE_NOT_FOUND
+                    | ERROR_PATH_NOT_FOUND
+                    | ERROR_ACCESS_DENIED
+                    | ERROR_SHARING_VIOLATION
+                    | ERROR_INVALID_ORDINAL
+                    | ERROR_INVALID_STARTING_CODESEG
+                    | ERROR_INVALID_MODULETYPE
+                    | ERROR_INVALID_EXE_SIGNATURE
+                    | ERROR_EXE_MARKED_INVALID
+                    | ERROR_BAD_EXE_FORMAT
+                    | ERROR_INVALID_SEGDPL
+                    | ERROR_AUTODATASEG_EXCEEDS_64K
+                    | ERROR_RING2SEG_MUST_BE_MOVABLE
+                    | ERROR_RELOC_CHAIN_XEEDS_SEGLIM
+                    | ERROR_INFLOOP_IN_RELOC_CHAIN
+                    | ERROR_EXE_MACHINE_TYPE_MISMATCH
+                    | ERROR_ELEVATION_REQUIRED
+                    | ERROR_ACCESS_DISABLED_BY_POLICY
+                    | ERROR_CANT_ACCESS_FILE
+                    | ERROR_CANT_RESOLVE_FILENAME
+                    | ERROR_SXS_CANT_GEN_ACTCTX
+            )
+        ) {
+            return true;
+        }
     }
     false
 }

@@ -345,57 +345,50 @@ pub(super) fn start(service: &Sc) -> Result<()> {
     start_expecting(service, Some(VERSION)).map(|_| ())
 }
 
-// The mutex spans file publication, SCM configuration and the startup probe.
-pub(super) struct Maintenance(OwnedHandle);
-impl Maintenance {
-    pub(super) fn lock() -> Result<Self> {
-        let sd = descriptor("D:P(A;;GA;;;SY)(A;;GA;;;BA)")?;
-        let h = owned(unsafe {
-            CreateMutexW(
-                &mut security(&sd),
-                0,
-                wide(r"Global\pi-prime-fs-svc-maintenance").as_ptr(),
-            )
-        })?;
+pub(super) struct NamedMutex(OwnedHandle);
+
+impl NamedMutex {
+    pub(super) fn lock(
+        name: &str,
+        timeout_ms: u32,
+        sddl: Option<&str>,
+        timeout_msg: &'static str,
+    ) -> Result<Self> {
+        let sd = sddl.map(descriptor).transpose()?;
+        let mut sa = sd.as_ref().map(security);
+        let sa_ptr = sa.as_mut().map_or(null_mut(), |a| a as *mut _);
+        let h = owned(unsafe { CreateMutexW(sa_ptr, 0, wide(name).as_ptr()) })?;
         ensure!(
             matches!(
-                unsafe { WaitForSingleObject(h.as_raw_handle().cast(), 30000) },
+                unsafe { WaitForSingleObject(h.as_raw_handle().cast(), timeout_ms) },
                 WAIT_OBJECT_0 | WAIT_ABANDONED
             ),
-            "Timed out waiting for another service installation"
+            "{timeout_msg}"
         );
         Ok(Self(h))
     }
-}
-impl Drop for Maintenance {
-    fn drop(&mut self) {
-        unsafe {
-            ReleaseMutex(self.0.as_raw_handle().cast());
-        }
+
+    // The maintenance mutex spans file publication, SCM configuration, and startup probing.
+    pub(super) fn lock_maintenance() -> Result<Self> {
+        Self::lock(
+            r"Global\pi-prime-fs-svc-maintenance",
+            30_000,
+            Some("D:P(A;;GA;;;SY)(A;;GA;;;BA)"),
+            "Timed out waiting for another service installation",
+        )
+    }
+
+    pub(super) fn lock_local_ensure() -> Result<Self> {
+        Self::lock(
+            r"Local\pi-prime-fs-svc-ensure",
+            60_000,
+            None,
+            "Timed out waiting for another startup service check",
+        )
     }
 }
 
-pub(super) struct LocalEnsureLock(OwnedHandle);
-impl LocalEnsureLock {
-    pub(super) fn lock() -> Result<Self> {
-        let h = owned(unsafe {
-            CreateMutexW(
-                null_mut(),
-                0,
-                wide(r"Local\pi-prime-fs-svc-ensure").as_ptr(),
-            )
-        })?;
-        ensure!(
-            matches!(
-                unsafe { WaitForSingleObject(h.as_raw_handle().cast(), 60_000) },
-                WAIT_OBJECT_0 | WAIT_ABANDONED
-            ),
-            "Timed out waiting for another startup service check"
-        );
-        Ok(Self(h))
-    }
-}
-impl Drop for LocalEnsureLock {
+impl Drop for NamedMutex {
     fn drop(&mut self) {
         unsafe {
             ReleaseMutex(self.0.as_raw_handle().cast());
@@ -509,7 +502,7 @@ pub(super) fn needs_ensure_elevation(request_strict_acl: bool) -> Result<bool> {
 }
 
 pub(super) fn install(target: &Path, sid: &str, strict_acl: bool) -> Result<()> {
-    let _maintenance = Maintenance::lock()?;
+    let _maintenance = NamedMutex::lock_maintenance()?;
     install_locked(target, sid, None, strict_acl)
 }
 
@@ -519,7 +512,13 @@ pub(super) fn ensure_service(
     request_strict_acl: bool,
 ) -> Result<()> {
     use std::cmp::Ordering;
-    let _maintenance = Maintenance::lock()?;
+    let strict_or_skip = |reason: &str| -> Result<()> {
+        if request_strict_acl {
+            bail!("Cannot apply --strict-acl: {reason}");
+        }
+        Ok(())
+    };
+    let _maintenance = NamedMutex::lock_maintenance()?;
     let scm = Sc::manager(SC_MANAGER_CONNECT | SC_MANAGER_CREATE_SERVICE)?;
     let access = SERVICE_QUERY_STATUS | SERVICE_QUERY_CONFIG | SERVICE_START;
     let Some(service) = scm.service(access)? else {
@@ -528,30 +527,19 @@ pub(super) fn ensure_service(
     };
     let Ok(cfg) = service.config() else {
         // Cannot inspect existing SCM configuration; never modify automatically.
-        if request_strict_acl {
-            bail!("Cannot apply --strict-acl: unable to query existing SCM service configuration");
-        }
-        return Ok(());
+        return strict_or_skip("unable to query existing SCM service configuration");
     };
     // Only manage standard pi-prime services owned by this caller (auto-start LocalSystem,
     // normal error control, `--fs-service --user-sid <caller_sid> [--strict-acl]`). Never touch
     // admin-disabled, manual-start, custom-account, or other-user registrations.
     let Some(img) = cfg.is_managed_by(caller_sid) else {
-        if request_strict_acl {
-            bail!(
-                "Cannot apply --strict-acl: existing service is unmanaged or belongs to another account"
-            );
-        }
-        return Ok(());
+        return strict_or_skip("existing service is unmanaged or belongs to another account");
     };
     let existing_strict = cfg.strict_acl();
     let effective_strict = existing_strict || request_strict_acl;
     // Verify the registered image, its own owner/DACL, and its ancestor ACLs BEFORE starting or replacing it.
     let Ok(image_guards) = verify_service_image(&img) else {
-        if request_strict_acl {
-            bail!("Cannot apply --strict-acl: existing service image failed security verification");
-        }
-        return Ok(());
+        return strict_or_skip("existing service image failed security verification");
     };
     let mut state = service.status()?;
     if state.dwCurrentState == SERVICE_START_PENDING {
@@ -566,47 +554,29 @@ pub(super) fn ensure_service(
             Ok(info) => Some(info),
             // If starting failed or timed out before reporting its version, never overwrite
             // automatically (could downgrade a newer binary or fight an admin policy).
-            Err(e) => {
-                if request_strict_acl {
-                    return Err(e.context("Cannot apply --strict-acl: failed to start service"));
-                }
-                return Ok(());
+            Err(e) if request_strict_acl => {
+                return Err(e.context("Cannot apply --strict-acl: failed to start service"));
             }
+            Err(_) => return Ok(()),
         },
         SERVICE_RUNNING => {
             // Fail closed if we cannot confirm the running process matches SCM's configured image,
             // so a newer binary already staged pending restart is never overwritten.
             let Some(running_img) = process_image_path(state.dwProcessId) else {
-                if request_strict_acl {
-                    bail!("Cannot apply --strict-acl: unable to verify running service image");
-                }
-                return Ok(());
+                return strict_or_skip("unable to verify running service image");
             };
             if !identical_path(&running_img, &img) {
-                if request_strict_acl {
-                    bail!(
-                        "Cannot apply --strict-acl: running service binary does not match SCM config"
-                    );
-                }
-                return Ok(());
+                return strict_or_skip("running service binary does not match SCM config");
             }
             let deadline = Instant::now() + Duration::from_millis(500);
             MftClient::connect(PIPE_NAME, CONNECT_MS, Some(state.dwProcessId))
                 .and_then(|mut c| c.ping_info(deadline))
                 .ok()
         }
-        _ => {
-            if request_strict_acl {
-                bail!("Cannot apply --strict-acl: service is not in a manageable state");
-            }
-            return Ok(());
-        }
+        _ => return strict_or_skip("service is not in a manageable state"),
     };
     let Some((live, live_strict)) = live_info else {
-        if request_strict_acl {
-            bail!("Cannot apply --strict-acl: running service pipe did not respond to ping");
-        }
-        return Ok(());
+        return strict_or_skip("running service pipe did not respond to ping");
     };
     let needs_tighten = effective_strict && (!existing_strict || live_strict != Some(true));
     if live == VERSION && !needs_tighten {
@@ -629,14 +599,12 @@ pub(super) fn ensure_service(
         }
         // Never downgrade a newer or non-semver custom service automatically; fail closed if
         // `--strict-acl` was explicitly requested and is not live.
-        _ => {
-            if request_strict_acl && live_strict != Some(true) {
-                bail!(
-                    "Cannot apply --strict-acl to newer or custom service {live} from helper {VERSION}"
-                );
-            }
-            Ok(())
+        _ if request_strict_acl && live_strict != Some(true) => {
+            bail!(
+                "Cannot apply --strict-acl to newer or custom service {live} from helper {VERSION}"
+            );
         }
+        _ => Ok(()),
     }
 }
 
@@ -761,7 +729,7 @@ pub(super) fn install_locked(
     Ok(())
 }
 pub(super) fn uninstall() -> Result<()> {
-    let _maintenance = Maintenance::lock()?;
+    let _maintenance = NamedMutex::lock_maintenance()?;
     let scm = Sc::manager(SC_MANAGER_CONNECT)?;
     if let Some(service) =
         scm.service(DELETE | SERVICE_QUERY_STATUS | SERVICE_QUERY_CONFIG | SERVICE_STOP)?
@@ -843,7 +811,7 @@ pub(crate) fn run(mode: &str, args: &[OsString]) -> Result<()> {
                 // Serialize concurrent unprivileged `--ensure-service` startups per user session
                 // so two Pi windows opening together only trigger one UAC prompt.
                 let _ensure_guard = if mode == "--ensure-service" {
-                    let guard = LocalEnsureLock::lock()?;
+                    let guard = NamedMutex::lock_local_ensure()?;
                     if !needs_ensure_elevation(strict_acl)? {
                         return Ok(());
                     }

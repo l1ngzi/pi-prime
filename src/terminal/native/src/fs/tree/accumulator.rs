@@ -62,6 +62,29 @@ impl Rows {
             Self::Bottom(h) => h.len(),
         }
     }
+
+    pub(super) fn would_reject(
+        &self,
+        cap: usize,
+        key: &SortKey,
+        order: &[usize],
+        descending: bool,
+    ) -> bool {
+        match self {
+            Self::Top(h) => {
+                h.len() == cap
+                    && h.peek()
+                        .is_some_and(|last| Ranked::cmp_parts(key, order, descending, last).is_ge())
+            }
+            Self::Bottom(h) => {
+                h.len() == cap
+                    && h.peek().is_some_and(|Reverse(first)| {
+                        Ranked::cmp_parts(key, order, descending, first).is_le()
+                    })
+            }
+            Self::All(_) => false,
+        }
+    }
     pub(super) fn push(&mut self, row: Ranked, cap: usize, ordered: bool) {
         if let Self::All(v) = self {
             if v.len() < cap {
@@ -316,41 +339,13 @@ pub(in crate::fs) fn normalized(path: &Path) -> Result<std::borrow::Cow<'_, str>
     })
 }
 
-pub(super) fn lossy_normalized(path: &Path) -> std::borrow::Cow<'_, str> {
-    let s = path.to_string_lossy();
-    if cfg!(windows) && s.contains('\\') {
-        s.replace('\\', "/").into()
-    } else {
-        s
-    }
-}
-
-pub(super) fn unordered_early_stop_limit(opts: &TreeQueryOptions) -> Option<usize> {
+pub(super) fn early_stop_limit_for(opts: &TreeQueryOptions, sort_by: &str) -> Option<usize> {
     if !opts.early_stop
         || opts.mode != "entries"
         || opts.powershell_order
         || opts.directory_order
         || opts.sort_directory_names
-        || opts.sort_by != "none"
-        || opts.tail.is_some()
-    {
-        return None;
-    }
-    let limit = opts.limit.filter(|&n| n > 0)?;
-    let k = opts.skip.checked_add(limit)?;
-    if opts.max_collect.is_some_and(|mc| mc < k) {
-        return None;
-    }
-    Some(k)
-}
-
-pub(super) fn traversal_early_stop_limit(opts: &TreeQueryOptions) -> Option<usize> {
-    if !opts.early_stop
-        || opts.mode != "entries"
-        || opts.powershell_order
-        || opts.directory_order
-        || opts.sort_directory_names
-        || opts.sort_by != "traversal"
+        || opts.sort_by != sort_by
         || opts.tail.is_some()
     {
         return None;

@@ -651,11 +651,11 @@ impl TrigramIndex {
         let mut new_slot_to_ext = Vec::with_capacity(self.live_docs);
         let mut new_slot_grams = Vec::with_capacity(self.live_docs);
         let mut new_ext_to_slot = HashMap::with_capacity_and_hasher(self.live_docs, BuildU32Hasher);
-        for old_slot in 0..old_len {
+        for (old_slot, slot_remap) in remap.iter_mut().enumerate().take(old_len) {
             if self.is_live(old_slot as u32) {
                 let new_slot = new_slot_to_ext.len() as u32;
                 let ext = self.slot_to_ext[old_slot];
-                remap[old_slot] = new_slot;
+                *slot_remap = new_slot;
                 new_slot_to_ext.push(ext);
                 new_slot_grams.push(self.slot_grams[old_slot]);
                 new_ext_to_slot.insert(ext, new_slot);

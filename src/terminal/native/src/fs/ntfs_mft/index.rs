@@ -54,6 +54,15 @@ impl Seen {
     }
 }
 
+struct TreeWalkCtx<'a> {
+    query: &'a Query,
+    opts: &'a TreeQueryOptions,
+    auth: &'a CallerAuth,
+    strict_acl: bool,
+    needs_rel: bool,
+    cancel: &'a AtomicBool,
+}
+
 impl VolumeIndex {
     pub(super) fn build(
         letter: u8,
@@ -374,20 +383,25 @@ impl VolumeIndex {
             .iter()
             .all(|&e| self.edge(id, e).is_none())
     }
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn visit_tree_iterative(
+    fn sort_edges_ordinal(&self, id: u32) -> Vec<Edge> {
+        let mut edges = self.children[id as usize].clone();
+        // Match NTFS B-tree directory enumeration order (case-insensitive ordinal).
+        edges.sort_unstable_by(|&a, &b| match (self.edge(id, a), self.edge(id, b)) {
+            (Some((_, sa)), Some((_, sb))) => ordinal_cmp(sa, sb).then_with(|| sa.cmp(sb)),
+            (Some(_), None) => std::cmp::Ordering::Less,
+            (None, Some(_)) => std::cmp::Ordering::Greater,
+            (None, None) => std::cmp::Ordering::Equal,
+        });
+        edges
+    }
+
+    fn visit_tree_iterative(
         &self,
-        query: &Query,
-        opts: &TreeQueryOptions,
+        ctx: &TreeWalkCtx<'_>,
         guard: Option<&ImpersonationGuard>,
-        strict_acl: bool,
-        id: u32,
-        handle: Option<OwnedHandle>,
-        rel: &Path,
-        base_depth: usize,
-        needs_rel: bool,
+        (id, handle): (u32, Option<OwnedHandle>),
+        (rel, base_depth): (&Path, usize),
         ancestors: &mut Vec<u32>,
-        cancel: &AtomicBool,
         acc: &mut Accumulator,
     ) -> Result<()> {
         struct IterFrame {
@@ -396,7 +410,7 @@ impl VolumeIndex {
             next: usize,
         }
         let saved_ancestors = ancestors.len();
-        let mut cur_rel = if needs_rel {
+        let mut cur_rel = if ctx.needs_rel {
             rel.to_path_buf()
         } else {
             PathBuf::new()
@@ -411,11 +425,11 @@ impl VolumeIndex {
             if stack.is_empty() {
                 break Ok(());
             }
-            if let Err(e) = check_cancel(cancel) {
+            if let Err(e) = check_cancel(ctx.cancel) {
                 break Err(e);
             }
             let entry_depth = base_depth + stack.len();
-            let can_descend = opts.max_depth.is_none_or(|n| entry_depth < n);
+            let can_descend = ctx.opts.max_depth.is_none_or(|n| entry_depth < n);
             let top = stack.last_mut().unwrap();
             let parent_id = top.id;
             let children = &self.children[parent_id as usize];
@@ -423,14 +437,14 @@ impl VolumeIndex {
                 stack.pop();
                 if !stack.is_empty() {
                     ancestors.pop();
-                    if needs_rel {
+                    if ctx.needs_rel {
                         cur_rel.pop();
                     }
                 }
                 continue;
             }
-            if query.unordered_early_stop_reached() {
-                query.note_early_stop_skip();
+            if ctx.query.unordered_early_stop_reached() {
+                ctx.query.mark_early_stopped();
                 break Ok(());
             }
             let edge = children[top.next];
@@ -440,19 +454,18 @@ impl VolumeIndex {
                 continue;
             };
             let view = child.raw_view(name);
-            if query.prune_raw(&cur_rel, &mut scratch_rel, &view) {
+            if ctx.query.prune_raw(&cur_rel, &mut scratch_rel, &view) {
                 continue;
             }
             let parent_handle = stack.last().unwrap().handle.as_ref();
-            if let Err(e) = query.record_raw_into(
+            if let Err(e) = ctx.query.record_raw_into(
                 acc,
                 &cur_rel,
                 &mut scratch_rel,
                 &view,
-                entry_depth,
-                &[],
+                (entry_depth, &[]),
                 || {
-                    if strict_acl {
+                    if ctx.strict_acl {
                         let g = guard.context("Missing caller impersonation guard")?;
                         self.open_child(g, parent_handle, name, edge.child)?;
                     }
@@ -462,7 +475,7 @@ impl VolumeIndex {
                 break Err(e);
             }
             if can_descend && child.directory() && !ancestors.contains(&edge.child) {
-                let child_res = if strict_acl {
+                let child_res = if ctx.strict_acl {
                     let parent_handle = stack.last().unwrap().handle.as_ref();
                     let g = guard.context("Missing caller impersonation guard");
                     let res = g.and_then(|g| self.open_child(g, parent_handle, name, edge.child));
@@ -477,7 +490,7 @@ impl VolumeIndex {
                 match child_res {
                     Ok(child_handle) => {
                         ancestors.push(edge.child);
-                        if needs_rel {
+                        if ctx.needs_rel {
                             cur_rel.push(OsString::from_wide(name));
                         }
                         stack.push(IterFrame {
@@ -486,7 +499,8 @@ impl VolumeIndex {
                             next: 0,
                         });
                     }
-                    Err(e) if opts.ignore_errors && e.downcast_ref::<io::Error>().is_some() => {}
+                    Err(e) if ctx.opts.ignore_errors && e.downcast_ref::<io::Error>().is_some() => {
+                    }
                     Err(e) => break Err(e),
                 }
             }
@@ -494,21 +508,14 @@ impl VolumeIndex {
         ancestors.truncate(saved_ancestors);
         result
     }
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn visit_tree_parallel(
+
+    fn visit_tree_parallel(
         &self,
-        query: &Query,
-        opts: &TreeQueryOptions,
-        auth: &CallerAuth,
+        ctx: &TreeWalkCtx<'_>,
         guard: Option<&ImpersonationGuard>,
-        strict_acl: bool,
-        mut id: u32,
-        mut handle: Option<OwnedHandle>,
-        rel: &Path,
-        mut depth: usize,
-        needs_rel: bool,
+        (mut id, mut handle): (u32, Option<OwnedHandle>),
+        (rel, mut depth): (&Path, usize),
         ancestors: &mut Vec<u32>,
-        cancel: &AtomicBool,
         acc: &mut Accumulator,
     ) -> Result<()> {
         let saved_ancestors = ancestors.len();
@@ -516,51 +523,54 @@ impl VolumeIndex {
         let mut scratch_rel = PathBuf::new();
         let mut subdirs: Vec<(u32, &[u16])> = Vec::new();
         let result: Result<()> = loop {
-            if let Err(e) = check_cancel(cancel) {
+            if let Err(e) = check_cancel(ctx.cancel) {
                 break Err(e);
             }
-            if query.unordered_early_stop_reached() {
-                query.note_early_stop_skip();
+            if ctx.query.unordered_early_stop_reached() {
+                ctx.query.mark_early_stopped();
                 break Ok(());
             }
             if depth >= MAX_RELATIVE_HANDLE_DEPTH {
                 let cur_rel = owned_rel.as_deref().unwrap_or(rel);
                 break self.visit_tree_iterative(
-                    query, opts, guard, strict_acl, id, handle, cur_rel, depth, needs_rel,
-                    ancestors, cancel, acc,
+                    ctx,
+                    guard,
+                    (id, handle),
+                    (cur_rel, depth),
+                    ancestors,
+                    acc,
                 );
             }
             let cur_rel = owned_rel.as_deref().unwrap_or(rel);
-            let can_descend = opts.max_depth.is_none_or(|n| depth + 1 < n);
+            let can_descend = ctx.opts.max_depth.is_none_or(|n| depth + 1 < n);
             subdirs.clear();
             let mut iter_err: Option<anyhow::Error> = None;
             for (idx, &edge) in self.children[id as usize].iter().enumerate() {
                 if idx & 1023 == 0
-                    && let Err(e) = check_cancel(cancel)
+                    && let Err(e) = check_cancel(ctx.cancel)
                 {
                     iter_err = Some(e);
                     break;
                 }
-                if query.unordered_early_stop_reached() {
-                    query.note_early_stop_skip();
+                if ctx.query.unordered_early_stop_reached() {
+                    ctx.query.mark_early_stopped();
                     break;
                 }
                 let Some((child, name)) = self.edge(id, edge) else {
                     continue;
                 };
                 let view = child.raw_view(name);
-                if query.prune_raw(cur_rel, &mut scratch_rel, &view) {
+                if ctx.query.prune_raw(cur_rel, &mut scratch_rel, &view) {
                     continue;
                 }
-                if let Err(e) = query.record_raw_into(
+                if let Err(e) = ctx.query.record_raw_into(
                     acc,
                     cur_rel,
                     &mut scratch_rel,
                     &view,
-                    depth + 1,
-                    &[],
+                    (depth + 1, &[]),
                     || {
-                        if strict_acl {
+                        if ctx.strict_acl {
                             let g = guard.context("Missing caller impersonation guard")?;
                             self.open_child(g, handle.as_ref(), name, edge.child)?;
                         }
@@ -580,13 +590,13 @@ impl VolumeIndex {
             if subdirs.is_empty() {
                 break Ok(());
             }
-            if query.unordered_early_stop_reached() {
-                query.note_early_stop_skip();
+            if ctx.query.unordered_early_stop_reached() {
+                ctx.query.mark_early_stopped();
                 break Ok(());
             }
             if subdirs.len() == 1 {
                 let (child_id, child_name) = subdirs[0];
-                if strict_acl {
+                if ctx.strict_acl {
                     let g = match guard.context("Missing caller impersonation guard") {
                         Ok(g) => g,
                         Err(e) => break Err(e),
@@ -595,13 +605,16 @@ impl VolumeIndex {
                     drop(handle);
                     match child_res {
                         Ok(h) => handle = h,
-                        Err(e) if opts.ignore_errors && e.downcast_ref::<io::Error>().is_some() => {
+                        Err(e)
+                            if ctx.opts.ignore_errors
+                                && e.downcast_ref::<io::Error>().is_some() =>
+                        {
                             break Ok(());
                         }
                         Err(e) => break Err(e),
                     }
                 }
-                if needs_rel {
+                if ctx.needs_rel {
                     let buf = owned_rel.get_or_insert_with(|| rel.to_path_buf());
                     buf.push(OsString::from_wide(child_name));
                 }
@@ -616,14 +629,14 @@ impl VolumeIndex {
             let reduced = subdirs
                 .into_par_iter()
                 .try_fold(
-                    || query.new_accumulator(),
+                    || ctx.query.new_accumulator(),
                     |mut local, (child_id, child_name)| -> Result<Accumulator> {
-                        let (worker_guard, child_handle) = if strict_acl {
-                            let g = auth.impersonate()?;
+                        let (worker_guard, child_handle) = if ctx.strict_acl {
+                            let g = ctx.auth.impersonate()?;
                             let h = match self.open_child(&g, parent_handle, child_name, child_id) {
                                 Ok(h) => h,
                                 Err(e)
-                                    if opts.ignore_errors
+                                    if ctx.opts.ignore_errors
                                         && e.downcast_ref::<io::Error>().is_some() =>
                                 {
                                     return Ok(local);
@@ -637,37 +650,23 @@ impl VolumeIndex {
                         let mut child_ancestors = Vec::with_capacity(ancestors_slice.len() + 1);
                         child_ancestors.extend_from_slice(ancestors_slice);
                         child_ancestors.push(child_id);
-                        if needs_rel {
+                        if ctx.needs_rel {
                             let child_rel = cur_rel.join(OsString::from_wide(child_name));
                             self.visit_tree_parallel(
-                                query,
-                                opts,
-                                auth,
+                                ctx,
                                 worker_guard.as_ref(),
-                                strict_acl,
-                                child_id,
-                                child_handle,
-                                &child_rel,
-                                depth + 1,
-                                true,
+                                (child_id, child_handle),
+                                (&child_rel, depth + 1),
                                 &mut child_ancestors,
-                                cancel,
                                 &mut local,
                             )?;
                         } else {
                             self.visit_tree_parallel(
-                                query,
-                                opts,
-                                auth,
+                                ctx,
                                 worker_guard.as_ref(),
-                                strict_acl,
-                                child_id,
-                                child_handle,
-                                Path::new(""),
-                                depth + 1,
-                                false,
+                                (child_id, child_handle),
+                                (Path::new(""), depth + 1),
                                 &mut child_ancestors,
-                                cancel,
                                 &mut local,
                             )?;
                         }
@@ -675,247 +674,239 @@ impl VolumeIndex {
                     },
                 )
                 .try_reduce(
-                    || query.new_accumulator(),
+                    || ctx.query.new_accumulator(),
                     |mut a, b| {
-                        query.merge_into(&mut a, b)?;
+                        ctx.query.merge_into(&mut a, b)?;
                         Ok(a)
                     },
                 );
             break match reduced {
-                Ok(r) => query.merge_into(acc, r),
+                Ok(r) => ctx.query.merge_into(acc, r),
                 Err(e) => Err(e),
             };
         };
         ancestors.truncate(saved_ancestors);
         result
     }
-    pub fn query_tree(
+
+    fn query_tree_unordered(
         &self,
-        path: &Path,
+        query: Query,
         opts: &TreeQueryOptions,
         auth: &CallerAuth,
         strict_acl: bool,
+        (root, root_handle): (u32, Option<OwnedHandle>),
         cancel: &AtomicBool,
     ) -> Result<Option<TreeQueryResult>> {
-        let Some(root) = self.path_id(path) else {
-            return Ok(None);
+        let root_handle = if strict_acl { root_handle } else { None };
+        let ctx = TreeWalkCtx {
+            query: &query,
+            opts,
+            auth,
+            strict_acl,
+            needs_rel: query.needs_rel_path(),
+            cancel,
         };
-        let node = self.nodes[root as usize].as_ref().unwrap();
-        let query = Query::new(path, opts)?;
-        let guard = auth.impersonate()?;
-        let root_handle = self.open_root(&guard, path, root)?;
-        let name: Vec<_> = path.file_name().unwrap_or_default().encode_wide().collect();
-        let info = node.entry(&name, root, self.serial);
-        query.record(Path::new(""), &info, 0, &[], || Ok(self.dir_is_empty(root)))?;
-        if !node.directory() || opts.max_depth == Some(0) {
+        let mut acc = query.new_accumulator();
+        mft_query_pool().install(|| -> Result<()> {
+            let worker_guard = if strict_acl {
+                Some(auth.impersonate()?)
+            } else {
+                None
+            };
+            let mut ancestors = vec![root];
+            self.visit_tree_parallel(
+                &ctx,
+                worker_guard.as_ref(),
+                (root, root_handle),
+                (Path::new(""), 0),
+                &mut ancestors,
+                &mut acc,
+            )
+        })?;
+        query.merge_directory(acc)?;
+        Ok(Some(query.finish_with_cancel("mft", cancel)?))
+    }
+
+    fn query_tree_gci(
+        &self,
+        query: Query,
+        opts: &TreeQueryOptions,
+        guard: Option<ImpersonationGuard>,
+        root: u32,
+        mut root_handle: Option<OwnedHandle>,
+        cancel: &AtomicBool,
+    ) -> Result<Option<TreeQueryResult>> {
+        let early_stop_k = query.early_stop_limit();
+        let root_matched = query.matched_count();
+        if early_stop_k.is_some_and(|k| root_matched >= k) {
+            query.mark_early_stopped();
             return Ok(Some(query.finish_with_cancel("mft", cancel)?));
         }
-        if query.unordered_early_stop_reached() {
-            query.note_early_stop_skip();
-            return Ok(Some(query.finish_with_cancel("mft", cancel)?));
+        struct GciFrame {
+            id: u32,
+            parent_handle: Option<Arc<OwnedHandle>>,
+            name_utf16: Vec<u16>,
+            rel: PathBuf,
+            depth: usize,
         }
-        if !query.ordered {
-            drop(guard);
-            let root_handle = if strict_acl { root_handle } else { None };
-            let needs_rel = query.needs_rel_path();
-            let mut acc = query.new_accumulator();
-            mft_query_pool().install(|| -> Result<()> {
-                let worker_guard = if strict_acl {
-                    Some(auth.impersonate()?)
-                } else {
-                    None
+        let mut ancestors: Vec<u32> = Vec::with_capacity(32);
+        let mut scratch_rel = PathBuf::new();
+        let mut scratch_name = String::with_capacity(128);
+        let mut dir_matches: Vec<MatchedRaw> = Vec::new();
+        let mut dir_subdirs: Vec<(u32, &[u16])> = Vec::new();
+        let mut batch = query.new_accumulator();
+        let mut seq: usize = 0;
+        let mut stack = vec![GciFrame {
+            id: root,
+            parent_handle: None,
+            name_utf16: Vec::new(),
+            rel: PathBuf::new(),
+            depth: 0,
+        }];
+        while let Some(frame) = stack.pop() {
+            check_cancel(cancel)?;
+            ancestors.truncate(frame.depth);
+            if ancestors.contains(&frame.id) {
+                continue;
+            }
+            let dir_handle = if frame.depth == 0 {
+                root_handle.take()
+            } else if let Some(g) = guard.as_ref() {
+                match self.open_child(
+                    g,
+                    frame.parent_handle.as_deref(),
+                    &frame.name_utf16,
+                    frame.id,
+                ) {
+                    Ok(h) => h,
+                    Err(e) if opts.ignore_errors && e.downcast_ref::<io::Error>().is_some() => {
+                        continue;
+                    }
+                    Err(e) => return Err(e),
+                }
+            } else {
+                None
+            };
+            ancestors.push(frame.id);
+            let child_depth = frame.depth + 1;
+            let can_descend = opts.max_depth.is_none_or(|n| child_depth < n);
+            dir_matches.clear();
+            dir_subdirs.clear();
+            let edges = &self.children[frame.id as usize];
+            for (idx, &edge) in edges.iter().enumerate() {
+                if idx & 1023 == 0 {
+                    check_cancel(cancel)?;
+                }
+                let Some((child, name)) = self.edge(frame.id, edge) else {
+                    continue;
                 };
-                let mut ancestors = vec![root];
-                self.visit_tree_parallel(
-                    &query,
-                    opts,
-                    auth,
-                    worker_guard.as_ref(),
-                    strict_acl,
-                    root,
-                    root_handle,
-                    Path::new(""),
-                    0,
-                    needs_rel,
-                    &mut ancestors,
-                    cancel,
-                    &mut acc,
-                )
-            })?;
-            query.merge_directory(acc)?;
-            return Ok(Some(query.finish_with_cancel("mft", cancel)?));
-        }
-        let (guard, root_handle) = if strict_acl {
-            (Some(guard), root_handle)
-        } else {
-            drop(root_handle);
-            drop(guard);
-            (None, None)
-        };
-        if opts.powershell_order && opts.mode == "entries" && !query.needs_empty() {
-            let early_stop_k = query.early_stop_limit();
-            let root_matched = query.matched_count();
-            if early_stop_k.is_some_and(|k| root_matched >= k) {
-                query.mark_early_stopped();
-                return Ok(Some(query.finish_with_cancel("mft", cancel)?));
-            }
-            struct GciFrame {
-                id: u32,
-                parent_handle: Option<Arc<OwnedHandle>>,
-                name_utf16: Vec<u16>,
-                rel: PathBuf,
-                depth: usize,
-            }
-            let mut ancestors: Vec<u32> = Vec::with_capacity(32);
-            let mut scratch_rel = PathBuf::new();
-            let mut scratch_name = String::with_capacity(128);
-            let mut dir_matches: Vec<MatchedRaw> = Vec::new();
-            let mut dir_subdirs: Vec<(u32, &[u16])> = Vec::new();
-            let mut batch = query.new_accumulator();
-            let mut seq: usize = 0;
-            let mut root_handle = root_handle;
-            let mut stack = vec![GciFrame {
-                id: root,
-                parent_handle: None,
-                name_utf16: Vec::new(),
-                rel: PathBuf::new(),
-                depth: 0,
-            }];
-            while let Some(frame) = stack.pop() {
-                check_cancel(cancel)?;
-                ancestors.truncate(frame.depth);
-                if ancestors.contains(&frame.id) {
+                let view = child.raw_view(name);
+                if query.prune_raw(&frame.rel, &mut scratch_rel, &view) {
                     continue;
                 }
-                let dir_handle = if frame.depth == 0 {
-                    root_handle.take()
-                } else if let Some(g) = guard.as_ref() {
-                    match self.open_child(
-                        g,
-                        frame.parent_handle.as_deref(),
-                        &frame.name_utf16,
-                        frame.id,
-                    ) {
-                        Ok(h) => h,
-                        Err(e) if opts.ignore_errors && e.downcast_ref::<io::Error>().is_some() => {
-                            continue;
-                        }
-                        Err(e) => return Err(e),
-                    }
-                } else {
-                    None
-                };
-                ancestors.push(frame.id);
-                let child_depth = frame.depth + 1;
-                let can_descend = opts.max_depth.is_none_or(|n| child_depth < n);
-                dir_matches.clear();
-                dir_subdirs.clear();
-                let edges = &self.children[frame.id as usize];
-                for (idx, &edge) in edges.iter().enumerate() {
+                if let Some(m) = query.match_raw_pure(
+                    &frame.rel,
+                    &mut scratch_rel,
+                    &mut scratch_name,
+                    &view,
+                    child_depth,
+                )? {
+                    dir_matches.push(m);
+                }
+                if can_descend && child.directory() && !ancestors.contains(&edge.child) {
+                    dir_subdirs.push((edge.child, name));
+                }
+            }
+            if dir_matches.len() > 1 {
+                let mut keys: Vec<(bool, Vec<u8>)> = Vec::with_capacity(dir_matches.len());
+                for (idx, m) in dir_matches.iter().enumerate() {
                     if idx & 1023 == 0 {
                         check_cancel(cancel)?;
                     }
-                    let Some((child, name)) = self.edge(frame.id, edge) else {
-                        continue;
-                    };
-                    let view = child.raw_view(name);
-                    if query.prune_raw(&frame.rel, &mut scratch_rel, &view) {
-                        continue;
-                    }
-                    if let Some(m) = query.match_raw_pure(
-                        &frame.rel,
-                        &mut scratch_rel,
-                        &mut scratch_name,
-                        &view,
-                        child_depth,
-                    )? {
-                        dir_matches.push(m);
-                    }
-                    if can_descend && child.directory() && !ancestors.contains(&edge.child) {
-                        dir_subdirs.push((edge.child, name));
-                    }
+                    keys.push((!m.is_dir, super::super::platform::ps_sort_key(&m.name)));
                 }
-                if dir_matches.len() > 1 {
-                    let mut keys: Vec<(bool, Vec<u8>)> = Vec::with_capacity(dir_matches.len());
-                    for (idx, m) in dir_matches.iter().enumerate() {
-                        if idx & 1023 == 0 {
-                            check_cancel(cancel)?;
-                        }
-                        keys.push((!m.is_dir, super::super::platform::ps_sort_key(&m.name)));
+                let mut order_idx: Vec<usize> = (0..dir_matches.len()).collect();
+                order_idx.sort_unstable_by(|&a, &b| {
+                    keys[a]
+                        .cmp(&keys[b])
+                        .then_with(|| {
+                            ordinal_cmp(&dir_matches[a].name_utf16, &dir_matches[b].name_utf16)
+                        })
+                        .then_with(|| dir_matches[a].name_utf16.cmp(&dir_matches[b].name_utf16))
+                });
+                check_cancel(cancel)?;
+                let dir_total = order_idx.len();
+                let mut slots: Vec<Option<MatchedRaw>> = dir_matches.drain(..).map(Some).collect();
+                for (pos, i) in order_idx.into_iter().enumerate() {
+                    if pos & 1023 == 0 {
+                        check_cancel(cancel)?;
                     }
-                    let mut order_idx: Vec<usize> = (0..dir_matches.len()).collect();
-                    order_idx.sort_unstable_by(|&a, &b| {
-                        keys[a]
-                            .cmp(&keys[b])
-                            .then_with(|| {
-                                ordinal_cmp(&dir_matches[a].name_utf16, &dir_matches[b].name_utf16)
-                            })
-                            .then_with(|| dir_matches[a].name_utf16.cmp(&dir_matches[b].name_utf16))
-                    });
-                    check_cancel(cancel)?;
-                    let dir_total = order_idx.len();
-                    let mut slots: Vec<Option<MatchedRaw>> =
-                        dir_matches.drain(..).map(Some).collect();
-                    for (pos, i) in order_idx.into_iter().enumerate() {
-                        if pos & 1023 == 0 {
-                            check_cancel(cancel)?;
-                        }
-                        let m = slots[i].take().unwrap();
-                        let s = seq;
-                        seq += 1;
-                        query.record_matched_into(&mut batch, m, &[s])?;
-                        if early_stop_k.is_some_and(|k| root_matched + batch.count() as usize >= k)
-                        {
-                            if pos + 1 < dir_total || !dir_subdirs.is_empty() || !stack.is_empty() {
-                                query.mark_early_stopped();
-                            }
-                            query.merge_directory(batch)?;
-                            return Ok(Some(query.finish_with_cancel("mft", cancel)?));
-                        }
-                    }
-                } else if let Some(m) = dir_matches.pop() {
+                    let m = slots[i].take().unwrap();
                     let s = seq;
                     seq += 1;
                     query.record_matched_into(&mut batch, m, &[s])?;
                     if early_stop_k.is_some_and(|k| root_matched + batch.count() as usize >= k) {
-                        if !dir_subdirs.is_empty() || !stack.is_empty() {
+                        if pos + 1 < dir_total || !dir_subdirs.is_empty() || !stack.is_empty() {
                             query.mark_early_stopped();
                         }
                         query.merge_directory(batch)?;
                         return Ok(Some(query.finish_with_cancel("mft", cancel)?));
                     }
                 }
-                if can_descend && !dir_subdirs.is_empty() {
-                    if dir_subdirs.len() > 1 {
-                        dir_subdirs.sort_unstable_by(|(_, a), (_, b)| {
-                            ordinal_cmp(a, b).then_with(|| a.cmp(b))
-                        });
-                        check_cancel(cancel)?;
+            } else if let Some(m) = dir_matches.pop() {
+                let s = seq;
+                seq += 1;
+                query.record_matched_into(&mut batch, m, &[s])?;
+                if early_stop_k.is_some_and(|k| root_matched + batch.count() as usize >= k) {
+                    if !dir_subdirs.is_empty() || !stack.is_empty() {
+                        query.mark_early_stopped();
                     }
-                    let parent_arc = dir_handle.map(Arc::new);
-                    let keep_name = guard.is_some();
-                    for (idx, (child_id, name)) in dir_subdirs.drain(..).rev().enumerate() {
-                        if idx & 1023 == 0 {
-                            check_cancel(cancel)?;
-                        }
-                        let mut child_rel = PathBuf::new();
-                        if !frame.rel.as_os_str().is_empty() {
-                            child_rel.push(&frame.rel);
-                        }
-                        child_rel.push(OsString::from_wide(name));
-                        stack.push(GciFrame {
-                            id: child_id,
-                            parent_handle: parent_arc.as_ref().map(Arc::clone),
-                            name_utf16: if keep_name { name.to_vec() } else { Vec::new() },
-                            rel: child_rel,
-                            depth: child_depth,
-                        });
-                    }
+                    query.merge_directory(batch)?;
+                    return Ok(Some(query.finish_with_cancel("mft", cancel)?));
                 }
             }
-            query.merge_directory(batch)?;
-            return Ok(Some(query.finish_with_cancel("mft", cancel)?));
+            if can_descend && !dir_subdirs.is_empty() {
+                if dir_subdirs.len() > 1 {
+                    dir_subdirs.sort_unstable_by(|(_, a), (_, b)| {
+                        ordinal_cmp(a, b).then_with(|| a.cmp(b))
+                    });
+                    check_cancel(cancel)?;
+                }
+                let parent_arc = dir_handle.map(Arc::new);
+                let keep_name = guard.is_some();
+                for (idx, (child_id, name)) in dir_subdirs.drain(..).rev().enumerate() {
+                    if idx & 1023 == 0 {
+                        check_cancel(cancel)?;
+                    }
+                    let mut child_rel = PathBuf::new();
+                    if !frame.rel.as_os_str().is_empty() {
+                        child_rel.push(&frame.rel);
+                    }
+                    child_rel.push(OsString::from_wide(name));
+                    stack.push(GciFrame {
+                        id: child_id,
+                        parent_handle: parent_arc.as_ref().map(Arc::clone),
+                        name_utf16: if keep_name { name.to_vec() } else { Vec::new() },
+                        rel: child_rel,
+                        depth: child_depth,
+                    });
+                }
+            }
         }
+        query.merge_directory(batch)?;
+        Ok(Some(query.finish_with_cancel("mft", cancel)?))
+    }
+
+    fn query_tree_ordered(
+        &self,
+        query: Query,
+        opts: &TreeQueryOptions,
+        guard: Option<ImpersonationGuard>,
+        root: u32,
+        root_handle: Option<OwnedHandle>,
+        cancel: &AtomicBool,
+    ) -> Result<Option<TreeQueryResult>> {
         // DFS retains only active directory frames. Hard links have separate names.
         struct Frame {
             id: u32,
@@ -929,8 +920,8 @@ impl VolumeIndex {
         let per_dir = ordered && (opts.powershell_order || opts.directory_order);
         let frame = |id: u32, handle: Option<OwnedHandle>, order| {
             let sorted = ordered.then(|| {
-                let mut edges = self.children[id as usize].clone();
                 if opts.powershell_order {
+                    let mut edges = self.children[id as usize].clone();
                     edges.sort_by_cached_key(|&e| {
                         self.edge(id, e).map(|(n, s)| {
                             (
@@ -939,23 +930,17 @@ impl VolumeIndex {
                             )
                         })
                     });
+                    edges
                 } else if opts.sort_directory_names {
+                    let mut edges = self.children[id as usize].clone();
                     edges.sort_by_cached_key(|&e| {
                         self.edge(id, e)
                             .map(|(_, s)| String::from_utf16_lossy(s).to_lowercase().into_bytes())
                     });
+                    edges
                 } else {
-                    // Match NTFS B-tree directory enumeration order (case-insensitive ordinal).
-                    edges.sort_unstable_by(|&a, &b| match (self.edge(id, a), self.edge(id, b)) {
-                        (Some((_, sa)), Some((_, sb))) => {
-                            ordinal_cmp(sa, sb).then_with(|| sa.cmp(sb))
-                        }
-                        (Some(_), None) => std::cmp::Ordering::Less,
-                        (None, Some(_)) => std::cmp::Ordering::Greater,
-                        (None, None) => std::cmp::Ordering::Equal,
-                    });
+                    self.sort_edges_ordinal(id)
                 }
-                edges
             });
             let mut subtree_ranks = Vec::new();
             if let Some(edges) = sorted.as_ref().filter(|_| opts.powershell_order) {
@@ -1027,8 +1012,7 @@ impl VolumeIndex {
                     &rel,
                     &mut scratch_rel,
                     &view,
-                    depth,
-                    &order,
+                    (depth, &order),
                     || {
                         if let Some(g) = guard.as_ref() {
                             self.open_child(g, parent_handle, name, edge.child)?;
@@ -1066,6 +1050,55 @@ impl VolumeIndex {
         }
         query.merge_directory(batch)?;
         Ok(Some(query.finish_with_cancel("mft", cancel)?))
+    }
+
+    pub fn query_tree(
+        &self,
+        path: &Path,
+        opts: &TreeQueryOptions,
+        auth: &CallerAuth,
+        strict_acl: bool,
+        cancel: &AtomicBool,
+    ) -> Result<Option<TreeQueryResult>> {
+        let Some(root) = self.path_id(path) else {
+            return Ok(None);
+        };
+        let node = self.nodes[root as usize].as_ref().unwrap();
+        let query = Query::new(path, opts)?;
+        let guard = auth.impersonate()?;
+        let root_handle = self.open_root(&guard, path, root)?;
+        let name: Vec<_> = path.file_name().unwrap_or_default().encode_wide().collect();
+        let info = node.entry(&name, root, self.serial);
+        query.record(Path::new(""), &info, 0, &[], || Ok(self.dir_is_empty(root)))?;
+        if !node.directory() || opts.max_depth == Some(0) {
+            return Ok(Some(query.finish_with_cancel("mft", cancel)?));
+        }
+        if query.unordered_early_stop_reached() {
+            query.mark_early_stopped();
+            return Ok(Some(query.finish_with_cancel("mft", cancel)?));
+        }
+        if !query.ordered {
+            drop(guard);
+            return self.query_tree_unordered(
+                query,
+                opts,
+                auth,
+                strict_acl,
+                (root, root_handle),
+                cancel,
+            );
+        }
+        let (guard, root_handle) = if strict_acl {
+            (Some(guard), root_handle)
+        } else {
+            drop(root_handle);
+            drop(guard);
+            (None, None)
+        };
+        if opts.powershell_order && opts.mode == "entries" && !query.needs_empty() {
+            return self.query_tree_gci(query, opts, guard, root, root_handle, cancel);
+        }
+        self.query_tree_ordered(query, opts, guard, root, root_handle, cancel)
     }
 
     pub(super) fn open_root(
@@ -1149,30 +1182,19 @@ impl VolumeIndex {
             totals: Totals,
             pushed_rel: bool,
         }
-        let make_du_frame = |id: u32,
-                             handle: Option<OwnedHandle>,
-                             totals: Totals,
-                             pushed_rel: bool| {
-            let sorted = (opts.shell_order && self.children[id as usize].len() > 1).then(|| {
-                let mut edges = self.children[id as usize].clone();
-                // Match NTFS B-tree directory enumeration order (case-insensitive ordinal).
-                edges.sort_unstable_by(|&a, &b| match (self.edge(id, a), self.edge(id, b)) {
-                    (Some((_, sa)), Some((_, sb))) => ordinal_cmp(sa, sb).then_with(|| sa.cmp(sb)),
-                    (Some(_), None) => std::cmp::Ordering::Less,
-                    (None, Some(_)) => std::cmp::Ordering::Greater,
-                    (None, None) => std::cmp::Ordering::Equal,
-                });
-                edges
-            });
-            DuFrame {
-                id,
-                handle,
-                sorted,
-                next: 0,
-                totals,
-                pushed_rel,
-            }
-        };
+        let make_du_frame =
+            |id: u32, handle: Option<OwnedHandle>, totals: Totals, pushed_rel: bool| {
+                let sorted = (opts.shell_order && self.children[id as usize].len() > 1)
+                    .then(|| self.sort_edges_ordinal(id));
+                DuFrame {
+                    id,
+                    handle,
+                    sorted,
+                    next: 0,
+                    totals,
+                    pushed_rel,
+                }
+            };
         let mut stack = vec![make_du_frame(root, root_handle, totals(node), false)];
         let mut order = Vec::new();
         let totals = loop {

@@ -66,6 +66,8 @@ pub(super) struct WorkspaceIndex {
     pub(super) background: Arc<Background>,
 }
 
+type DirChildMap = HashMap<PathKey, (PathBuf, DirEntryInfo)>;
+
 impl WorkspaceIndex {
     pub(super) fn attach(&self) -> notify::Result<()> {
         let dirty = self.dirty.clone();
@@ -298,21 +300,151 @@ impl WorkspaceIndex {
         }
         #[cfg(windows)]
         {
+            use std::ops::ControlFlow;
             let Ok(handle) = platform::open_dir_root(dir_path) else {
                 return Ok(None);
             };
             let volume = platform::volume_serial(dir_path);
             let mut infos = Vec::new();
             match platform::scan_dir_handle_streaming(&handle, true, |raw| {
-                check_cancel(cancel)?;
+                if let Err(e) = check_cancel(cancel) {
+                    return ControlFlow::Break(e);
+                }
                 infos.push(raw.to_dir_entry_info(volume));
-                Ok(())
+                ControlFlow::Continue(())
             }) {
-                Ok(()) => Ok(Some(infos)),
-                Err(e) if cancel.load(Ordering::Relaxed) => Err(e),
+                Ok(ControlFlow::Continue(())) => Ok(Some(infos)),
+                Ok(ControlFlow::Break(err)) => Err(err),
                 Err(_) => Ok(None),
             }
         }
+    }
+
+    fn collect_filtered_dir_children(
+        &self,
+        dir_path: &Path,
+        inherited: Rules,
+        infos: Vec<DirEntryInfo>,
+    ) -> Option<(bool, DirChildMap)> {
+        let has_custom = infos
+            .iter()
+            .any(|e| matches!(e.name.to_str(), Some(".ignore" | ".rgignore" | ".fdignore")));
+        if has_custom != self.shell_fallback_dirs.lock().unwrap().contains(dir_path) {
+            return None;
+        }
+        let has_git = infos.iter().any(|e| e.name == ".git");
+        let had_git = self.git_dirs.lock().unwrap().contains(dir_path);
+        if has_git != had_git || (dir_path != self.root && has_git) {
+            // Repository boundary changes or nested repositories alter ignore inheritance.
+            return None;
+        }
+        let has_gitignore = infos
+            .iter()
+            .any(|e| e.name == ".gitignore" && e.searchable());
+        let rules = inherited.enter(dir_path, has_git, has_gitignore);
+        let mut current = HashMap::new();
+        for info in infos {
+            if info.name == ".git" {
+                continue;
+            }
+            let child = dir_path.join(&info.name);
+            if !rules.ignored(&child, info.traversable()) {
+                current.insert(order_key(&child), (child, info));
+            }
+        }
+        Some((has_gitignore, current))
+    }
+
+    fn diff_dir_against_tree(
+        &self,
+        dir_path: &Path,
+        has_gitignore: bool,
+        current: DirChildMap,
+    ) -> Option<Vec<(PathKey, PathBuf, DirEntryInfo)>> {
+        let gitignore_key = order_key(&dir_path.join(".gitignore"));
+        let mut tree = self.tree.lock().unwrap();
+        let prev_gitignore_stamp = tree
+            .paths
+            .get(&gitignore_key)
+            .and_then(|id| tree.records.get(id))
+            .and_then(|r| r.entry.stamp);
+        let cur_gitignore_stamp = current
+            .get(&gitignore_key)
+            .filter(|(_, info)| info.searchable())
+            .map(|(_, info)| Stamp::from(info));
+        match (cur_gitignore_stamp, prev_gitignore_stamp) {
+            (Some(cur), Some(prev)) if prev == cur => {}
+            (None, None) if !has_gitignore => {}
+            _ => return None,
+        }
+
+        let child_depth = dir_path.components().count() + 1;
+        let base = path_key(dir_path);
+        let existing: Vec<(PathKey, bool)> = tree
+            .paths
+            .range((child_depth, base.clone())..)
+            .take_while(|((d, p), _)| *d == child_depth && p.starts_with(&base))
+            .map(|(k, id)| (k.clone(), tree.records[id].entry.dir))
+            .collect();
+
+        // Fail-safe: any removed, added, replaced, case-renamed, or modified subdirectory
+        // requires a full reconcile so its subtree never retains stale paths or entries.
+        for (k, was_dir) in &existing {
+            if *was_dir && !current.get(k).is_some_and(|(_, i)| i.traversable()) {
+                return None;
+            }
+        }
+        for (k, (child, info)) in &current {
+            if !info.traversable() {
+                continue;
+            }
+            let unchanged_dir = tree
+                .paths
+                .get(k)
+                .and_then(|id| tree.records.get(id))
+                .is_some_and(|rec| {
+                    rec.entry.dir
+                        && info.file_id.is_some()
+                        && rec.entry.stamp == Some(Stamp::from(info))
+                        && *rec.entry.path == *child
+                });
+            if !unchanged_dir {
+                return None;
+            }
+        }
+
+        // Apply pure leaf removals and verified same-identity subdirectory hidden updates.
+        for (k, was_dir) in existing {
+            if !was_dir && !current.contains_key(&k) {
+                tree.remove(&k);
+            }
+        }
+        let mut changed_leaves = Vec::new();
+        for (k, (child, info)) in current {
+            if info.traversable() {
+                if let Some(&id) = tree.paths.get(&k)
+                    && let Some(rec) = tree.records.get_mut(&id)
+                {
+                    rec.entry.is_hidden = info.is_hidden;
+                }
+                continue;
+            }
+            let unchanged = tree
+                .paths
+                .get(&k)
+                .and_then(|id| tree.records.get(id))
+                .is_some_and(|r| {
+                    r.entry.stamp == Some((&info).into())
+                        && !r.entry.dir
+                        && r.entry.file == info.searchable()
+                        && r.entry.is_hidden == info.is_hidden
+                        && *r.entry.path == *child
+                });
+            if !unchanged {
+                changed_leaves.push((k, child, info));
+            }
+        }
+        Some(changed_leaves)
     }
 
     // Incrementally sync a single existing directory's immediate children without
@@ -328,120 +460,15 @@ impl WorkspaceIndex {
             return Ok(true);
         };
         check_cancel(cancel)?;
-        let has_custom = infos
-            .iter()
-            .any(|e| matches!(e.name.to_str(), Some(".ignore" | ".rgignore" | ".fdignore")));
-        if has_custom != self.shell_fallback_dirs.lock().unwrap().contains(dir_path) {
+        let Some((has_gitignore, current)) =
+            self.collect_filtered_dir_children(dir_path, inherited, infos)
+        else {
             return Ok(true);
-        }
-        let has_git = infos.iter().any(|e| e.name == ".git");
-        let had_git = self.git_dirs.lock().unwrap().contains(dir_path);
-        if has_git != had_git || (dir_path != self.root && has_git) {
-            // Repository boundary changes or nested repositories alter ignore inheritance.
+        };
+        let Some(changed_leaves) = self.diff_dir_against_tree(dir_path, has_gitignore, current)
+        else {
             return Ok(true);
-        }
-        let has_gitignore = infos
-            .iter()
-            .any(|e| e.name == ".gitignore" && e.searchable());
-        let gitignore_key = order_key(&dir_path.join(".gitignore"));
-
-        let rules = inherited.enter(dir_path, has_git, has_gitignore);
-        let mut current: HashMap<PathKey, (PathBuf, DirEntryInfo)> = HashMap::new();
-        for info in infos {
-            if info.name == ".git" {
-                continue;
-            }
-            let child = dir_path.join(&info.name);
-            if rules.ignored(&child, info.traversable()) {
-                continue;
-            }
-            current.insert(order_key(&child), (child, info));
-        }
-
-        let mut changed_leaves: Vec<(PathKey, PathBuf, DirEntryInfo)> = Vec::new();
-        {
-            let mut tree = self.tree.lock().unwrap();
-            let prev_gitignore_stamp = tree
-                .paths
-                .get(&gitignore_key)
-                .and_then(|id| tree.records.get(id))
-                .and_then(|r| r.entry.stamp);
-            let cur_gitignore_stamp = current
-                .get(&gitignore_key)
-                .filter(|(_, info)| info.searchable())
-                .map(|(_, info)| Stamp::from(info));
-            match (cur_gitignore_stamp, prev_gitignore_stamp) {
-                (Some(cur), Some(prev)) if prev == cur => {}
-                (None, None) if !has_gitignore => {}
-                _ => return Ok(true),
-            }
-
-            let child_depth = dir_path.components().count() + 1;
-            let base = path_key(dir_path);
-            let existing: Vec<(PathKey, bool)> = tree
-                .paths
-                .range((child_depth, base.clone())..)
-                .take_while(|((d, p), _)| *d == child_depth && p.starts_with(&base))
-                .map(|(k, id)| (k.clone(), tree.records[id].entry.dir))
-                .collect();
-
-            // Fail-safe: any removed, added, replaced, case-renamed, or modified subdirectory
-            // requires a full reconcile so its subtree never retains stale paths or entries.
-            for (k, was_dir) in &existing {
-                if *was_dir && !current.get(k).is_some_and(|(_, i)| i.traversable()) {
-                    return Ok(true);
-                }
-            }
-            for (k, (child, info)) in &current {
-                if !info.traversable() {
-                    continue;
-                }
-                let unchanged_dir = tree
-                    .paths
-                    .get(k)
-                    .and_then(|id| tree.records.get(id))
-                    .is_some_and(|rec| {
-                        rec.entry.dir
-                            && info.file_id.is_some()
-                            && rec.entry.stamp == Some(Stamp::from(info))
-                            && *rec.entry.path == *child
-                    });
-                if !unchanged_dir {
-                    return Ok(true);
-                }
-            }
-
-            // Apply pure leaf removals and verified same-identity subdirectory hidden updates.
-            for (k, was_dir) in existing {
-                if !was_dir && !current.contains_key(&k) {
-                    tree.remove(&k);
-                }
-            }
-            for (k, (child, info)) in current {
-                if info.traversable() {
-                    if let Some(&id) = tree.paths.get(&k)
-                        && let Some(rec) = tree.records.get_mut(&id)
-                    {
-                        rec.entry.is_hidden = info.is_hidden;
-                    }
-                    continue;
-                }
-                let unchanged = tree
-                    .paths
-                    .get(&k)
-                    .and_then(|id| tree.records.get(id))
-                    .is_some_and(|r| {
-                        r.entry.stamp == Some((&info).into())
-                            && !r.entry.dir
-                            && r.entry.file == info.searchable()
-                            && r.entry.is_hidden == info.is_hidden
-                            && *r.entry.path == *child
-                    });
-                if !unchanged {
-                    changed_leaves.push((k, child, info));
-                }
-            }
-        }
+        };
 
         const REFRESH_BATCH: usize = 8;
         let mut iter = changed_leaves.into_iter();

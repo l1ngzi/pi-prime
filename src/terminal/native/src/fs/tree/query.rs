@@ -1,9 +1,9 @@
-use super::super::check_cancel;
 use super::super::platform::{self, DirEntryInfo};
 use super::super::spill::{SpillFormatter, SpillSink};
 use super::super::workspace::Rules;
+use super::super::{check_cancel, display_path};
 use anyhow::{Result, ensure};
-use std::cmp::Reverse;
+use std::borrow::Cow;
 use std::collections::BinaryHeap;
 use std::path::{Path, PathBuf};
 use std::sync::{
@@ -105,8 +105,8 @@ impl Query {
         let spill = (opts.mode == "entries")
             .then(|| opts.spill.as_ref().map(|s| SpillFormatter::new(root, s)))
             .flatten();
-        let early_stop_target = unordered_early_stop_limit(opts);
-        let traversal_early_stop_target = traversal_early_stop_limit(opts);
+        let early_stop_target = early_stop_limit_for(opts, "none");
+        let traversal_early_stop_target = early_stop_limit_for(opts, "traversal");
         let unordered_fast_early_stop = early_stop_target.is_some();
         let ordered = opts.mode == "entries"
             && !unordered_fast_early_stop
@@ -207,8 +207,25 @@ impl Query {
             .load(std::sync::atomic::Ordering::Acquire)
     }
     #[inline]
-    pub(in crate::fs) fn note_early_stop_skip(&self) {
+    pub(in crate::fs) fn mark_early_stopped(&self) {
         self.early_stopped.store(true, Relaxed);
+    }
+    #[cfg(windows)]
+    pub(super) fn try_service_query(
+        &self,
+        service_probed: &mut bool,
+        cancel: &AtomicBool,
+    ) -> Result<Option<TreeQueryResult>> {
+        if *service_probed || self.opts.respect_gitignore || self.opts.spill.is_some() {
+            return Ok(None);
+        }
+        *service_probed = true;
+        let kind = platform::storage_kind(&self.root);
+        if kind == platform::StorageKind::Network {
+            return Ok(None);
+        }
+        let warm_only = kind != platform::StorageKind::Hdd;
+        crate::fs::win_service::query_tree(&self.root, &self.opts, warm_only, true, cancel)
     }
     pub fn prune(&self, rel: &Path, info: &DirEntryInfo) -> Result<bool> {
         let apply_hidden = !self.opts.glob_overrides_hidden_files || info.traversable();
@@ -220,7 +237,7 @@ impl Query {
         }
         if info.traversable() && !self.dir_excludes.is_empty() {
             let name = info.name.to_string_lossy();
-            let path = lossy_normalized(rel);
+            let path = display_path(rel);
             for f in &self.dir_excludes {
                 if f.matches_either(&name, &path)? {
                     return Ok(true);
@@ -283,7 +300,7 @@ impl Query {
             }
             scratch_rel.push(&name_os);
             let name = name_os.to_string_lossy();
-            let path = lossy_normalized(scratch_rel);
+            let path = display_path(scratch_rel);
             return self
                 .dir_excludes
                 .iter()
@@ -315,8 +332,7 @@ impl Query {
         parent_rel: &Path,
         scratch_rel: &mut PathBuf,
         raw: &RawEntryView<'_>,
-        depth: usize,
-        order: &[usize],
+        (depth, order): (usize, &[usize]),
         empty: impl FnOnce() -> Result<bool>,
     ) -> Result<()> {
         let o = &self.opts;
@@ -383,7 +399,7 @@ impl Query {
             scratch_rel.push(parent_rel);
         }
         scratch_rel.push(&info.name);
-        self.record_into_checked(a, scratch_rel, &info, order, size, mtime, empty)
+        self.record_into_checked(a, scratch_rel, &info, order, empty)
     }
     pub(in crate::fs) fn record_into(
         &self,
@@ -419,7 +435,7 @@ impl Query {
         if o.empty_only && !empty {
             return Ok(());
         }
-        self.record_into_checked(a, rel, info, order, size, mtime, empty)
+        self.record_into_checked(a, rel, info, order, empty)
     }
     pub(super) fn matches_text_filters(&self, s: &Subject<'_>) -> Result<bool> {
         let o = &self.opts;
@@ -516,7 +532,7 @@ impl Query {
                 }
                 scratch_rel.push(std::ffi::OsString::from_wide(raw.name_utf16));
                 built_rel = true;
-                let rel_norm = lossy_normalized(scratch_rel);
+                let rel_norm = display_path(scratch_rel);
                 let s = Subject {
                     info: &info,
                     root: &self.root,
@@ -562,9 +578,9 @@ impl Query {
         let rel_path = if parent_rel.as_os_str().is_empty() {
             scratch_name.clone()
         } else if built_rel {
-            lossy_normalized(scratch_rel).into_owned()
+            display_path(scratch_rel).into_owned()
         } else if !non_unicode {
-            let parent_norm = lossy_normalized(parent_rel);
+            let parent_norm = display_path(parent_rel);
             let mut out = String::with_capacity(parent_norm.len() + 1 + scratch_name.len());
             out.push_str(&parent_norm);
             out.push('/');
@@ -575,7 +591,7 @@ impl Query {
             scratch_rel.clear();
             scratch_rel.push(parent_rel);
             scratch_rel.push(std::ffi::OsString::from_wide(raw.name_utf16));
-            lossy_normalized(scratch_rel).into_owned()
+            display_path(scratch_rel).into_owned()
         };
         Ok(Some(MatchedRaw {
             rel_path,
@@ -592,6 +608,38 @@ impl Query {
             non_unicode,
         }))
     }
+
+    fn text_sort_key(&self, s: &str) -> SortKey {
+        SortKey::Text(if self.opts.powershell_order {
+            platform::ps_sort_key(s)
+        } else {
+            s.as_bytes().to_vec()
+        })
+    }
+
+    fn sort_key<'a>(
+        &self,
+        name: impl FnOnce() -> Cow<'a, str>,
+        path: impl FnOnce() -> Cow<'a, str>,
+        is_dir: bool,
+        size: u64,
+        allocated_bytes: u64,
+        mtime_ns: i128,
+    ) -> SortKey {
+        match self.opts.sort_by.as_str() {
+            "name" => self.text_sort_key(&name()),
+            "path" => self.text_sort_key(&path()),
+            "size" => SortKey::Number(if self.opts.powershell_order && is_dir {
+                -1
+            } else {
+                size.into()
+            }),
+            "allocated" => SortKey::Number(allocated_bytes.into()),
+            "mtime" => SortKey::Number(mtime_ns),
+            _ => SortKey::Order,
+        }
+    }
+
     #[cfg(windows)]
     pub(in crate::fs) fn record_matched_into(
         &self,
@@ -604,43 +652,16 @@ impl Query {
         if self.cap == 0 {
             return Ok(());
         }
-        let text_key = |s: &str| {
-            SortKey::Text(if o.powershell_order {
-                platform::ps_sort_key(s)
-            } else {
-                s.as_bytes().to_vec()
-            })
-        };
-        let key = match o.sort_by.as_str() {
-            "name" => text_key(&m.name),
-            "path" => text_key(&m.rel_path),
-            "size" => SortKey::Number(if o.powershell_order && m.is_dir {
-                -1
-            } else {
-                m.size.into()
-            }),
-            "allocated" => SortKey::Number(m.allocated_bytes.into()),
-            "mtime" => SortKey::Number(m.mtime_ns),
-            _ => SortKey::Order,
-        };
-        match &a.rows {
-            Rows::Top(h)
-                if h.len() == self.cap
-                    && h.peek().is_some_and(|last| {
-                        Ranked::cmp_parts(&key, order, o.descending, last).is_ge()
-                    }) =>
-            {
-                return Ok(());
-            }
-            Rows::Bottom(h)
-                if h.len() == self.cap
-                    && h.peek().is_some_and(|Reverse(first)| {
-                        Ranked::cmp_parts(&key, order, o.descending, first).is_le()
-                    }) =>
-            {
-                return Ok(());
-            }
-            _ => {}
+        let key = self.sort_key(
+            || Cow::Borrowed(m.name.as_str()),
+            || Cow::Borrowed(m.rel_path.as_str()),
+            m.is_dir,
+            m.size,
+            m.allocated_bytes,
+            m.mtime_ns,
+        );
+        if a.rows.would_reject(self.cap, &key, order, o.descending) {
+            return Ok(());
         }
         let row = Ranked {
             key,
@@ -661,20 +682,89 @@ impl Query {
         a.rows.push(row, self.cap, self.ordered);
         Ok(())
     }
-    #[allow(clippy::too_many_arguments)]
+
+    fn record_streaming_spill(&self, a: &mut Accumulator, rel: &Path, is_dir: bool) -> Result<()> {
+        #[cfg(unix)]
+        ensure!(rel.to_str().is_some(), "Non-Unicode filename");
+        let formatter = self.spill.as_ref().unwrap();
+        let rel_str = display_path(rel);
+        #[cfg(unix)]
+        ensure!(
+            !rel_str.contains('\r'),
+            "Carriage return in filename requires terminal folding"
+        );
+        if let Some(sink) = &mut a.sink {
+            a.spill_buf.clear();
+            formatter.push_entry(&rel_str, is_dir, &mut a.spill_buf);
+            sink.write_bytes(&a.spill_buf)?;
+        } else {
+            formatter.push_entry(&rel_str, is_dir, &mut a.spill_buf);
+        }
+        Ok(())
+    }
+
+    fn record_entry_row(
+        &self,
+        a: &mut Accumulator,
+        rel: &Path,
+        info: &DirEntryInfo,
+        order: &[usize],
+    ) -> Result<()> {
+        if self.streaming_spill {
+            #[cfg(unix)]
+            ensure!(info.name.to_str().is_some(), "Non-Unicode filename");
+            return self.record_streaming_spill(a, rel, info.is_dir);
+        }
+        if self.cap == 0 {
+            return Ok(());
+        }
+        let o = &self.opts;
+        let size = info.logical_size;
+        let key = self.sort_key(
+            || info.name.to_string_lossy(),
+            || display_path(rel),
+            info.is_dir,
+            size,
+            info.allocated_size,
+            info.mtime_ns,
+        );
+        if a.rows.would_reject(self.cap, &key, order, o.descending) {
+            return Ok(());
+        }
+        let non_unicode = rel.to_str().is_none() || info.name.to_str().is_none();
+        let row = Ranked {
+            key,
+            order: order.to_vec(),
+            descending: o.descending,
+            non_unicode,
+            entry: TreeQueryEntry {
+                mtime_ms: entry_mtime(info),
+                rel_path: display_path(rel).into_owned(),
+                is_dir: info.is_dir,
+                is_symlink: info.is_symlink,
+                is_hidden: info.is_hidden,
+                #[cfg(windows)]
+                attributes: info.attributes,
+                size,
+                allocated_bytes: info.allocated_size,
+            },
+        };
+        a.rows.push(row, self.cap, self.ordered);
+        Ok(())
+    }
+
     pub(super) fn record_into_checked(
         &self,
         a: &mut Accumulator,
         rel: &Path,
         info: &DirEntryInfo,
         order: &[usize],
-        size: u64,
-        mtime: i64,
         empty: bool,
     ) -> Result<()> {
         let o = &self.opts;
+        let size = info.logical_size;
         if self.needs_text {
-            let path = lossy_normalized(rel);
+            let path = display_path(rel);
             let name = info.name.to_string_lossy();
             let s = Subject {
                 info,
@@ -737,90 +827,7 @@ impl Query {
                 row.count += 1;
                 row.total_size += size;
             }
-            _ => {
-                if self.streaming_spill {
-                    #[cfg(unix)]
-                    ensure!(
-                        rel.to_str().is_some() && info.name.to_str().is_some(),
-                        "Non-Unicode filename"
-                    );
-                    let formatter = self.spill.as_ref().unwrap();
-                    let rel_str = lossy_normalized(rel);
-                    #[cfg(unix)]
-                    ensure!(
-                        !rel_str.contains('\r'),
-                        "Carriage return in filename requires terminal folding"
-                    );
-                    if let Some(sink) = &mut a.sink {
-                        a.spill_buf.clear();
-                        formatter.push_entry(&rel_str, info.is_dir, &mut a.spill_buf);
-                        sink.write_bytes(&a.spill_buf)?;
-                    } else {
-                        formatter.push_entry(&rel_str, info.is_dir, &mut a.spill_buf);
-                    }
-                    return Ok(());
-                }
-                if self.cap == 0 {
-                    return Ok(());
-                }
-                let text_key = |s: &str| {
-                    SortKey::Text(if o.powershell_order {
-                        platform::ps_sort_key(s)
-                    } else {
-                        s.as_bytes().to_vec()
-                    })
-                };
-                let key = match o.sort_by.as_str() {
-                    "name" => text_key(&info.name.to_string_lossy()),
-                    "path" => text_key(&lossy_normalized(rel)),
-                    "size" => SortKey::Number(if o.powershell_order && info.is_dir {
-                        -1
-                    } else {
-                        size.into()
-                    }),
-                    "allocated" => SortKey::Number(info.allocated_size.into()),
-                    "mtime" => SortKey::Number(info.mtime_ns),
-                    _ => SortKey::Order,
-                };
-                match &a.rows {
-                    Rows::Top(h)
-                        if h.len() == self.cap
-                            && h.peek().is_some_and(|last| {
-                                Ranked::cmp_parts(&key, order, o.descending, last).is_ge()
-                            }) =>
-                    {
-                        return Ok(());
-                    }
-                    Rows::Bottom(h)
-                        if h.len() == self.cap
-                            && h.peek().is_some_and(|Reverse(first)| {
-                                Ranked::cmp_parts(&key, order, o.descending, first).is_le()
-                            }) =>
-                    {
-                        return Ok(());
-                    }
-                    _ => {}
-                }
-                let non_unicode = rel.to_str().is_none() || info.name.to_str().is_none();
-                let row = Ranked {
-                    key,
-                    order: order.to_vec(),
-                    descending: o.descending,
-                    non_unicode,
-                    entry: TreeQueryEntry {
-                        mtime_ms: mtime,
-                        rel_path: lossy_normalized(rel).into_owned(),
-                        is_dir: info.is_dir,
-                        is_symlink: info.is_symlink,
-                        is_hidden: info.is_hidden,
-                        #[cfg(windows)]
-                        attributes: info.attributes,
-                        size,
-                        allocated_bytes: info.allocated_size,
-                    },
-                };
-                a.rows.push(row, self.cap, self.ordered);
-            }
+            _ => self.record_entry_row(a, rel, info, order)?,
         }
         Ok(())
     }
@@ -909,10 +916,6 @@ impl Query {
         }
         let mut a = self.result.lock().unwrap();
         self.merge_into(&mut a, batch)
-    }
-    #[cfg(windows)]
-    pub(in crate::fs) fn mark_early_stopped(&self) {
-        self.early_stopped.store(true, Relaxed);
     }
     #[cfg(test)]
     pub fn finish(self, backend: &str) -> Result<TreeQueryResult> {
@@ -1048,7 +1051,7 @@ pub fn tree_query(
                 .traversal_early_stop_target
                 .is_some_and(|k| query.result.lock().unwrap().count as usize >= k)
         {
-            query.note_early_stop_skip();
+            query.mark_early_stopped();
             return query.finish_with_cancel(platform::DIRECTORY_BACKEND, cancel);
         }
         let workspace = super::super::workspace::workspace_root(&root);

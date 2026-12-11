@@ -1,6 +1,6 @@
 use super::super::tree::{Excludes, GlobFilter, INLINE_DIRS, normalized, tree_query};
 use super::super::workspace::{Rules, WorkspaceManager};
-use super::super::{check_cancel, platform, trigram};
+use super::super::{check_cancel, display_path, platform, trigram};
 use super::*;
 use anyhow::{Result, bail, ensure};
 use rayon::prelude::*;
@@ -10,6 +10,99 @@ use std::sync::{
     Mutex,
     atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed},
 };
+
+fn is_binary_prefix(slice: &[u8], o: &ShellGrepOptions) -> Result<bool> {
+    if trigram::binary(&slice[..trigram::BINARY_PREFIX.min(slice.len())]) {
+        ensure!(!o.binary_fallback, "Binary file requires shell handling");
+        return Ok(true);
+    }
+    Ok(false)
+}
+
+fn detect_encoding_and_binary(
+    raw: &mut Vec<u8>,
+    decoded: &mut Vec<u8>,
+    eof: bool,
+    o: &ShellGrepOptions,
+) -> Result<Option<(TextEncoding, Option<u16>, usize)>> {
+    if o.decode_bom && raw.starts_with(b"\xef\xbb\xbf") {
+        if is_binary_prefix(&raw[3..], o)? {
+            return Ok(None);
+        }
+        let len = raw.len() - 3;
+        raw.copy_within(3.., 0);
+        raw.truncate(len);
+        return Ok(Some((TextEncoding::Raw, None, 0)));
+    }
+    if o.decode_bom
+        && ((raw.starts_with(b"\xff\xfe") && !(raw.len() >= 4 && raw[2] == 0 && raw[3] == 0))
+            || raw.starts_with(b"\xfe\xff"))
+        && (raw.len() == 2 || (raw.len() >= 4 && (!eof || raw.len().is_multiple_of(2))))
+    {
+        let be = raw[0] == 0xfe;
+        let mut probe_high = None;
+        decoded.clear();
+        if let Some(consumed) = decode_utf16_lossy(&raw[2..], be, &mut probe_high, decoded, eof) {
+            let encoding = if be {
+                TextEncoding::Utf16Be
+            } else {
+                TextEncoding::Utf16Le
+            };
+            let leftover = raw.len() - (2 + consumed);
+            if leftover > 0 {
+                raw.copy_within(2 + consumed.., 0);
+            }
+            raw.truncate(leftover);
+            return Ok(Some((encoding, probe_high, leftover)));
+        }
+        decoded.clear();
+    }
+    if is_binary_prefix(raw, o)? {
+        return Ok(None);
+    }
+    Ok(Some((TextEncoding::Raw, None, 0)))
+}
+
+fn refill_utf16_chunk(
+    file: &mut fs::File,
+    raw: &mut Vec<u8>,
+    decoded: &mut Vec<u8>,
+    (be, utf16_carry, pending_high): (bool, &mut usize, &mut Option<u16>),
+    eof: &mut bool,
+    o: &ShellGrepOptions,
+    cancel: &AtomicBool,
+) -> Result<bool> {
+    raw.truncate(*utf16_carry);
+    *eof = read_more(file, raw, CHUNK_BYTES, None, cancel)?;
+    let Some(consumed) = decode_utf16_lossy(raw, be, pending_high, decoded, *eof) else {
+        ensure!(!o.binary_fallback, "Binary file requires shell handling");
+        *eof = true;
+        return Ok(false);
+    };
+    let leftover = raw.len() - consumed;
+    if leftover > 0 {
+        raw.copy_within(consumed.., 0);
+    }
+    raw.truncate(leftover);
+    *utf16_carry = leftover;
+    Ok(true)
+}
+
+fn scan_lines_slice(mut remaining: &[u8], state: &mut LineState<'_>) -> Result<bool> {
+    while !remaining.is_empty() {
+        let end = memchr::memchr(b'\n', remaining).map_or(remaining.len(), |i| i + 1);
+        let (line, rest) = remaining.split_at(end);
+        ensure!(
+            line.len() <= MAX_LINE_BYTES,
+            "Long line requires shell streaming"
+        );
+        if !state.on_line(line)? {
+            return Ok(true);
+        }
+        remaining = rest;
+    }
+    Ok(false)
+}
 
 pub(super) fn scan(
     path: &Path,
@@ -58,61 +151,11 @@ pub(super) fn scan(
         }
 
         // Detect BOM and binary prefix once on the opening block without rewinding.
-        let mut encoding = TextEncoding::Raw;
-        let mut pending_high: Option<u16> = None;
-        let mut utf16_carry = 0usize;
-        let mut raw_start = 0usize;
-
-        if o.decode_bom && raw.starts_with(b"\xef\xbb\xbf") {
-            raw_start = 3;
-            let sample_end = (raw_start + trigram::BINARY_PREFIX).min(raw.len());
-            if trigram::binary(&raw[raw_start..sample_end]) {
-                ensure!(!o.binary_fallback, "Binary file requires shell handling");
-                return Ok(out);
-            }
-        } else if o.decode_bom
-            && ((raw.starts_with(b"\xff\xfe") && !(raw.len() >= 4 && raw[2] == 0 && raw[3] == 0))
-                || raw.starts_with(b"\xfe\xff"))
-            && (raw.len() == 2 || (raw.len() >= 4 && (!eof || raw.len() % 2 == 0)))
-        {
-            let be = raw[0] == 0xfe;
-            let mut probe_high = None;
-            decoded.clear();
-            if let Some(consumed) = decode_utf16_lossy(&raw[2..], be, &mut probe_high, decoded, eof)
-            {
-                encoding = if be {
-                    TextEncoding::Utf16Be
-                } else {
-                    TextEncoding::Utf16Le
-                };
-                pending_high = probe_high;
-                let leftover = raw.len() - (2 + consumed);
-                if leftover > 0 {
-                    raw.copy_within(2 + consumed.., 0);
-                }
-                raw.truncate(leftover);
-                utf16_carry = leftover;
-            } else {
-                decoded.clear();
-                let sample_end = trigram::BINARY_PREFIX.min(raw.len());
-                if trigram::binary(&raw[..sample_end]) {
-                    ensure!(!o.binary_fallback, "Binary file requires shell handling");
-                    return Ok(out);
-                }
-            }
-        } else {
-            let sample_end = trigram::BINARY_PREFIX.min(raw.len());
-            if trigram::binary(&raw[..sample_end]) {
-                ensure!(!o.binary_fallback, "Binary file requires shell handling");
-                return Ok(out);
-            }
-        }
-
-        if encoding == TextEncoding::Raw && raw_start > 0 {
-            let len = raw.len() - raw_start;
-            raw.copy_within(raw_start.., 0);
-            raw.truncate(len);
-        }
+        let Some((encoding, mut pending_high, mut utf16_carry)) =
+            detect_encoding_and_binary(raw, decoded, eof, o)?
+        else {
+            return Ok(out);
+        };
 
         let mut state = LineState {
             label,
@@ -151,26 +194,20 @@ pub(super) fn scan(
                         .max(CHUNK_BYTES)
                         .min(MAX_LINE_BYTES + 1 - raw.len());
                     eof = read_more(&mut file, raw, want, None, cancel)?;
-                } else {
-                    raw.truncate(utf16_carry);
-                    eof = read_more(&mut file, raw, CHUNK_BYTES, None, cancel)?;
-                    let Some(consumed) = decode_utf16_lossy(
-                        raw,
+                } else if !refill_utf16_chunk(
+                    &mut file,
+                    raw,
+                    decoded,
+                    (
                         encoding == TextEncoding::Utf16Be,
+                        &mut utf16_carry,
                         &mut pending_high,
-                        decoded,
-                        eof,
-                    ) else {
-                        ensure!(!o.binary_fallback, "Binary file requires shell handling");
-                        eof = true;
-                        break;
-                    };
-                    let leftover = raw.len() - consumed;
-                    if leftover > 0 {
-                        raw.copy_within(consumed.., 0);
-                    }
-                    raw.truncate(leftover);
-                    utf16_carry = leftover;
+                    ),
+                    &mut eof,
+                    o,
+                    cancel,
+                )? {
+                    break;
                 }
             }
 
@@ -209,38 +246,11 @@ pub(super) fn scan(
                         } else {
                             0
                         };
-                        let mut remaining = &chunk[start..];
-                        while !remaining.is_empty() {
-                            let end =
-                                memchr::memchr(b'\n', remaining).map_or(remaining.len(), |i| i + 1);
-                            let (line, rest) = remaining.split_at(end);
-                            ensure!(
-                                line.len() <= MAX_LINE_BYTES,
-                                "Long line requires shell streaming"
-                            );
-                            if !state.on_line(line)? {
-                                done = true;
-                                break;
-                            }
-                            remaining = rest;
-                        }
+                        done = scan_lines_slice(&chunk[start..], &mut state)?;
                     }
                 }
             } else {
-                let mut remaining = chunk;
-                while !remaining.is_empty() {
-                    let end = memchr::memchr(b'\n', remaining).map_or(remaining.len(), |i| i + 1);
-                    let (line, rest) = remaining.split_at(end);
-                    ensure!(
-                        line.len() <= MAX_LINE_BYTES,
-                        "Long line requires shell streaming"
-                    );
-                    if !state.on_line(line)? {
-                        done = true;
-                        break;
-                    }
-                    remaining = rest;
-                }
+                done = scan_lines_slice(chunk, &mut state)?;
             }
 
             if done || eof {
@@ -254,25 +264,20 @@ pub(super) fn scan(
 
             if encoding == TextEncoding::Raw {
                 eof = read_more(&mut file, raw, CHUNK_BYTES, None, cancel)?;
-            } else {
-                raw.truncate(utf16_carry);
-                eof = read_more(&mut file, raw, CHUNK_BYTES, None, cancel)?;
-                let Some(consumed) = decode_utf16_lossy(
-                    raw,
+            } else if !refill_utf16_chunk(
+                &mut file,
+                raw,
+                decoded,
+                (
                     encoding == TextEncoding::Utf16Be,
+                    &mut utf16_carry,
                     &mut pending_high,
-                    decoded,
-                    eof,
-                ) else {
-                    ensure!(!o.binary_fallback, "Binary file requires shell handling");
-                    break;
-                };
-                let leftover = raw.len() - consumed;
-                if leftover > 0 {
-                    raw.copy_within(consumed.., 0);
-                }
-                raw.truncate(leftover);
-                utf16_carry = leftover;
+                ),
+                &mut eof,
+                o,
+                cancel,
+            )? {
+                break;
             }
         }
 
@@ -286,14 +291,7 @@ pub(super) fn scan(
     })
 }
 
-pub(super) fn lossy_normalized(path: &Path) -> String {
-    let s = path.to_string_lossy();
-    if cfg!(windows) && s.contains('\\') {
-        s.replace('\\', "/")
-    } else {
-        s.into_owned()
-    }
-}
+type GrepCandidate = (PathBuf, String, bool, Option<u64>);
 
 pub(super) struct WalkDir {
     pub(super) rel: PathBuf,
@@ -357,10 +355,9 @@ impl<'a> FusedGrep<'a> {
                 .iter()
                 .enumerate()
                 .max_by(|(_, a), (_, b)| a.0.cmp(&b.0))
+                && label < guard[max_idx].0
             {
-                if label < guard[max_idx].0 {
-                    guard[max_idx] = (label, f);
-                }
+                guard[max_idx] = (label, f);
             }
             return Ok(());
         }
@@ -399,7 +396,7 @@ impl<'a> FusedGrep<'a> {
                     && e.path.starts_with(dir_path)
                     && e.path
                         .strip_prefix(self.root)
-                        .is_ok_and(|rel| self.accepts(Path::new(&lossy_normalized(rel))))
+                        .is_ok_and(|rel| self.accepts(Path::new(display_path(rel).as_ref())))
             },
             cancel,
         )?
@@ -413,7 +410,7 @@ impl<'a> FusedGrep<'a> {
             }
             let rel = e.path.strip_prefix(self.root)?;
             let non_unicode = rel.to_str().is_none();
-            let label = lossy_normalized(rel);
+            let label = display_path(rel).into_owned();
             self.scan_file(&e.path, label, non_unicode, None, cancel)?;
         }
         Ok(true)
@@ -423,7 +420,7 @@ impl<'a> FusedGrep<'a> {
         &self,
         dir: WalkDir,
         cancel: &AtomicBool,
-    ) -> Result<(Vec<(PathBuf, String, bool, Option<u64>)>, Vec<WalkDir>)> {
+    ) -> Result<(Vec<GrepCandidate>, Vec<WalkDir>)> {
         check_cancel(cancel)?;
         if self.overflow.load(Relaxed) {
             return Ok((Vec::new(), Vec::new()));
@@ -492,7 +489,7 @@ impl<'a> FusedGrep<'a> {
                 });
             } else if info.searchable() {
                 let non_unicode = child.to_str().is_none();
-                let label = lossy_normalized(&child);
+                let label = display_path(&child).into_owned();
                 if self.accepts(Path::new(&label)) {
                     files.push((
                         dir_path.join(&info.name),
@@ -524,17 +521,7 @@ impl<'a> FusedGrep<'a> {
         r2
     }
 
-    pub(super) fn run(
-        self,
-        initial_rules: Option<Rules>,
-        cancel: &AtomicBool,
-    ) -> Result<ShellGrepResult> {
-        if self.opts.max_depth == Some(0) {
-            return Ok(ShellGrepResult {
-                backend: platform::DIRECTORY_BACKEND.into(),
-                ..Default::default()
-            });
-        }
+    fn run_walk_pipeline(&self, initial_rules: Option<Rules>, cancel: &AtomicBool) -> Result<()> {
         let mut pending = vec![WalkDir {
             rel: PathBuf::new(),
             depth: 0,
@@ -546,12 +533,11 @@ impl<'a> FusedGrep<'a> {
             }
             if self.inline_dirs.fetch_add(1, Relaxed) >= INLINE_DIRS {
                 pending.push(dir);
-                self.manager.search_pool.install(|| {
+                return self.manager.search_pool.install(|| {
                     pending
                         .into_par_iter()
                         .try_for_each(|d| self.walk_parallel(d, cancel))
-                })?;
-                break;
+                });
             }
             let (files, subdirs) = self.visit_dir(dir, cancel)?;
             for (p, label, nu, sz) in files {
@@ -562,6 +548,21 @@ impl<'a> FusedGrep<'a> {
             }
             pending.extend(subdirs.into_iter().rev());
         }
+        Ok(())
+    }
+
+    pub(super) fn run(
+        self,
+        initial_rules: Option<Rules>,
+        cancel: &AtomicBool,
+    ) -> Result<ShellGrepResult> {
+        if self.opts.max_depth == Some(0) {
+            return Ok(ShellGrepResult {
+                backend: platform::DIRECTORY_BACKEND.into(),
+                ..Default::default()
+            });
+        }
+        self.run_walk_pipeline(initial_rules, cancel)?;
         let mut matched = self.matched.into_inner().unwrap();
         matched.sort_unstable_by(|a, b| a.0.cmp(&b.0));
         let mut out = assemble_result(
@@ -574,6 +575,29 @@ impl<'a> FusedGrep<'a> {
         out.total_matches = self.total_matches.load(Relaxed);
         out.truncated |= self.overflow.load(Relaxed);
         Ok(out)
+    }
+}
+
+fn append_file_matches(
+    out: &mut ShellGrepResult,
+    bytes: &mut usize,
+    f: FileRows,
+    o: &ShellGrepOptions,
+) {
+    out.matched_files += usize::from(f.count > 0);
+    out.total_matches += f.count;
+    out.truncated |= f.truncated;
+    for row in f.rows {
+        if out.rows.len() >= o.limit.unwrap_or(usize::MAX) {
+            continue;
+        }
+        let size = row.path.len() + row.text.len() + 24;
+        if bytes.saturating_add(size) > o.max_output_bytes.unwrap_or(usize::MAX) {
+            out.truncated = true;
+            continue;
+        }
+        *bytes += size;
+        out.rows.push(row);
     }
 }
 
@@ -610,21 +634,7 @@ pub(super) fn scan_bounded_batches(
                 Err(e) if o.ignore_errors && e.is::<std::io::Error>() => continue,
                 other => other?,
             };
-            out.matched_files += usize::from(f.count > 0);
-            out.total_matches += f.count;
-            out.truncated |= f.truncated;
-            for row in f.rows {
-                if out.rows.len() >= o.limit.unwrap_or(usize::MAX) {
-                    continue;
-                }
-                let size = row.path.len() + row.text.len() + 24;
-                if bytes.saturating_add(size) > o.max_output_bytes.unwrap_or(usize::MAX) {
-                    out.truncated = true;
-                    continue;
-                }
-                bytes += size;
-                out.rows.push(row);
-            }
+            append_file_matches(&mut out, &mut bytes, f, o);
         }
         if out.truncated
             || (o.limit.is_some_and(|n| n > 0 && out.rows.len() >= n) && o.mode == "lines")
@@ -648,21 +658,7 @@ pub(super) fn assemble_result(
     };
     let mut bytes = 0usize;
     for f in items {
-        out.matched_files += usize::from(f.count > 0);
-        out.total_matches += f.count;
-        out.truncated |= f.truncated;
-        for row in f.rows {
-            if out.rows.len() >= o.limit.unwrap_or(usize::MAX) {
-                continue;
-            }
-            let size = row.path.len() + row.text.len() + 24;
-            if bytes.saturating_add(size) > o.max_output_bytes.unwrap_or(usize::MAX) {
-                out.truncated = true;
-                continue;
-            }
-            bytes += size;
-            out.rows.push(row);
-        }
+        append_file_matches(&mut out, &mut bytes, f, o);
     }
     out
 }

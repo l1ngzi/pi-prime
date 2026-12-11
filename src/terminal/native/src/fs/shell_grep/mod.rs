@@ -2,8 +2,8 @@ mod scan;
 #[cfg(test)]
 mod tests;
 
-use super::check_cancel;
 use super::tree::TreeQueryOptions;
+use super::{check_cancel, default_true};
 use anyhow::{Result, ensure};
 use regex::bytes::{Regex, RegexBuilder};
 use serde::{Deserialize, Serialize};
@@ -17,10 +17,6 @@ pub use scan::shell_grep;
 
 pub(super) const CHUNK_BYTES: usize = 64 * 1024;
 pub(super) const MAX_LINE_BYTES: usize = 16 * 1024 * 1024;
-
-pub(super) fn default_true() -> bool {
-    true
-}
 
 #[derive(Deserialize)]
 #[serde(default)]
@@ -99,13 +95,13 @@ pub struct ShellGrepResult {
     pub truncated: bool,
 }
 pub(super) enum Matcher<'a> {
-    Fixed(memchr::memmem::Finder<'a>),
+    Fixed(Box<memchr::memmem::Finder<'a>>),
     Regex { line: Regex, buffer: Option<Regex> },
 }
 impl<'a> Matcher<'a> {
     pub(super) fn new(pattern: &'a str, o: &ShellGrepOptions) -> Result<Self> {
         if o.literal && !o.ignore_case && !o.word_regexp && !o.line_regexp {
-            return Ok(Self::Fixed(memchr::memmem::Finder::new(pattern)));
+            return Ok(Self::Fixed(Box::new(memchr::memmem::Finder::new(pattern))));
         }
         let mut expr = if o.literal {
             regex::escape(pattern)
@@ -287,11 +283,11 @@ pub(in crate::fs) fn decode_utf16_lossy(
     let mut tmp = [0u8; 4];
     let replacement = char::REPLACEMENT_CHARACTER.encode_utf8(&mut tmp);
     let rep_bytes = replacement.as_bytes().to_vec();
-    for pair in src[..even].chunks_exact(2) {
+    for &pair in src[..even].as_chunks::<2>().0 {
         let unit = if be {
-            u16::from_be_bytes([pair[0], pair[1]])
+            u16::from_be_bytes(pair)
         } else {
-            u16::from_le_bytes([pair[0], pair[1]])
+            u16::from_le_bytes(pair)
         };
         if let Some(high) = pending_high.take() {
             if (0xDC00..=0xDFFF).contains(&unit) {

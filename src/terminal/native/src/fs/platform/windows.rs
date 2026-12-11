@@ -66,9 +66,14 @@ pub fn ps_sort_key(name: &str) -> Vec<u8> {
             return None;
         }
         let mut status = 0;
-        let collator = std::mem::transmute::<_, Open>(open)(locale.as_ptr(), &mut status);
-        (status <= 0 && !collator.is_null())
-            .then(|| (collator as usize, std::mem::transmute::<_, SortKey>(key)))
+        let open_fn = std::mem::transmute::<winapi::shared::minwindef::FARPROC, Open>(open);
+        let collator = open_fn(locale.as_ptr(), &mut status);
+        (status <= 0 && !collator.is_null()).then(|| {
+            (
+                collator as usize,
+                std::mem::transmute::<winapi::shared::minwindef::FARPROC, SortKey>(key),
+            )
+        })
     });
     let Some((collator, key)) = state else {
         return name.to_lowercase().into_bytes();
@@ -262,8 +267,7 @@ pub fn long_path(path: &Path) -> PathBuf {
     PathBuf::from(OsString::from_wide(slice))
 }
 
-fn open(path: &Path, access: u32, flags: u32) -> io::Result<OwnedHandle> {
-    let name = wide(path)?;
+fn open_wide(name: &[u16], access: u32, flags: u32) -> io::Result<OwnedHandle> {
     let handle = unsafe {
         CreateFileW(
             name.as_ptr(),
@@ -279,6 +283,10 @@ fn open(path: &Path, access: u32, flags: u32) -> io::Result<OwnedHandle> {
         return Err(io::Error::last_os_error());
     }
     Ok(unsafe { OwnedHandle::from_raw_handle(handle.cast()) })
+}
+
+fn open(path: &Path, access: u32, flags: u32) -> io::Result<OwnedHandle> {
+    open_wide(&wide(path)?, access, flags)
 }
 
 fn handle_info(handle: &OwnedHandle) -> io::Result<BY_HANDLE_FILE_INFORMATION> {
@@ -545,44 +553,16 @@ pub fn open_dir_root(path: &Path) -> io::Result<DirHandle> {
     } else {
         wide(path)?
     };
-    let handle = unsafe {
-        CreateFileW(
-            name.as_ptr(),
-            FILE_LIST_DIRECTORY | SYNCHRONIZE,
-            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-            null_mut(),
-            OPEN_EXISTING,
-            FILE_FLAG_BACKUP_SEMANTICS,
-            null_mut(),
-        )
-    };
-    if handle == INVALID_HANDLE_VALUE {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(DirHandle(unsafe {
-        OwnedHandle::from_raw_handle(handle.cast())
-    }))
+    open_wide(&name, FILE_LIST_DIRECTORY | SYNCHRONIZE, 0).map(DirHandle)
 }
 
 pub fn open_dir_exact(path: &Path) -> io::Result<DirHandle> {
-    let name = wide_exact(path)?;
-    let handle = unsafe {
-        CreateFileW(
-            name.as_ptr(),
-            FILE_LIST_DIRECTORY | SYNCHRONIZE,
-            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-            null_mut(),
-            OPEN_EXISTING,
-            FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
-            null_mut(),
-        )
-    };
-    if handle == INVALID_HANDLE_VALUE {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(DirHandle(unsafe {
-        OwnedHandle::from_raw_handle(handle.cast())
-    }))
+    open_wide(
+        &wide_exact(path)?,
+        FILE_LIST_DIRECTORY | SYNCHRONIZE,
+        FILE_FLAG_OPEN_REPARSE_POINT,
+    )
+    .map(DirHandle)
 }
 
 /// Open a direct child entry relative to an already-authorized parent directory handle
@@ -763,14 +743,11 @@ fn invalid_record() -> io::Error {
         "Invalid directory information record",
     )
 }
-fn decode_stream<E>(
+fn decode_stream<B>(
     mut data: &[u8],
     class: u32,
-    mut visit: impl FnMut(&RawDirEntry<'_>) -> Result<(), E>,
-) -> Result<(), E>
-where
-    E: From<io::Error>,
-{
+    mut visit: impl FnMut(&RawDirEntry<'_>) -> std::ops::ControlFlow<B>,
+) -> io::Result<std::ops::ControlFlow<B>> {
     let name_offset = match class {
         ID_BOTH => std::mem::offset_of!(FILE_ID_BOTH_DIR_INFO, FileName),
         ID_FULL => 80,
@@ -778,7 +755,7 @@ where
     };
     loop {
         if data.len() < name_offset {
-            return Err(invalid_record().into());
+            return Err(invalid_record());
         }
         let word = |i| u32::from_le_bytes(data[i..i + 4].try_into().unwrap());
         let quad = |i| i64::from_le_bytes(data[i..i + 8].try_into().unwrap());
@@ -791,7 +768,7 @@ where
                 .checked_add(name_len)
                 .is_none_or(|end| end > record_len)
         {
-            return Err(invalid_record().into());
+            return Err(invalid_record());
         }
         // The buffer, record starts and UTF-16 name offsets are aligned.
         let name = unsafe {
@@ -813,27 +790,26 @@ where
                 mtime_ns: unix_ns(quad(24).into()),
                 file_id: id,
             };
-            visit(&entry)?;
+            if let std::ops::ControlFlow::Break(stop) = visit(&entry) {
+                return Ok(std::ops::ControlFlow::Break(stop));
+            }
         }
         if next == 0 {
-            return Ok(());
+            return Ok(std::ops::ControlFlow::Continue(()));
         }
         if !next.is_multiple_of(8) {
-            return Err(invalid_record().into());
+            return Err(invalid_record());
         }
         data = &data[next..];
     }
 }
 
-fn enumerate_stream<E>(
+fn enumerate_stream<B>(
     handle: &OwnedHandle,
     query: Query,
     class: u32,
-    mut visit: impl FnMut(&RawDirEntry<'_>) -> Result<(), E>,
-) -> Result<bool, E>
-where
-    E: From<io::Error>,
-{
+    mut visit: impl FnMut(&RawDirEntry<'_>) -> std::ops::ControlFlow<B>,
+) -> io::Result<Option<std::ops::ControlFlow<B>>> {
     let mut lease = BufferLease::take();
     let buf = &mut lease.0;
     let mut restart = 1;
@@ -858,17 +834,46 @@ where
             )
         } as u32;
         match status {
-            0x8000_0006 | 0xC000_000F => return Ok(true), // NO_MORE_FILES / NO_SUCH_FILE
-            0xC000_0003 | 0xC000_00BB | 0xC000_000D if restart == 1 => return Ok(false),
+            0x8000_0006 | 0xC000_000F => {
+                return Ok(Some(std::ops::ControlFlow::Continue(()))); // NO_MORE_FILES / NO_SUCH_FILE
+            }
+            0xC000_0003 | 0xC000_00BB | 0xC000_000D if restart == 1 => return Ok(None),
             0 if (1..=BUFFER_SIZE).contains(&io.information) => {
                 let bytes =
                     unsafe { std::slice::from_raw_parts(buf.as_ptr().cast(), io.information) };
-                decode_stream(bytes, class, &mut visit)?;
+                if let std::ops::ControlFlow::Break(stop) = decode_stream(bytes, class, &mut visit)?
+                {
+                    return Ok(Some(std::ops::ControlFlow::Break(stop)));
+                }
             }
-            _ => return Err(ntstatus_to_io_error(status as i32).into()),
+            _ => return Err(ntstatus_to_io_error(status as i32)),
         }
         restart = 0;
     }
+}
+
+fn collect_stream_classes(
+    handle: &OwnedHandle,
+    query: Option<Query>,
+    classes: &[u32],
+    volume: u64,
+) -> io::Result<Option<Vec<DirEntryInfo>>> {
+    let Some(query) = query else {
+        return Ok(None);
+    };
+    let mut entries = Vec::new();
+    for &class in classes {
+        entries.clear();
+        if enumerate_stream::<()>(handle, query, class, |raw| {
+            entries.push(raw.to_dir_entry_info(volume));
+            std::ops::ControlFlow::Continue(())
+        })?
+        .is_some()
+        {
+            return Ok(Some(entries));
+        }
+    }
+    Ok(None)
 }
 
 fn read_dir_fallback(dir: &Path, need_metadata: bool) -> io::Result<Vec<DirEntryInfo>> {
@@ -893,12 +898,12 @@ fn read_dir_fallback(dir: &Path, need_metadata: bool) -> io::Result<Vec<DirEntry
         .collect()
 }
 
-fn scan_dir_handle_streaming_with(
+fn scan_dir_handle_streaming_with<B>(
     handle: &DirHandle,
     need_file_id: bool,
     query: Option<Query>,
-    mut visit: impl FnMut(&RawDirEntry<'_>) -> anyhow::Result<()>,
-) -> anyhow::Result<()> {
+    mut visit: impl FnMut(&RawDirEntry<'_>) -> std::ops::ControlFlow<B>,
+) -> io::Result<std::ops::ControlFlow<B>> {
     if let Some(query) = query {
         let classes: &[u32] = if need_file_id {
             &[ID_FULL, ID_BOTH, FULL]
@@ -906,8 +911,8 @@ fn scan_dir_handle_streaming_with(
             &[FULL]
         };
         for &class in classes {
-            if enumerate_stream(&handle.0, query, class, &mut visit)? {
-                return Ok(());
+            if let Some(outcome) = enumerate_stream(&handle.0, query, class, &mut visit)? {
+                return Ok(outcome);
             }
         }
     }
@@ -940,19 +945,21 @@ fn scan_dir_handle_streaming_with(
             mtime_ns: info.mtime_ns,
             file_id: info.file_id.map_or(0, |(_, id)| id),
         };
-        visit(&raw)?;
+        if let std::ops::ControlFlow::Break(stop) = visit(&raw) {
+            return Ok(std::ops::ControlFlow::Break(stop));
+        }
     }
-    Ok(())
+    Ok(std::ops::ControlFlow::Continue(()))
 }
 
 /// Stream entries from an open directory handle directly out of the NT directory
 /// buffer with zero per-entry heap allocations, falling back transparently to
 /// Win32 handle-path enumeration on filesystems that reject NT info classes.
-pub fn scan_dir_handle_streaming(
+pub fn scan_dir_handle_streaming<B>(
     handle: &DirHandle,
     need_file_id: bool,
-    visit: impl FnMut(&RawDirEntry<'_>) -> anyhow::Result<()>,
-) -> anyhow::Result<()> {
+    visit: impl FnMut(&RawDirEntry<'_>) -> std::ops::ControlFlow<B>,
+) -> io::Result<std::ops::ControlFlow<B>> {
     scan_dir_handle_streaming_with(handle, need_file_id, query_function(), visit)
 }
 
@@ -962,22 +969,13 @@ fn scan_dir_handle_with(
     volume: u64,
     query: Option<Query>,
 ) -> io::Result<Vec<DirEntryInfo>> {
-    if let Some(query) = query {
-        let classes: &[u32] = if need_file_id {
-            &[ID_FULL, ID_BOTH, FULL]
-        } else {
-            &[FULL]
-        };
-        let mut entries = Vec::new();
-        for &class in classes {
-            entries.clear();
-            if enumerate_stream::<io::Error>(&handle.0, query, class, |raw| {
-                entries.push(raw.to_dir_entry_info(volume));
-                Ok(())
-            })? {
-                return Ok(entries);
-            }
-        }
+    let classes: &[u32] = if need_file_id {
+        &[ID_FULL, ID_BOTH, FULL]
+    } else {
+        &[FULL]
+    };
+    if let Some(entries) = collect_stream_classes(&handle.0, query, classes, volume)? {
+        return Ok(entries);
     }
     let path = handle_path(handle)?;
     read_dir_fallback(&path, true)
@@ -1026,12 +1024,9 @@ fn dir_handle_is_empty_with(
                 0 if (1..=size_of_val(&buf)).contains(&io.information) => {
                     let bytes =
                         unsafe { std::slice::from_raw_parts(buf.as_ptr().cast(), io.information) };
-                    let mut found = false;
-                    decode_stream::<io::Error>(bytes, FULL, |_| {
-                        found = true;
-                        Ok(())
-                    })?;
-                    if found {
+                    if decode_stream::<()>(bytes, FULL, |_| std::ops::ControlFlow::Break(()))?
+                        .is_break()
+                    {
                         return Ok(false);
                     }
                 }
@@ -1059,7 +1054,7 @@ fn scan_with(
     need_metadata: bool,
     query: Option<Query>,
 ) -> io::Result<Vec<DirEntryInfo>> {
-    if let Some(query) = query {
+    if query.is_some() {
         let handle = open(dir, FILE_LIST_DIRECTORY | SYNCHRONIZE, 0)?;
         let volume = if need_metadata {
             if dir.is_absolute() {
@@ -1075,15 +1070,8 @@ fn scan_with(
         } else {
             &[FULL]
         };
-        let mut entries = Vec::new();
-        for &class in classes {
-            entries.clear();
-            if enumerate_stream::<io::Error>(&handle, query, class, |raw| {
-                entries.push(raw.to_dir_entry_info(volume));
-                Ok(())
-            })? {
-                return Ok(entries);
-            }
+        if let Some(entries) = collect_stream_classes(&handle, query, classes, volume)? {
+            return Ok(entries);
         }
     }
     read_dir_fallback(dir, need_metadata)
@@ -1152,15 +1140,17 @@ mod tests {
         // Streaming, batched handle scan, and dir_handle_is_empty all fall back cleanly.
         let dir_handle = open_dir_root(&t.0).unwrap();
         let mut streamed = Vec::new();
-        scan_dir_handle_streaming_with(&dir_handle, true, Some(limited_volume), |raw| {
-            streamed.push((
-                OsString::from_wide(raw.name_utf16),
-                raw.logical_size,
-                raw.file_id,
-            ));
-            Ok(())
-        })
-        .unwrap();
+        let flow =
+            scan_dir_handle_streaming_with::<()>(&dir_handle, true, Some(limited_volume), |raw| {
+                streamed.push((
+                    OsString::from_wide(raw.name_utf16),
+                    raw.logical_size,
+                    raw.file_id,
+                ));
+                std::ops::ControlFlow::Continue(())
+            })
+            .unwrap();
+        assert_eq!(flow, std::ops::ControlFlow::Continue(()));
         let streamed_file = streamed.iter().find(|(n, _, _)| n == "emoji😀").unwrap();
         assert_eq!(streamed_file.1, 4);
         assert_ne!(streamed_file.2, 0);

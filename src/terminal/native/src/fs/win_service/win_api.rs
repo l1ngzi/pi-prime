@@ -1,8 +1,8 @@
 use super::*;
-use anyhow::{Result, ensure};
-use std::ffi::OsStr;
+use anyhow::{Context, Result, ensure};
+use std::ffi::{OsStr, OsString};
 use std::io::{self, Read, Write};
-use std::os::windows::ffi::OsStrExt;
+use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::ptr::{null, null_mut};
 use std::sync::{
@@ -15,10 +15,6 @@ use winapi::um::{
     fileapi::*, handleapi::INVALID_HANDLE_VALUE, ioapiset::*, minwinbase::*, namedpipeapi::*,
     processthreadsapi::*, securitybaseapi::*, shellapi::*, synchapi::*, winbase::*, winnt::*,
 };
-
-pub(super) fn default_true() -> bool {
-    true
-}
 
 pub(super) fn env_strict_acl() -> bool {
     std::env::var("PI_PRIME_MFT_STRICT_ACL")
@@ -34,17 +30,34 @@ pub(super) fn env_strict_acl() -> bool {
 pub(super) fn wide(s: impl AsRef<OsStr>) -> Vec<u16> {
     s.as_ref().encode_wide().chain([0]).collect()
 }
+
+// The caller owns the Win32 buffer containing this NUL-terminated string.
+pub(super) unsafe fn from_wide_z(p: *const u16) -> OsString {
+    if p.is_null() {
+        return OsString::new();
+    }
+    let mut len = 0;
+    unsafe {
+        while *p.add(len) != 0 {
+            len += 1;
+        }
+        OsString::from_wide(std::slice::from_raw_parts(p, len))
+    }
+}
+
 // Only lifecycle commands need the Windows shell. Keep it off the startup
 // path of the terminal, bridge and status probe.
 pub(super) type Execute = unsafe extern "system" fn(*mut SHELLEXECUTEINFOW) -> i32;
 pub(super) type Argv = unsafe extern "system" fn(*const u16, *mut i32) -> *mut *mut u16;
 pub(super) type Folder =
     unsafe extern "system" fn(winapi::shared::windef::HWND, i32, HANDLE, u32, *mut u16) -> i32;
+
 pub(super) struct Shell32 {
     pub(super) execute: Execute,
     pub(super) argv: Argv,
     pub(super) folder: Folder,
 }
+
 pub(super) fn shell32() -> io::Result<&'static Shell32> {
     use winapi::shared::minwindef::FARPROC;
     use winapi::um::libloaderapi::{
@@ -86,6 +99,7 @@ pub(super) fn shell32() -> io::Result<&'static Shell32> {
     api.as_ref()
         .map_err(|code| io::Error::from_raw_os_error(*code))
 }
+
 pub(super) fn ok(value: i32) -> io::Result<()> {
     if value == 0 {
         Err(io::Error::last_os_error())
@@ -93,6 +107,7 @@ pub(super) fn ok(value: i32) -> io::Result<()> {
         Ok(())
     }
 }
+
 pub(super) fn owned(raw: HANDLE) -> io::Result<OwnedHandle> {
     if raw == INVALID_HANDLE_VALUE || raw.is_null() {
         Err(io::Error::last_os_error())
@@ -100,7 +115,9 @@ pub(super) fn owned(raw: HANDLE) -> io::Result<OwnedHandle> {
         Ok(unsafe { OwnedHandle::from_raw_handle(raw.cast()) })
     }
 }
+
 pub(super) struct Local(pub(super) HANDLE);
+
 impl Drop for Local {
     fn drop(&mut self) {
         unsafe {
@@ -108,11 +125,34 @@ impl Drop for Local {
         }
     }
 }
+
 pub(super) fn token() -> io::Result<OwnedHandle> {
     let mut h = null_mut();
     ok(unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut h) })?;
     owned(h)
 }
+
+pub(super) fn query_token_info(
+    raw: HANDLE,
+    class: TOKEN_INFORMATION_CLASS,
+    min_bytes: usize,
+    alloc_min_bytes: usize,
+) -> io::Result<Vec<usize>> {
+    let mut size = 0u32;
+    unsafe {
+        GetTokenInformation(raw, class, null_mut(), 0, &mut size);
+    }
+    if (size as usize) < min_bytes {
+        return Err(io::Error::from_raw_os_error(ERROR_ACCESS_DENIED as i32));
+    }
+    let words = (size as usize)
+        .max(alloc_min_bytes)
+        .div_ceil(size_of::<usize>());
+    let mut buf = vec![0usize; words];
+    ok(unsafe { GetTokenInformation(raw, class, buf.as_mut_ptr().cast(), size, &mut size) })?;
+    Ok(buf)
+}
+
 pub(super) fn elevated() -> bool {
     static ELEVATED: OnceLock<bool> = OnceLock::new();
     *ELEVATED.get_or_init(|| {
@@ -131,48 +171,28 @@ pub(super) fn elevated() -> bool {
         }
     })
 }
+
 pub(super) fn sid_text(sid: PSID) -> Result<String> {
     let mut s = null_mut();
     ok(unsafe { ConvertSidToStringSidW(sid, &mut s) })?;
     let _release = Local(s.cast());
-    let mut n = 0;
-    unsafe {
-        while *s.add(n) != 0 {
-            n += 1;
-        }
-    }
-    Ok(String::from_utf16(unsafe {
-        std::slice::from_raw_parts(s, n)
-    })?)
+    let os = unsafe { from_wide_z(s) };
+    os.into_string()
+        .map_err(|_| anyhow::anyhow!("Non-UTF-16 SID string"))
 }
+
 pub(super) fn user_sid() -> Result<String> {
     let token = token()?;
-    let mut size = 0;
-    unsafe {
-        GetTokenInformation(
-            token.as_raw_handle().cast(),
-            TokenUser,
-            null_mut(),
-            0,
-            &mut size,
-        );
-    }
-    ensure!(
-        size as usize >= size_of::<TOKEN_USER>(),
-        "Cannot query token SID"
-    );
-    let mut b = vec![0usize; (size as usize).div_ceil(size_of::<usize>())];
-    ok(unsafe {
-        GetTokenInformation(
-            token.as_raw_handle().cast(),
-            TokenUser,
-            b.as_mut_ptr().cast(),
-            size,
-            &mut size,
-        )
-    })?;
+    let b = query_token_info(
+        token.as_raw_handle().cast(),
+        TokenUser,
+        size_of::<TOKEN_USER>(),
+        size_of::<TOKEN_USER>(),
+    )
+    .context("Cannot query token SID")?;
     sid_text(unsafe { (*b.as_ptr().cast::<TOKEN_USER>()).User.Sid })
 }
+
 pub(super) fn canonical_sid(s: &str) -> Result<String> {
     ensure!(
         s.starts_with("S-1-") && s[4..].bytes().all(|c| c == b'-' || c.is_ascii_digit()),
@@ -183,6 +203,7 @@ pub(super) fn canonical_sid(s: &str) -> Result<String> {
     let _release = Local(sid);
     sid_text(sid)
 }
+
 pub(super) fn descriptor(s: &str) -> Result<Local> {
     let mut sd = null_mut();
     ok(unsafe {
@@ -195,6 +216,7 @@ pub(super) fn descriptor(s: &str) -> Result<Local> {
     })?;
     Ok(Local(sd))
 }
+
 pub(super) fn security(sd: &Local) -> SECURITY_ATTRIBUTES {
     SECURITY_ATTRIBUTES {
         nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,

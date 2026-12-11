@@ -9,13 +9,18 @@ mod walk_generic;
 mod walk_windows_fast;
 #[cfg(windows)]
 mod walk_windows_ordered;
-
-pub(super) use accumulator::{Accumulator, normalized};
 #[cfg(windows)]
-pub(super) use accumulator::{MatchedRaw, RawEntryView};
+mod win_pool;
+
+pub(super) use accumulator::normalized;
+#[cfg(windows)]
+pub(super) use accumulator::{Accumulator, MatchedRaw, RawEntryView};
+#[cfg(windows)]
 pub(super) use query::Query;
 pub use query::tree_query;
-#[cfg(test)]
+#[cfg(all(test, windows))]
 pub(super) use types::Predicate;
+#[cfg(windows)]
+pub use types::TreeQueryResult;
 pub(super) use types::{DiskWalkGuard, Excludes, INLINE_DIRS};
-pub use types::{GlobFilter, TreeQueryOptions, TreeQueryResult};
+pub use types::{GlobFilter, TreeQueryOptions};

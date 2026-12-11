@@ -95,11 +95,15 @@ pub fn open_file(path: &Path) -> io::Result<fs::File> {
     options.open(path)
 }
 
-#[allow(dead_code)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum StorageKind {
     Ssd,
+    #[cfg_attr(not(any(windows, target_os = "linux", test)), expect(dead_code))]
     Hdd,
+    #[cfg_attr(
+        not(any(windows, target_os = "linux", target_os = "macos", test)),
+        expect(dead_code)
+    )]
     Network,
 }
 
@@ -129,30 +133,18 @@ pub fn storage_kind(path: &Path) -> StorageKind {
 }
 
 #[cfg(windows)]
-fn detect_windows_storage(path: &Path) -> StorageKind {
+#[repr(C)]
+struct DeviceSeekPenaltyDescriptor {
+    version: u32,
+    size: u32,
+    incurs_seek_penalty: u8,
+}
+
+#[cfg(windows)]
+fn resolve_volume_root(path: &Path) -> Result<String, StorageKind> {
     use std::ffi::OsStr;
     use std::os::windows::ffi::{OsStrExt, OsStringExt};
-    use std::ptr::null_mut;
-    use winapi::um::{
-        fileapi::{
-            CreateFileW, GetDriveTypeW, GetVolumeNameForVolumeMountPointW, GetVolumePathNameW,
-            OPEN_EXISTING,
-        },
-        handleapi::{CloseHandle, INVALID_HANDLE_VALUE},
-        ioapiset::DeviceIoControl,
-        winbase::{DRIVE_CDROM, DRIVE_REMOTE, DRIVE_REMOVABLE},
-        winioctl::{
-            IOCTL_STORAGE_QUERY_PROPERTY, PropertyStandardQuery, STORAGE_PROPERTY_QUERY,
-            StorageDeviceSeekPenaltyProperty,
-        },
-        winnt::{FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE},
-    };
-    #[repr(C)]
-    struct DeviceSeekPenaltyDescriptor {
-        version: u32,
-        size: u32,
-        incurs_seek_penalty: u8,
-    }
+    use winapi::um::fileapi::GetVolumePathNameW;
 
     let raw = path.to_string_lossy();
     let raw_bytes = raw.as_bytes();
@@ -163,128 +155,157 @@ fn detect_windows_storage(path: &Path) -> StorageKind {
             .get(..8)
             .is_some_and(|prefix| prefix.eq_ignore_ascii_case(br"\\?\UNC\"))
     {
-        return StorageKind::Network;
+        return Err(StorageKind::Network);
     }
 
     let abs = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
     let wide: Vec<u16> = OsStr::new(&abs).encode_wide().chain(Some(0)).collect();
     let mut vol = vec![0u16; wide.len().max(260) + 1];
-    let vol_root =
-        if unsafe { GetVolumePathNameW(wide.as_ptr(), vol.as_mut_ptr(), vol.len() as u32) != 0 } {
-            let len = vol.iter().position(|&c| c == 0).unwrap_or(vol.len());
-            OsString::from_wide(&vol[..len])
-                .to_string_lossy()
-                .into_owned()
-        } else {
-            let s = abs.to_string_lossy();
-            let trimmed = s.strip_prefix(r"\\?\").unwrap_or(&s);
-            let bytes = trimmed.as_bytes();
-            if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
-                format!("{}:\\", bytes[0] as char)
-            } else {
-                return StorageKind::Ssd;
-            }
-        };
+    if unsafe { GetVolumePathNameW(wide.as_ptr(), vol.as_mut_ptr(), vol.len() as u32) != 0 } {
+        let len = vol.iter().position(|&c| c == 0).unwrap_or(vol.len());
+        return Ok(OsString::from_wide(&vol[..len])
+            .to_string_lossy()
+            .into_owned());
+    }
 
+    let s = abs.to_string_lossy();
+    let trimmed = s.strip_prefix(r"\\?\").unwrap_or(&s);
+    let bytes = trimmed.as_bytes();
+    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        Ok(format!("{}:\\", bytes[0] as char))
+    } else {
+        Err(StorageKind::Ssd)
+    }
+}
+
+#[cfg(windows)]
+fn volume_device_path(vol_root: &str, vol_wide: &[u16]) -> Option<Vec<u16>> {
+    use std::ffi::OsStr;
+    use std::os::windows::ffi::OsStrExt;
+    use winapi::um::fileapi::GetVolumeNameForVolumeMountPointW;
+
+    let b = vol_root.as_bytes();
+    if b.len() == 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && b[2] == b'\\' {
+        return Some(
+            OsStr::new(&format!(r"\\.\{}:", b[0] as char))
+                .encode_wide()
+                .chain(Some(0))
+                .collect(),
+        );
+    }
+    let mut guid = [0u16; 64];
+    if unsafe {
+        GetVolumeNameForVolumeMountPointW(vol_wide.as_ptr(), guid.as_mut_ptr(), guid.len() as u32)
+            == 0
+    } {
+        return None;
+    }
+    let mut len = guid.iter().position(|&c| c == 0).unwrap_or(guid.len());
+    if len > 0 && guid[len - 1] == b'\\' as u16 {
+        len -= 1;
+    }
+    let mut out = guid[..len].to_vec();
+    out.push(0);
+    Some(out)
+}
+
+#[cfg(windows)]
+fn query_seek_penalty(dev: &[u16]) -> Option<StorageKind> {
+    use std::ptr::null_mut;
+    use winapi::um::{
+        fileapi::{CreateFileW, OPEN_EXISTING},
+        handleapi::{CloseHandle, INVALID_HANDLE_VALUE},
+        ioapiset::DeviceIoControl,
+        winioctl::{
+            IOCTL_STORAGE_QUERY_PROPERTY, PropertyStandardQuery, STORAGE_PROPERTY_QUERY,
+            StorageDeviceSeekPenaltyProperty,
+        },
+        winnt::{FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE},
+    };
+
+    let handle = unsafe {
+        CreateFileW(
+            dev.as_ptr(),
+            0,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            null_mut(),
+            OPEN_EXISTING,
+            0,
+            null_mut(),
+        )
+    };
+    if handle == INVALID_HANDLE_VALUE {
+        return None;
+    }
+    let query = STORAGE_PROPERTY_QUERY {
+        PropertyId: StorageDeviceSeekPenaltyProperty,
+        QueryType: PropertyStandardQuery,
+        AdditionalParameters: [0],
+    };
+    let mut desc = DeviceSeekPenaltyDescriptor {
+        version: 0,
+        size: 0,
+        incurs_seek_penalty: 0,
+    };
+    let mut returned = 0u32;
+    let ok = unsafe {
+        DeviceIoControl(
+            handle,
+            IOCTL_STORAGE_QUERY_PROPERTY,
+            (&query as *const STORAGE_PROPERTY_QUERY).cast_mut().cast(),
+            std::mem::size_of::<STORAGE_PROPERTY_QUERY>() as u32,
+            (&mut desc as *mut DeviceSeekPenaltyDescriptor).cast(),
+            std::mem::size_of::<DeviceSeekPenaltyDescriptor>() as u32,
+            &mut returned,
+            null_mut(),
+        ) != 0
+    };
+    unsafe {
+        CloseHandle(handle);
+    }
+    (ok && returned as usize >= std::mem::size_of::<DeviceSeekPenaltyDescriptor>()).then_some(
+        if desc.incurs_seek_penalty != 0 {
+            StorageKind::Hdd
+        } else {
+            StorageKind::Ssd
+        },
+    )
+}
+
+#[cfg(windows)]
+fn detect_windows_storage(path: &Path) -> StorageKind {
+    use std::ffi::OsStr;
+    use std::os::windows::ffi::OsStrExt;
+    use winapi::um::{
+        fileapi::GetDriveTypeW,
+        winbase::{DRIVE_CDROM, DRIVE_REMOTE, DRIVE_REMOVABLE},
+    };
+
+    let vol_root = match resolve_volume_root(path) {
+        Ok(root) => root,
+        Err(kind) => return kind,
+    };
     let key = vol_root.to_lowercase();
     let cache = STORAGE_CACHE.get_or_init(Default::default);
     if let Some(&kind) = cache.lock().unwrap().get(&key) {
         return kind;
     }
 
-    let kind = (|| {
-        let vol_wide: Vec<u16> = OsStr::new(&vol_root).encode_wide().chain(Some(0)).collect();
-        let drive_type = unsafe { GetDriveTypeW(vol_wide.as_ptr()) };
-        if drive_type == DRIVE_REMOTE {
-            return StorageKind::Network;
-        }
-        if drive_type == DRIVE_CDROM {
-            return StorageKind::Hdd;
-        }
-        let device: Option<Vec<u16>> = {
-            let b = vol_root.as_bytes();
-            if b.len() == 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && b[2] == b'\\' {
-                Some(
-                    OsStr::new(&format!(r"\\.\{}:", b[0] as char))
-                        .encode_wide()
-                        .chain(Some(0))
-                        .collect(),
-                )
-            } else {
-                let mut guid = [0u16; 64];
-                if unsafe {
-                    GetVolumeNameForVolumeMountPointW(
-                        vol_wide.as_ptr(),
-                        guid.as_mut_ptr(),
-                        guid.len() as u32,
-                    ) != 0
-                } {
-                    let mut len = guid.iter().position(|&c| c == 0).unwrap_or(guid.len());
-                    if len > 0 && guid[len - 1] == b'\\' as u16 {
-                        len -= 1;
-                    }
-                    let mut out = guid[..len].to_vec();
-                    out.push(0);
-                    Some(out)
-                } else {
-                    None
-                }
-            }
-        };
-        if let Some(dev) = device {
-            let handle = unsafe {
-                CreateFileW(
-                    dev.as_ptr(),
-                    0,
-                    FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-                    null_mut(),
-                    OPEN_EXISTING,
-                    0,
-                    null_mut(),
-                )
-            };
-            if handle != INVALID_HANDLE_VALUE {
-                let query = STORAGE_PROPERTY_QUERY {
-                    PropertyId: StorageDeviceSeekPenaltyProperty,
-                    QueryType: PropertyStandardQuery,
-                    AdditionalParameters: [0],
-                };
-                let mut desc = DeviceSeekPenaltyDescriptor {
-                    version: 0,
-                    size: 0,
-                    incurs_seek_penalty: 0,
-                };
-                let mut returned = 0u32;
-                let ok = unsafe {
-                    DeviceIoControl(
-                        handle,
-                        IOCTL_STORAGE_QUERY_PROPERTY,
-                        (&query as *const STORAGE_PROPERTY_QUERY).cast_mut().cast(),
-                        std::mem::size_of::<STORAGE_PROPERTY_QUERY>() as u32,
-                        (&mut desc as *mut DeviceSeekPenaltyDescriptor).cast(),
-                        std::mem::size_of::<DeviceSeekPenaltyDescriptor>() as u32,
-                        &mut returned,
-                        null_mut(),
-                    ) != 0
-                };
-                unsafe {
-                    CloseHandle(handle);
-                }
-                if ok && returned as usize >= std::mem::size_of::<DeviceSeekPenaltyDescriptor>() {
-                    return if desc.incurs_seek_penalty != 0 {
-                        StorageKind::Hdd
-                    } else {
-                        StorageKind::Ssd
-                    };
-                }
-            }
-        }
-        if drive_type == DRIVE_REMOVABLE {
-            StorageKind::Hdd
-        } else {
-            StorageKind::Ssd
-        }
-    })();
+    let vol_wide: Vec<u16> = OsStr::new(&vol_root).encode_wide().chain(Some(0)).collect();
+    let drive_type = unsafe { GetDriveTypeW(vol_wide.as_ptr()) };
+    let kind = if drive_type == DRIVE_REMOTE {
+        StorageKind::Network
+    } else if drive_type == DRIVE_CDROM {
+        StorageKind::Hdd
+    } else if let Some(kind) =
+        volume_device_path(&vol_root, &vol_wide).and_then(|dev| query_seek_penalty(&dev))
+    {
+        kind
+    } else if drive_type == DRIVE_REMOVABLE {
+        StorageKind::Hdd
+    } else {
+        StorageKind::Ssd
+    };
 
     cache.lock().unwrap().insert(key, kind);
     kind

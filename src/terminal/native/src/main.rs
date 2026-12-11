@@ -23,6 +23,7 @@ use std::ffi::OsString;
 use std::fs::File;
 use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
+#[cfg(windows)]
 use std::process::Stdio;
 
 pub(crate) const MAX_LOG_BYTES: usize = 16 * 1024 * 1024;
@@ -65,31 +66,6 @@ impl Drop for ScriptFile {
     fn drop(&mut self) {
         self.remove();
     }
-}
-
-pub(crate) fn utf8_floor_boundary(bytes: &[u8], limit: usize) -> usize {
-    let limit = limit.min(bytes.len());
-    if limit == 0 {
-        return 0;
-    }
-    let mut lead = limit - 1;
-    let floor = limit.saturating_sub(4);
-    while lead > floor && (bytes[lead] & 0xC0) == 0x80 {
-        lead -= 1;
-    }
-    let b = bytes[lead];
-    let width = if b < 0x80 {
-        1
-    } else if (0xC2..=0xDF).contains(&b) {
-        2
-    } else if (0xE0..=0xEF).contains(&b) {
-        3
-    } else if (0xF0..=0xF4).contains(&b) {
-        4
-    } else {
-        return limit;
-    };
-    if lead + width > limit { lead } else { limit }
 }
 
 fn ps_escape_single_quoted(text: &str) -> String {
@@ -329,7 +305,7 @@ fn clear_std_handle_inherit() -> Result<()> {
 }
 
 #[cfg(windows)]
-fn run_conpty_utf8_exec(shell: &OsStr, args: &[OsString]) -> ! {
+fn init_utf8_console_shim() {
     const CP_UTF8: u32 = 65001;
     // Both ConPTY and CREATE_NO_WINDOW consoles initialize their code page from the host system
     // OEMCP (e.g. 437 on English Windows, 936 on Chinese Windows). Switch the attached console
@@ -345,6 +321,11 @@ fn run_conpty_utf8_exec(shell: &OsStr, args: &[OsString]) -> ! {
         SetConsoleCtrlHandler(Some(ignore_console_interrupt), 1);
     }
     let _ = clear_std_handle_inherit();
+}
+
+#[cfg(windows)]
+fn run_conpty_utf8_exec(shell: &OsStr, args: &[OsString]) -> ! {
+    init_utf8_console_shim();
     match std::process::Command::new(shell).args(args).status() {
         Ok(status) => std::process::exit(status.code().unwrap_or(1)),
         Err(error) => {
@@ -356,13 +337,7 @@ fn run_conpty_utf8_exec(shell: &OsStr, args: &[OsString]) -> ! {
 
 #[cfg(windows)]
 fn run_utf8_direct_exec(meta_json: &OsStr, direct_args: &[OsString]) -> ! {
-    const CP_UTF8: u32 = 65001;
-    unsafe {
-        winapi::um::wincon::SetConsoleCP(CP_UTF8);
-        winapi::um::wincon::SetConsoleOutputCP(CP_UTF8);
-        SetConsoleCtrlHandler(Some(ignore_console_interrupt), 1);
-    }
-    let _ = clear_std_handle_inherit();
+    init_utf8_console_shim();
     let Some(meta_str) = meta_json.to_str() else {
         let _ = writeln!(std::io::stderr(), "Invalid direct-exec metadata encoding");
         std::process::exit(1);
@@ -674,6 +649,7 @@ mod tests {
 
     #[test]
     fn log_truncation_preserves_utf8_boundaries() -> Result<()> {
+        use output::{BoundedUtf8Log, utf8_floor_boundary};
         let unit = "🚀中a\n";
         assert_eq!(unit.len(), 9);
         for rem in 0..=8usize {
@@ -692,17 +668,20 @@ mod tests {
         let path =
             std::env::temp_dir().join(format!("pi-prime-utf8-cap-{}.log", std::process::id()));
         let mut state = State {
-            log: Some(File::create(&path)?),
-            log_bytes: MAX_LOG_BYTES - 10, // 10 bytes left -> 1 complete unit (9) + 1 byte into next 🚀
+            log: BoundedUtf8Log::with_written(
+                Some(File::create(&path)?),
+                MAX_LOG_BYTES,
+                MAX_LOG_BYTES - 10, // 10 bytes left -> 1 complete unit (9) + 1 byte into next 🚀
+            ),
             ..State::default()
         };
         state.write_log_chunk(unit.as_bytes());
-        assert!(!state.log_truncated);
+        assert!(!state.log.truncated());
         state.write_log_chunk(&unit.as_bytes()[..2]);
         state.write_log_chunk(&unit.as_bytes()[2..]);
         state.finish_log();
-        drop(state.log.take());
-        assert!(state.log_truncated);
+        drop(state.log.take_writer());
+        assert!(state.log.truncated());
         let raw = std::fs::read(&path)?;
         let _ = std::fs::remove_file(&path);
         assert_eq!(std::str::from_utf8(&raw)?, unit);
@@ -712,15 +691,18 @@ mod tests {
         let close_path =
             std::env::temp_dir().join(format!("pi-prime-utf8-close-{}.log", std::process::id()));
         let mut closing = State {
-            log: Some(File::create(&close_path)?),
-            log_bytes: MAX_LOG_BYTES - 1,
+            log: BoundedUtf8Log::with_written(
+                Some(File::create(&close_path)?),
+                MAX_LOG_BYTES,
+                MAX_LOG_BYTES - 1,
+            ),
             ..State::default()
         };
         closing.write_log_chunk(&[0xF0]);
         closing.finish_log();
         closing.write_log_chunk(b"late");
-        drop(closing.log.take());
-        assert!(!closing.log_truncated);
+        drop(closing.log.take_writer());
+        assert!(!closing.log.truncated());
         let closed_raw = std::fs::read(&close_path)?;
         let _ = std::fs::remove_file(&close_path);
         assert_eq!(closed_raw, vec![0xF0]);
@@ -759,7 +741,7 @@ mod tests {
             assert!(!spawn_cwd.to_string_lossy().starts_with(r"\\?\"));
             Ok(())
         })();
-        let _ = std::fs::remove_dir_all(&extended_windows_path(&base));
+        let _ = std::fs::remove_dir_all(extended_windows_path(&base));
         res
     }
 }

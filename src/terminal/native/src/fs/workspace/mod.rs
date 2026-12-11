@@ -218,6 +218,8 @@ impl DirectorySource {
     }
 }
 
+pub(super) type DirEntryList = Vec<(PathBuf, DirEntryInfo)>;
+
 pub(super) struct Directory {
     pub(super) path: PathBuf,
     pub(super) inherited: Rules,
@@ -228,7 +230,7 @@ impl Directory {
         source: &DirectorySource,
         metadata: bool,
         gitfile: impl FnOnce(&Path),
-    ) -> io::Result<(Rules, Vec<(PathBuf, DirEntryInfo)>, bool, bool)> {
+    ) -> io::Result<(Rules, DirEntryList, bool, bool)> {
         let infos = source.entries(&self.path, metadata)?;
         let custom_ignore = infos
             .iter()
