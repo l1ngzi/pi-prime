@@ -14,15 +14,28 @@ const RANK_SEARCH_PENALTY = 5;
 function readPreferences(): Preferences {
 	const path = join(getAgentDir(), "pi-prime-models.json");
 	if (!existsSync(path)) return { favorites: [], order: [] };
-	const data = JSON.parse(readFileSync(path, "utf8"));
+	const raw = readFileSync(path, "utf8");
+	let data: unknown;
+	try {
+		data = JSON.parse(raw);
+	} catch (cause) {
+		throw new Error(`Invalid JSON in ${path}: ${cause instanceof Error ? cause.message : String(cause)}`);
+	}
+	if (!data || typeof data !== "object" || Array.isArray(data)) throw new Error(`Invalid preferences: ${path}`);
+	const record = data as Record<string, unknown>;
 	const strings = (value: unknown): string[] => {
 		if (value === undefined) return [];
 		if (!Array.isArray(value) || value.some(item => typeof item !== "string")) throw new Error(`Invalid preferences: ${path}`);
 		return [...new Set(value)] as string[];
 	};
-	if (data.thinking !== undefined && (!data.thinking || typeof data.thinking !== "object" || Array.isArray(data.thinking)
-		|| Object.values(data.thinking).some(level => typeof level !== "string"))) throw new Error(`Invalid preferences: ${path}`);
-	return { favorites: strings(data.favorites), order: strings(data.order), ...(data.thinking ? { thinking: data.thinking } : {}) };
+	const thinking = record.thinking;
+	if (thinking !== undefined && (!thinking || typeof thinking !== "object" || Array.isArray(thinking)
+		|| Object.values(thinking).some(level => typeof level !== "string"))) throw new Error(`Invalid preferences: ${path}`);
+	return {
+		favorites: strings(record.favorites),
+		order: strings(record.order),
+		...(thinking ? { thinking: thinking as Record<string, ModelThinkingLevel> } : {}),
+	};
 }
 
 function savePreferences(data: Preferences) {
@@ -218,7 +231,14 @@ export default function (pi: ExtensionAPI) {
 		open = true;
 		const refresh = new AbortController();
 		try {
-			let preferences = readPreferences();
+			let preferences: Preferences = { favorites: [], order: [] };
+			let initialError = "";
+			try {
+				preferences = readPreferences();
+			} catch (cause) {
+				initialError = `Preferences not loaded: ${cause instanceof Error ? cause.message : String(cause)}`;
+				ctx.ui.notify(`Model selector: ${initialError}`, "warning");
+			}
 			const registry = ctx.modelRegistry;
 			const getModels = () => ctx.scopedModels.length
 				? ctx.scopedModels.map(({ model }) => registry.find?.(model.provider, model.id) ?? model)
@@ -233,7 +253,7 @@ export default function (pi: ExtensionAPI) {
 				let index = 0;
 				let start = 0;
 				let rows = new Map<number, Item>();
-				let error = "";
+				let error = initialError;
 				let editingThinking = false;
 				let focused = false;
 				const isFavorite = (item: Item) => "model" in item && preferences.favorites.includes(item.key);

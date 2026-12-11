@@ -34,17 +34,17 @@ function choose(component, text) {
 }
 
 async function withSelector(runs, enter = ({ editor, send }) => { editor.setText('/model'); send('\r'); },
-  { favorites = ['alpha/a', 'beta/c'], modelRegistry = { getAvailable: () => models } } = {}) {
+  { favorites = ['alpha/a', 'beta/c'], preferencesText, modelRegistry = { getAvailable: () => models } } = {}) {
   if (!Array.isArray(runs)) runs = [runs];
   const dir = mkdtempSync(join(tmpdir(), 'pi-prime-model-selector-'));
   const original = process.env.PI_CODING_AGENT_DIR;
   process.env.PI_CODING_AGENT_DIR = dir;
   try {
-    writeFileSync(join(dir, 'pi-prime-models.json'), JSON.stringify({ favorites, order: [] }));
+    writeFileSync(join(dir, 'pi-prime-models.json'), preferencesText ?? JSON.stringify({ favorites, order: [] }));
     writeFileSync(join(dir, 'settings.json'), JSON.stringify(initialSettings));
     const loaded = await loadExtensions([path], process.cwd());
     assert.deepEqual(loaded.errors, []);
-    const selections = [], notices = [], thinkingLevels = [];
+    const selections = [], notices = [], noticeLevels = [], thinkingLevels = [];
     let activeModel = models[0], activeThinking = 'low';
     loaded.runtime.setModel = async model => {
       selections.push(model);
@@ -77,7 +77,7 @@ async function withSelector(runs, enter = ({ editor, send }) => { editor.setText
     let calls = 0;
     const ctx = { mode: 'tui', cwd: dir, scopedModels: [], get model() { return activeModel; }, get thinkingLevel() { return activeThinking; }, modelRegistry, ui: {
       ...nativeUI,
-      notify: message => notices.push(message),
+      notify: (message, level) => { notices.push(message); noticeLevels.push(level); },
       custom: async factory => {
         calls++;
         let component, closed = false;
@@ -118,7 +118,7 @@ async function withSelector(runs, enter = ({ editor, send }) => { editor.setText
     await shutdown({}, ctx);
     assert.equal(nativeUI.getEditorComponent(), undefined);
     assert.equal(interactive.editor, editor);
-    return { selections, notices, thinkingLevels, settingsText: readFileSync(join(dir, 'settings.json'), 'utf8') };
+    return { selections, notices, noticeLevels, thinkingLevels, settingsText: readFileSync(join(dir, 'settings.json'), 'utf8') };
   } finally {
     if (original === undefined) delete process.env.PI_CODING_AGENT_DIR; else process.env.PI_CODING_AGENT_DIR = original;
     rmSync(dir, { recursive: true, force: true });
@@ -384,6 +384,30 @@ test('invalid preferences are not overwritten by a favorite operation', async ()
   assert.deepEqual(result.selections, []);
 });
 
+test('corrupted or non-object preferences on open warn, degrade read-only without overwriting, and still allow selecting models', async () => {
+  for (const broken of ['{broken', 'null', '[]', '{"favorites": 123}']) {
+    const result = await withSelector(({ component: c, dir }) => {
+      const initial = c.render(100).join('\n');
+      assert.match(initial, /Providers/);
+      assert.match(initial, /Preferences not loaded:/);
+      // Drill into alpha, attempt favorite (Ctrl+D) and reorder (Alt+Down): must fail closed and preserve file bytes.
+      choose(c, '→ alpha');
+      c.handleInput('\x04');
+      assert.match(c.render(100).join('\n'), /Could not save:/);
+      assert.equal(readFileSync(join(dir, 'pi-prime-models.json'), 'utf8'), broken);
+      c.handleInput('\x1b[1;3B'); // Alt+Down
+      assert.equal(readFileSync(join(dir, 'pi-prime-models.json'), 'utf8'), broken);
+      // Selecting a model still works cleanly.
+      choose(c, 'b [alpha]');
+      assert.equal(readFileSync(join(dir, 'pi-prime-models.json'), 'utf8'), broken);
+    }, undefined, { preferencesText: broken });
+    assert.equal(result.notices.length, 1, JSON.stringify(result.notices));
+    assert.match(result.notices[0], /Model selector: Preferences not loaded:.*pi-prime-models\.json/);
+    assert.equal(result.noticeLevels[0], 'warning');
+    assert.deepEqual(result.selections, [models[1]]);
+  }
+});
+
 function installOnSubmitAccessor(editor, { configurable = true } = {}) {
   let innerSubmit = editor.onSubmit;
   let setterCalls = 0;
@@ -452,7 +476,7 @@ async function runEditorInteropTest(setup) {
       modelRegistry: { getAvailable: () => models },
       ui: {
         ...nativeUI,
-        notify: message => notices.push(message),
+        notify: (message, level) => { notices.push(message); noticeLevels.push(level); },
         custom: async factory => {
           let component;
           let closed = false;
