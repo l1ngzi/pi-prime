@@ -45,13 +45,7 @@ impl std::error::Error for UsnCatchupOverflow {}
 
 pub(super) fn mft_query_pool() -> &'static rayon::ThreadPool {
     static POOL: OnceLock<rayon::ThreadPool> = OnceLock::new();
-    POOL.get_or_init(|| {
-        rayon::ThreadPoolBuilder::new()
-            .num_threads(std::thread::available_parallelism().map_or(4, |n| n.get().clamp(2, 8)))
-            .thread_name(|i| format!("pi-mft-{i}"))
-            .build()
-            .expect("create MFT query thread pool")
-    })
+    POOL.get_or_init(|| super::pool("mft-query").expect("MFT query pool"))
 }
 
 #[derive(Debug)]

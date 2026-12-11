@@ -36,7 +36,7 @@ pub fn service_status() -> Value {
     return win_service::status();
     #[cfg(not(windows))]
     json!({"supported":false,"installed":false,"running":false,"reachable":false,
-        "service_state":"absent","pipe_error":null,"managed":true,
+        "service_state":"absent","pipe_error":null,"supports_ensure":false,"managed":true,
         "version":null,"binary_version":env!("CARGO_PKG_VERSION"),"elevated":false,"pipe":PIPE_NAME})
 }
 

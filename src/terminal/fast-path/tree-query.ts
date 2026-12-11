@@ -596,7 +596,7 @@ export async function tree(
     if (!aggregate.field || stats.count)
       rows.push(measure(counted ? matched : stats.count, counted ? undefined : stats, aggregate));
   } else if (counted) {
-    rows.push(scalar(plan.stages.some((s) => s.op === "wc") ? await wcValue(matched, plan.cwd) : matched));
+    rows.push(scalar(plan.stages.some((s) => s.op === "wc") ? await wcValue(matched, plan.cwd, ctx.wcWidthCache) : matched));
     consumedMember =
       (plan.member === "count" || plan.member === "array_count") && !plan.stages.some((s) => s.op === "wc");
   } else if (grouped) {

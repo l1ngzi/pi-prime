@@ -488,7 +488,7 @@ pub(super) fn handle(
         match op {
             Operation::Ping => send(
                 &mut writer,
-                &json!({"id":id,"ok":true,"protocol_version":1,"version":VERSION,"strict_acl":service_strict_acl}),
+                &json!({"id":id,"ok":true,"protocol_version":2,"version":VERSION,"strict_acl":service_strict_acl}),
             )?,
             Operation::Stats => {
                 let result = client.caller_auth().map(|_auth| {

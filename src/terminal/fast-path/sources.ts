@@ -206,7 +206,7 @@ export async function grepRows(
     stages.shift();
     rows.push(
       countStage.op === "wc"
-        ? scalar(await wcValue(matches, plan.cwd))
+        ? scalar(await wcValue(matches, plan.cwd, ctx.wcWidthCache))
         : measure(matches, undefined, countStage),
     );
   }
@@ -256,11 +256,19 @@ export function textSort(lines: string[], s: Extract<Stage, { op: "sort" }>) {
   );
   return (s.unique ? [...new Set(lines)] : lines).map(scalar);
 }
-let wcWidth: Promise<number> | undefined;
-export async function wcValue(n: number, cwd: string): Promise<string> {
+const defaultWcWidthCache: { promise?: Promise<number> } = {};
+export async function wcValue(n: number, cwd: string, cache: { promise?: Promise<number> } = defaultWcWidthCache): Promise<string> {
   if (process.platform !== "darwin") return String(n);
-  wcWidth ??= filterProcess("wc", ["-l"], cwd, "").then((b) => b.toString().trimEnd().length);
-  return String(n).padStart(await wcWidth);
+  if (!cache.promise) {
+    const pending = filterProcess("wc", ["-l"], cwd, "")
+      .then((b) => b.toString().trimEnd().length)
+      .catch((error) => {
+        if (cache.promise === pending) cache.promise = undefined;
+        throw error;
+      });
+    cache.promise = pending;
+  }
+  return String(n).padStart(await cache.promise);
 }
 
 export function measureRows(rows: Row[], s: Extract<Stage, { op: "measure" }>): Row[] | undefined {

@@ -52,6 +52,7 @@ export interface ServiceStatus {
   reachable: boolean;
   service_state?: ServiceState;
   pipe_error?: PipeErrorKind | null;
+  supports_ensure?: boolean;
   managed?: boolean;
   strict_acl?: boolean | null;
   configured_strict_acl?: boolean | null;
@@ -507,6 +508,7 @@ export async function ensureMftService(
   if (!config.mftService) return "disabled";
 
   const probe = deps.probe ?? (() => probeServiceStatus());
+  const usingDefaultInstaller = !deps.install;
   const install = deps.install ?? (() => ensureMftServiceBinary());
   let status: ServiceStatus;
   try {
@@ -525,6 +527,16 @@ export async function ensureMftService(
   if (isServiceActive(status)) return "active";
 
   const disableHint = `To disable automatic installation on startup, set {"mftService": false} in ${path}.`;
+
+  // If PI_PRIME_TERMINAL_BIN points at an older helper binary without `--ensure-service`,
+  // warn clearly instead of failing with an obscure bridge CLI error.
+  if (usingDefaultInstaller && status.supports_ensure !== true) {
+    notify(
+      `Installed native helper (v${status.binary_version}) does not support automatic Windows $MFT service setup. Update pi-prime or run /terminal fs install. ${disableHint}`,
+      "warning",
+    );
+    return "unsupported";
+  }
 
   // If SCM access was denied, the service is transitioning, or SCM shows an admin-disabled,
   // other-account, or custom-configured service, never pop UAC or overwrite it automatically.

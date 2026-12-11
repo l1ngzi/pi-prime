@@ -150,7 +150,7 @@ export async function outputRows(
       }
     }
     if (s.op === "wc") {
-      rows = [scalar(await wcValue(rows.length, plan.cwd))];
+      rows = [scalar(await wcValue(rows.length, plan.cwd, ctx.wcWidthCache))];
       continue;
     }
     if (s.op === "sort" && s.external) {

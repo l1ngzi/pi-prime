@@ -15,6 +15,7 @@ export interface Context {
   outputDirectory: string;
   allocLogId: () => number;
   retainLog: (path: string) => void;
+  wcWidthCache?: { promise?: Promise<number> };
 }
 export const windows = process.platform === "win32";
 export const eol = windows ? "\r\n" : "\n";

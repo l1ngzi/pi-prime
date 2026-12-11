@@ -57,6 +57,10 @@ fn pipe_round_trip_concurrency_read_only_protocol_and_shutdown() {
             cancel: None,
         };
         assert_eq!(client.ping(end).unwrap(), VERSION);
+        let raw_ping = client
+            .request::<Value>(json!({"op":"ping"}), budget)
+            .unwrap();
+        assert_eq!(raw_ping.protocol_version, Some(2));
         let du = client
             .request::<Du>(
                 json!({"op":"shell_du_v2","path":r"Q:\Lab","max_depth":0,"strict_acl":false,"warm_only":true}),

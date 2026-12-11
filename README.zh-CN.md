@@ -104,7 +104,7 @@ pi install npm:pi-prime
 
 ## 安装与配置
 
-- **环境要求**：`@earendil-works/pi-coding-agent` `1.9.0` · Node.js `>=22.19.0` · Windows 需 PowerShell 7（`pwsh`），Linux/macOS 需 `bash` *（Rust/Cargo 可选，6 平台预编译产物自带 `SHA256SUMS.txt` 校验）*。
+- **环境要求**：`@earendil-works/pi-coding-agent` `>=1.9.1`（`^1.9.1`） · Node.js `>=22.19.0` · Windows 需 PowerShell 7（`pwsh`），Linux/macOS 需 `bash` *（Rust/Cargo 可选，6 平台预编译产物自带 `SHA256SUMS.txt` 校验）*。
 - **不改配置临时试用**：`pi -e npm:pi-prime` · **固定版本标签**：`pi install git:github.com/l1ngzi/pi-prime@v0.1.22`。
 - **消除内置扩展替换提示**：在 `pi config` 的 **Built-in** 中关闭 `codemode` 和 `tool-search`（或在 `~/.pi/agent/settings.json` 的 `extensions` 中加入 `"-builtin:codemode", "-builtin:tool-search"`）。
 

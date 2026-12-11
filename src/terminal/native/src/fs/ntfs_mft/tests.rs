@@ -1487,3 +1487,12 @@ fn powershell_mft_filter_before_sort_and_early_stop_exact_order() {
     let base_paths: Vec<&str> = base.entries.iter().map(|e| e.rel_path.as_str()).collect();
     assert_eq!(base_paths, ["dir.v1", "a.b.txt"]);
 }
+
+#[test]
+fn mft_query_pool_matches_fs_pool_sizing() {
+    let expected = super::super::pool("mft-query-verify").unwrap();
+    assert_eq!(
+        super::mft_query_pool().current_num_threads(),
+        expected.current_num_threads()
+    );
+}

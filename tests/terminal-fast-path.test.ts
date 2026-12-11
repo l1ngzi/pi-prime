@@ -774,6 +774,7 @@ test("ensureMftService auto-installs or updates by default, handles UAC cancel, 
     reachable: false,
     service_state: "absent",
     pipe_error: null,
+    supports_ensure: true,
     version: null,
     binary_version: "0.1.9",
     elevated: false,
@@ -1158,6 +1159,24 @@ test("ensureMftService auto-installs or updates by default, handles UAC cancel, 
     );
     assert.deepEqual(notices, []);
   }
+
+  // Older native helper binary lacking `--ensure-service` (supports_ensure !== true) warns clearly without spawning it.
+  {
+    const { ctx, notices } = makeCtx(true, "tui");
+    assert.equal(
+      await ensureMftService(ctx, {
+        platform: "win32",
+        env: {},
+        isTty: true,
+        configPath: () => cfgPath,
+        probe: async () => status({ binary_version: "0.1.8", supports_ensure: false }),
+      }),
+      "unsupported",
+    );
+    assert.equal(notices.length, 1);
+    assert.equal(notices[0]?.level, "warning");
+    assert.match(notices[0]!.message, /does not support automatic Windows \$MFT service setup/i);
+  }
 });
 
 test("betterTerminal guards RPC/multi-session quit, buffers reload notices, and serializes manual fs commands", async (t) => {
@@ -1219,6 +1238,7 @@ test("betterTerminal guards RPC/multi-session quit, buffers reload notices, and 
       reachable: installed,
       service_state: installed ? "running" : "absent",
       pipe_error: null,
+      supports_ensure: true,
       version: installed ? "0.1.9" : null,
       binary_version: "0.1.9",
       elevated: false,
@@ -2314,6 +2334,7 @@ test("ensureMftService restarts same-version service when configured_strict_acl 
     running: true,
     reachable: true,
     service_state: "running",
+    supports_ensure: true,
     managed: true,
     strict_acl: false,
     configured_strict_acl: true,

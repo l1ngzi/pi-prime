@@ -492,7 +492,7 @@ pub(in crate::fs) fn status() -> Value {
     };
     let strict_acl = live_strict_acl.or(configured_strict_acl);
     json!({"supported":true,"installed":installed,"running":running.is_some(),"reachable":version.is_some(),
-        "service_state":service_state,"pipe_error":pipe_error,"managed":managed,
+        "service_state":service_state,"pipe_error":pipe_error,"supports_ensure":true,"managed":managed,
         "strict_acl":strict_acl,"configured_strict_acl":configured_strict_acl,"live_strict_acl":live_strict_acl,
         "version":version,"binary_version":VERSION,"elevated":elevated(),"pipe":PIPE_NAME})
 }

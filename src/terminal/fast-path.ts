@@ -16,6 +16,7 @@ import { tree } from "./fast-path/tree-query.ts";
 export { planFastPath } from "./shell-plan.ts";
 
 const missMessages = new Map<string, string>();
+const wcWidthCache: { promise?: Promise<number> } = {};
 
 function noMatchMessage(style: "where" | "dir", cwd: string, signal?: AbortSignal): Promise<string> {
   const cached = missMessages.get(style);
@@ -42,8 +43,9 @@ function noMatchMessage(style: "where" | "dir", cwd: string, signal?: AbortSigna
 export async function tryExecuteFastPath(
   cmd: string,
   cwd: string,
-  ctx: Context,
+  inputCtx: Context,
 ): Promise<TerminalOutput | null> {
+  const ctx: Context = inputCtx.wcWidthCache ? inputCtx : { ...inputCtx, wcWidthCache };
   ctx.signal?.throwIfAborted();
   const plan = planFastPath(cmd, cwd);
   if (!plan) return null;

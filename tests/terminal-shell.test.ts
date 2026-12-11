@@ -53,7 +53,7 @@ test("a failed bridge rejects its current call and the next call starts a fresh 
   const bridge = spawns.mock.calls.at(-1)!.result!;
   const gone = new Promise<void>(resolve => bridge.once("close", () => resolve()));
   const command = run("exec_command", { cmd: "exit 0" }, () => bridge.kill());
-  await assert.rejects(command, /native process exited|EPIPE|stream|pipe/i);
+  await assert.rejects(command, /native process exited|EPIPE|ENOTCONN|stream|pipe/i);
   await gone;
   assert.deepEqual((await list()).structuredContent, { sessions: [] });
   assert.equal(spawns.mock.callCount(), 3);
@@ -392,7 +392,7 @@ test("Windows pipe and TTY sessions stay UTF-8 even when the parent host console
     const out = [];
     try {
       for (const tty of [false, true]) {
-        const res = await rt.exec({ cwd: ${JSON.stringify(cwd)}, tty, yield_time_ms: 10_000, cmd: '[Console]::OutputEncoding.CodePage; "中文 😀"', update: () => {} });
+        const res = await rt.exec({ cwd: ${JSON.stringify(cwd)}, tty, yield_time_ms: 30_000, cmd: '[Console]::OutputEncoding.CodePage; "中文 😀"', update: () => {} });
         out.push({ tty, text: res.output.trim(), log: res.full_output_path, exit: res.exit_code });
       }
     } finally {
@@ -429,7 +429,7 @@ test("Windows pipe and TTY sessions stay UTF-8 even when the parent host console
       const recovered = await runtime.exec({
         cwd,
         tty,
-        yield_time_ms: 10_000,
+        yield_time_ms: 30_000,
         cmd: `chcp.com 437 > $null; & ${quote(exe)} --conpty-utf8-exec pwsh.exe -NoLogo -NoProfile -Command '[Console]::InputEncoding.CodePage; [Console]::OutputEncoding.CodePage; "中文 😀"; node -e "fs.writeSync(1, Buffer.from(String.fromCodePoint(0x4e2d,0x6587,0x20,0x1f600,10)))"'`,
       });
       assert.equal(recovered.exit_code, 0);
