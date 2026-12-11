@@ -441,8 +441,7 @@ impl NtfsVolumeManager {
         };
         drop(evicted);
     }
-    #[cfg(test)]
-    pub(super) fn stats(&self) -> serde_json::Value {
+    pub fn stats(&self) -> serde_json::Value {
         let (mut volumes, mut nodes) = (0, 0);
         for (_, _, slot) in self.volumes.lock().unwrap().iter() {
             let count = slot.nodes.load(Ordering::Relaxed);
@@ -451,6 +450,7 @@ impl NtfsVolumeManager {
                 nodes += count;
             }
         }
+        #[cfg(test)]
         if let Some(g) = &self.fixture {
             volumes += 1;
             nodes += g.count;

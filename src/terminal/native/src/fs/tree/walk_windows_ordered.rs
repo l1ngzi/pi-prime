@@ -349,6 +349,10 @@ impl WinWalkStrategy for OrderedStrategy {
             }
         }
 
+        if pool.stop.load(Relaxed) {
+            return false;
+        }
+
         match scratch.dir_subdirs.len() {
             0 => {
                 drop(handle);

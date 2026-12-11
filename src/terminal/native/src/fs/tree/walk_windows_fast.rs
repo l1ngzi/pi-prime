@@ -6,7 +6,10 @@ use std::os::windows::ffi::OsStringExt;
 use std::path::{Path, PathBuf};
 use std::sync::{
     Arc,
-    atomic::{AtomicBool, Ordering::Relaxed},
+    atomic::{
+        AtomicBool,
+        Ordering::{Acquire, Relaxed},
+    },
 };
 
 use super::accumulator::*;
@@ -14,7 +17,7 @@ use super::query::Query;
 use super::types::*;
 use super::win_pool::{WinStepCtx, WinWalkPool, WinWalkStrategy};
 
-enum FastTask {
+pub(super) enum FastTask {
     Open {
         handle: platform::DirHandle,
         rel: PathBuf,
@@ -34,14 +37,26 @@ enum FastScanStop {
     Failed(anyhow::Error),
 }
 
-struct FastScratch {
+pub(super) struct FastScratch {
     acc: Accumulator,
     scratch_rel: PathBuf,
     subdirs: Vec<Vec<u16>>,
 }
 
-struct FastStrategy {
-    needs_rel: bool,
+#[cfg(test)]
+pub(super) enum FastHookPhase<'a> {
+    BeforeOpen(&'a FastTask),
+    AfterScan(&'a [Vec<u16>]),
+}
+
+#[cfg(test)]
+pub(super) type FastStepHook =
+    Arc<dyn Fn(FastHookPhase<'_>, &WinWalkPool<FastStrategy>) + Send + Sync>;
+
+pub(super) struct FastStrategy {
+    pub(super) needs_rel: bool,
+    #[cfg(test)]
+    pub(super) step_hook: Option<FastStepHook>,
 }
 
 fn child_rel_path(needs_rel: bool, parent_rel: &Path, name_utf16: &[u16]) -> PathBuf {
@@ -71,7 +86,7 @@ fn scan_fast_dir(
     platform::scan_dir_handle_streaming(handle, false, |raw| {
         entries_seen += 1;
         if entries_seen & 1023 == 0 {
-            if peer_stop.is_some_and(|s| s.load(Relaxed)) {
+            if peer_stop.is_some_and(|s| s.load(Acquire)) {
                 return ControlFlow::Break(FastScanStop::PeerStopped);
             }
             if cancel.is_some_and(|c| c.load(Relaxed)) {
@@ -137,6 +152,16 @@ impl WinWalkStrategy for FastStrategy {
             cancel,
             rayon_pool,
         } = ctx;
+        #[cfg(test)]
+        if let Some(hook) = &self.step_hook {
+            hook(FastHookPhase::BeforeOpen(&task), pool);
+        }
+        if pool.stop.load(Acquire) {
+            if pool.query.unordered_early_stop_reached() {
+                pool.query.mark_early_stopped();
+            }
+            return false;
+        }
         let ignore_errors = pool.query.opts.ignore_errors;
         let (handle, rel, depth) = match task {
             FastTask::Open { handle, rel, depth } => (handle, rel, depth),
@@ -146,9 +171,6 @@ impl WinWalkStrategy for FastStrategy {
                 rel,
                 depth,
             } => {
-                if pool.stop.load(Relaxed) {
-                    return false;
-                }
                 let res = platform::open_dir_child(&parent, &name_utf16);
                 drop(parent);
                 match res {
@@ -176,7 +198,12 @@ impl WinWalkStrategy for FastStrategy {
             cancel,
         ) {
             Ok(ControlFlow::Continue(())) => {}
-            Ok(ControlFlow::Break(FastScanStop::PeerStopped)) => return false,
+            Ok(ControlFlow::Break(FastScanStop::PeerStopped)) => {
+                if pool.query.unordered_early_stop_reached() {
+                    pool.query.mark_early_stopped();
+                }
+                return false;
+            }
             Ok(ControlFlow::Break(FastScanStop::EarlyStop)) => {
                 pool.finish_early(true);
                 return false;
@@ -197,6 +224,16 @@ impl WinWalkStrategy for FastStrategy {
 
         if pool.query.unordered_early_stop_reached() {
             pool.finish_early(!scratch.subdirs.is_empty() || !local.is_empty());
+            return false;
+        }
+        #[cfg(test)]
+        if let Some(hook) = &self.step_hook {
+            hook(FastHookPhase::AfterScan(&scratch.subdirs), pool);
+        }
+        if pool.stop.load(Acquire) {
+            if !scratch.subdirs.is_empty() && pool.query.unordered_early_stop_reached() {
+                pool.query.mark_early_stopped();
+            }
             return false;
         }
 
@@ -268,7 +305,11 @@ impl Query {
             rel: PathBuf::new(),
             depth: 0,
         }];
-        let strategy = FastStrategy { needs_rel };
+        let strategy = FastStrategy {
+            needs_rel,
+            #[cfg(test)]
+            step_hook: None,
+        };
         let mut inline_scratch = strategy.new_scratch(&self);
         let mut service_probed = false;
 

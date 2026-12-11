@@ -9,6 +9,7 @@ use std::sync::{
         Ordering::{AcqRel, Acquire, Relaxed, Release},
     },
 };
+use std::time::Duration;
 
 use super::query::Query;
 use super::types::*;
@@ -28,7 +29,7 @@ pub(super) trait WinWalkStrategy: Sized + Send + Sync + 'static {
 
     fn new_scratch(&self, query: &Query) -> Self::Scratch;
 
-    fn before_step(&self, _pool: &WinWalkPool<Self>, _has_pending: bool) -> bool {
+    fn before_step(&self, _pool: &WinWalkPool<Self>, _has_local_pending: bool) -> bool {
         true
     }
 
@@ -37,50 +38,80 @@ pub(super) trait WinWalkStrategy: Sized + Send + Sync + 'static {
     fn finish_scratch(&self, query: &Query, scratch: Self::Scratch) -> Result<()>;
 }
 
+struct PoolState {
+    done: bool,
+    closed: bool,
+    cancelled: bool,
+    active_workers: usize,
+    spawned_helpers: usize,
+    err: Option<anyhow::Error>,
+}
+
+struct HelperTicket<S: WinWalkStrategy> {
+    pool: Weak<WinWalkPool<S>>,
+    armed: bool,
+}
+
+impl<S: WinWalkStrategy> Drop for HelperTicket<S> {
+    fn drop(&mut self) {
+        if self.armed
+            && let Some(pool) = self.pool.upgrade()
+        {
+            let mut st = pool.state.lock().unwrap();
+            st.spawned_helpers -= 1;
+            pool.spawned_hint.store(st.spawned_helpers, Release);
+            pool.state_cv.notify_all();
+        }
+    }
+}
+
 pub(super) struct WinWalkPool<S: WinWalkStrategy> {
     pub(super) query: Query,
     pub(super) strategy: S,
     global: Mutex<VecDeque<S::Task>>,
     global_len: AtomicUsize,
     remaining_dirs: AtomicUsize,
-    active_workers: AtomicUsize,
+    spawned_hint: AtomicUsize,
     max_workers: usize,
     pub(super) stop: AtomicBool,
-    cancelled: AtomicBool,
-    err: Mutex<Option<anyhow::Error>>,
-    done_lock: Mutex<bool>,
-    done_cv: Condvar,
+    state: Mutex<PoolState>,
+    state_cv: Condvar,
 }
 
 impl<S: WinWalkStrategy> WinWalkPool<S> {
     fn mark_done(&self) {
-        let mut g = self.done_lock.lock().unwrap();
-        *g = true;
-        self.done_cv.notify_all();
+        let mut st = self.state.lock().unwrap();
+        st.done = true;
+        self.state_cv.notify_all();
     }
 
     pub(super) fn fail(&self, err: anyhow::Error) {
-        let mut slot = self.err.lock().unwrap();
-        if slot.is_none() {
-            *slot = Some(err);
+        let mut st = self.state.lock().unwrap();
+        if st.err.is_none() {
+            st.err = Some(err);
         }
-        drop(slot);
+        st.done = true;
         self.stop.store(true, Release);
-        self.mark_done();
+        self.state_cv.notify_all();
     }
 
     pub(super) fn cancel_walk(&self) {
-        self.cancelled.store(true, Release);
+        let mut st = self.state.lock().unwrap();
+        st.cancelled = true;
+        st.done = true;
         self.stop.store(true, Release);
-        self.mark_done();
+        self.state_cv.notify_all();
     }
 
-    pub(super) fn finish_early(&self, skipped: bool) {
-        if skipped {
+    pub(super) fn finish_early(&self, local_has_more: bool) {
+        let has_global = !self.global.lock().unwrap().is_empty();
+        if local_has_more || has_global {
             self.query.mark_early_stopped();
         }
+        let mut st = self.state.lock().unwrap();
+        st.done = true;
         self.stop.store(true, Release);
-        self.mark_done();
+        self.state_cv.notify_all();
     }
 
     pub(super) fn finish_zero_children(&self) {
@@ -90,34 +121,55 @@ impl<S: WinWalkStrategy> WinWalkPool<S> {
     }
 
     pub(super) fn add_children(&self, extra: usize) {
-        self.remaining_dirs.fetch_add(extra, Relaxed);
+        self.remaining_dirs.fetch_add(extra, AcqRel);
+    }
+
+    fn clear_global(&self) {
+        let drained = {
+            let mut g = self.global.lock().unwrap();
+            self.global_len.store(0, Release);
+            std::mem::take(&mut *g)
+        };
+        drop(drained);
     }
 
     fn try_spawn_workers(self: &Arc<Self>, rayon_pool: Option<&rayon::ThreadPool>) {
-        let Some(rp) = rayon_pool else { return };
-        loop {
-            if self.stop.load(Relaxed) {
+        if self.stop.load(Relaxed)
+            || self.global_len.load(Acquire) == 0
+            || self.spawned_hint.load(Acquire) >= self.max_workers
+        {
+            return;
+        }
+        let tickets: Vec<HelperTicket<S>> = {
+            let mut st = self.state.lock().unwrap();
+            if st.closed || st.done || self.stop.load(Acquire) {
                 return;
             }
-            let queued = self.global_len.load(Relaxed);
-            if queued == 0 {
+            let queued = self.global_len.load(Acquire);
+            let avail = self.max_workers.saturating_sub(st.spawned_helpers);
+            let to_spawn = avail.min(queued);
+            if to_spawn == 0 {
                 return;
             }
-            let cur = self.active_workers.load(Relaxed);
-            if cur >= self.max_workers {
-                return;
-            }
-            if self
-                .active_workers
-                .compare_exchange_weak(cur, cur + 1, AcqRel, Relaxed)
-                .is_ok()
-            {
-                let weak: Weak<Self> = Arc::downgrade(self);
-                rp.spawn(move || {
-                    if let Some(pool) = weak.upgrade() {
-                        pool.run_worker(None, None);
-                    }
-                });
+            st.spawned_helpers += to_spawn;
+            self.spawned_hint.store(st.spawned_helpers, Release);
+            (0..to_spawn)
+                .map(|_| HelperTicket {
+                    pool: Arc::downgrade(self),
+                    armed: true,
+                })
+                .collect()
+        };
+        for mut ticket in tickets {
+            let job = move || {
+                if let Some(pool) = ticket.pool.upgrade() {
+                    pool.run_helper(&mut ticket);
+                }
+            };
+            if let Some(rp) = rayon_pool {
+                rp.spawn(job);
+            } else {
+                rayon::spawn(job);
             }
         }
     }
@@ -127,28 +179,34 @@ impl<S: WinWalkStrategy> WinWalkPool<S> {
         local: &mut Vec<S::Task>,
         rayon_pool: Option<&rayon::ThreadPool>,
     ) {
+        if self.stop.load(Acquire) {
+            return;
+        }
         if local.len() >= 2 && self.global_len.load(Relaxed) < self.max_workers * 4 {
             let split_at = local.len() / 2;
-            let donated_count = local.len() - split_at;
+            let mut donated_count = 0;
             {
                 let mut g = self.global.lock().unwrap();
-                for t in local.drain(split_at..) {
-                    g.push_back(t);
+                if !self.stop.load(Acquire) {
+                    donated_count = local.len() - split_at;
+                    for t in local.drain(split_at..) {
+                        g.push_back(t);
+                    }
+                    self.global_len.store(g.len(), Release);
                 }
-                self.global_len.store(g.len(), Release);
             }
             if donated_count > 0 {
                 self.try_spawn_workers(rayon_pool);
             }
         } else if self.global_len.load(Relaxed) > 0
-            && self.active_workers.load(Relaxed) < self.max_workers
+            && self.spawned_hint.load(Acquire) < self.max_workers
         {
             self.try_spawn_workers(rayon_pool);
         }
     }
 
     fn steal_batch(&self, local: &mut Vec<S::Task>) -> Option<S::Task> {
-        if self.global_len.load(Acquire) == 0 {
+        if self.stop.load(Acquire) {
             return None;
         }
         let mut g = self.global.lock().unwrap();
@@ -165,35 +223,64 @@ impl<S: WinWalkStrategy> WinWalkPool<S> {
         Some(first)
     }
 
-    fn run_worker(
+    fn run_helper(self: &Arc<Self>, ticket: &mut HelperTicket<S>) {
+        ticket.armed = false;
+        {
+            let mut st = self.state.lock().unwrap();
+            if st.closed || st.done || self.stop.load(Acquire) {
+                st.spawned_helpers -= 1;
+                self.spawned_hint.store(st.spawned_helpers, Release);
+                return;
+            }
+            st.active_workers += 1;
+        }
+        self.run_worker_body(None, None, true);
+    }
+
+    fn run_worker_body(
         self: &Arc<Self>,
         cancel: Option<&AtomicBool>,
         rayon_pool: Option<&rayon::ThreadPool>,
+        is_helper: bool,
     ) {
-        struct WorkerGuard<'a, S: WinWalkStrategy>(&'a WinWalkPool<S>);
+        struct WorkerGuard<'a, S: WinWalkStrategy> {
+            pool: &'a WinWalkPool<S>,
+            is_helper: bool,
+        }
         impl<S: WinWalkStrategy> Drop for WorkerGuard<'_, S> {
             fn drop(&mut self) {
-                self.0.active_workers.fetch_sub(1, AcqRel);
+                let mut st = self.pool.state.lock().unwrap();
+                st.active_workers -= 1;
+                if self.is_helper {
+                    st.spawned_helpers -= 1;
+                    self.pool.spawned_hint.store(st.spawned_helpers, Release);
+                }
+                if st.active_workers == 0 {
+                    self.pool.state_cv.notify_all();
+                }
             }
         }
-        let _guard = WorkerGuard(self.as_ref());
+        let _guard = WorkerGuard {
+            pool: self.as_ref(),
+            is_helper,
+        };
 
         let mut scratch = self.strategy.new_scratch(&self.query);
         let mut local: Vec<S::Task> = Vec::with_capacity(64);
         let mut current: Option<S::Task> = None;
 
         loop {
-            if self.stop.load(Relaxed) {
+            if self.stop.load(Acquire) {
                 break;
             }
             if cancel.is_some_and(|c| c.load(Relaxed)) {
                 self.cancel_walk();
                 break;
             }
-            if !self.strategy.before_step(
-                self,
-                current.is_some() || !local.is_empty() || self.global_len.load(Relaxed) > 0,
-            ) {
+            if !self
+                .strategy
+                .before_step(self, current.is_some() || !local.is_empty())
+            {
                 break;
             }
             let task = match current
@@ -217,6 +304,12 @@ impl<S: WinWalkStrategy> WinWalkPool<S> {
                 break;
             }
         }
+
+        if (current.is_some() || !local.is_empty()) && self.query.unordered_early_stop_reached() {
+            self.query.mark_early_stopped();
+        }
+        drop(current);
+        drop(local);
 
         if let Err(e) = self.strategy.finish_scratch(&self.query, scratch) {
             self.fail(e);
@@ -244,68 +337,68 @@ impl<S: WinWalkStrategy> WinWalkPool<S> {
             global: Mutex::new(deque),
             global_len: AtomicUsize::new(initial_dirs),
             remaining_dirs: AtomicUsize::new(initial_dirs),
-            active_workers: AtomicUsize::new(1),
+            spawned_hint: AtomicUsize::new(0),
             max_workers,
             stop: AtomicBool::new(false),
-            cancelled: AtomicBool::new(false),
-            err: Mutex::new(None),
-            done_lock: Mutex::new(initial_dirs == 0),
-            done_cv: Condvar::new(),
+            state: Mutex::new(PoolState {
+                done: initial_dirs == 0,
+                closed: false,
+                cancelled: false,
+                active_workers: 1,
+                spawned_helpers: 0,
+                err: None,
+            }),
+            state_cv: Condvar::new(),
         });
 
         walk_pool.try_spawn_workers(Some(pool));
-        walk_pool.run_worker(Some(cancel), Some(pool));
+        walk_pool.run_worker_body(Some(cancel), Some(pool), false);
 
-        {
-            let mut done = walk_pool.done_lock.lock().unwrap();
-            while !*done {
+        let (was_cancelled, err) = {
+            let mut st = walk_pool.state.lock().unwrap();
+            while !st.done {
                 if cancel.load(Relaxed) {
-                    walk_pool.cancel_walk();
+                    st.cancelled = true;
+                    st.done = true;
+                    walk_pool.stop.store(true, Release);
                     break;
                 }
                 let (next, _) = walk_pool
-                    .done_cv
-                    .wait_timeout(done, std::time::Duration::from_millis(5))
+                    .state_cv
+                    .wait_timeout(st, Duration::from_millis(5))
                     .unwrap();
-                done = next;
+                st = next;
             }
-        }
+            st.closed = true;
+            walk_pool.stop.store(true, Release);
+            drop(st);
 
-        // Reclaim the global queue immediately so stopped/cancelled walks release DirHandles promptly.
-        walk_pool.global.lock().unwrap().clear();
-        walk_pool.global_len.store(0, Release);
+            // Reclaim queued DirHandles immediately while waiting for in-flight workers to unwind.
+            walk_pool.clear_global();
 
-        if walk_pool.cancelled.load(Acquire) {
+            let mut st = walk_pool.state.lock().unwrap();
+            while st.active_workers > 0 {
+                st = walk_pool.state_cv.wait(st).unwrap();
+            }
+            (st.cancelled, st.err.take())
+        };
+
+        walk_pool.clear_global();
+
+        if was_cancelled || cancel.load(Relaxed) {
+            drop(walk_pool);
             check_cancel(cancel)?;
             anyhow::bail!("Operation aborted");
         }
-        if let Some(err) = walk_pool.err.lock().unwrap().take() {
-            return Err(err);
-        }
-        check_cancel(cancel)?;
-
-        // Wait briefly for in-flight workers on the current directory page to merge their
-        // thread-local accumulators before extracting `Query` without cloning.
-        while walk_pool.active_workers.load(Acquire) > 0 {
-            std::thread::yield_now();
-        }
-        if let Some(err) = walk_pool.err.lock().unwrap().take() {
+        if let Some(err) = err {
+            drop(walk_pool);
             return Err(err);
         }
 
-        let inner = match Arc::try_unwrap(walk_pool) {
-            Ok(p) => p,
-            Err(arc) => {
-                while Arc::strong_count(&arc) > 1 {
-                    std::thread::yield_now();
-                }
-                Arc::try_unwrap(arc)
-                    .ok()
-                    .expect("all workers exited; sole Arc owner")
-            }
-        };
-        inner
+        let res = walk_pool
             .query
-            .finish_with_cancel(platform::DIRECTORY_BACKEND, cancel)
+            .finish_locked(platform::DIRECTORY_BACKEND, cancel);
+        drop(walk_pool);
+        res
     }
 }

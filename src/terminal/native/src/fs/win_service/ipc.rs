@@ -36,6 +36,7 @@ pub(super) struct Request {
 #[serde(tag = "op", rename_all = "snake_case")]
 pub(super) enum Operation {
     Ping,
+    Stats,
     #[serde(rename = "shell_du_v2")]
     DuV2 {
         path: PathBuf,
@@ -410,10 +411,10 @@ impl Connection {
 }
 pub(super) struct Connection {
     #[cfg(test)]
-    fixture: bool,
-    pipe: Pipe,
-    busy: AtomicBool,
-    cancel: AtomicBool,
+    pub(super) fixture: bool,
+    pub(super) pipe: Pipe,
+    pub(super) busy: AtomicBool,
+    pub(super) cancel: AtomicBool,
 }
 fn run_mft_op<T>(
     client: &Connection,
@@ -484,6 +485,15 @@ pub(super) fn handle(
                 &mut writer,
                 &json!({"id":id,"ok":true,"protocol_version":1,"ops_version":2,"version":VERSION,"strict_acl":service_strict_acl}),
             )?,
+            Operation::Stats => {
+                let result = client.caller_auth().map(|_auth| {
+                    let mut stats = manager.stats();
+                    stats["backend"] = json!("mft_service");
+                    stats["strict_acl"] = json!(service_strict_acl);
+                    Some(stats)
+                });
+                answer(&mut writer, id, result)?;
+            }
             Operation::DuV2 {
                 path,
                 strict_acl,

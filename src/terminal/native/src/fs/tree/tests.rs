@@ -1148,3 +1148,765 @@ fn unordered_and_traversal_early_stop_halt_without_scanning_full_tree() {
     assert_eq!(re.entries.len(), 3);
     assert!(!re.early_stopped);
 }
+
+#[cfg(windows)]
+#[test]
+fn win_pool_cancel_while_caller_waits_and_worker_is_scanning_aborts_without_deadlock() {
+    use super::win_pool::{WinStepCtx, WinWalkPool, WinWalkStrategy};
+    use std::sync::{
+        Arc, Condvar, Mutex,
+        atomic::Ordering::{Acquire, Release},
+    };
+    use std::time::{Duration, Instant};
+
+    struct CancelWhileWaitingStrategy {
+        worker_active: Arc<(Mutex<bool>, Condvar)>,
+    }
+
+    impl WinWalkStrategy for CancelWhileWaitingStrategy {
+        type Task = ();
+        type Scratch = ();
+
+        fn new_scratch(&self, _query: &Query) {}
+
+        fn before_step(&self, _pool: &WinWalkPool<Self>, _has_local_pending: bool) -> bool {
+            // Force the calling thread out of `run_worker_body` immediately so it blocks inside
+            // `WinWalkPool::execute`'s `Condvar` wait loop while the Rayon helper scans.
+            rayon::current_thread_index().is_some()
+        }
+
+        fn step(&self, _task: (), ctx: WinStepCtx<'_, Self>) -> bool {
+            {
+                let mut active = self.worker_active.0.lock().unwrap();
+                *active = true;
+                self.worker_active.1.notify_all();
+            }
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while !ctx.pool.stop.load(Acquire) {
+                assert!(
+                    Instant::now() < deadline,
+                    "timed out waiting for execute() to propagate stop on cancel"
+                );
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            false
+        }
+
+        fn finish_scratch(&self, _query: &Query, _scratch: ()) -> anyhow::Result<()> {
+            Ok(())
+        }
+    }
+
+    let t = Temp::new();
+    let p = crate::fs::pool_sized("win-pool-cancel-wait", 2).unwrap();
+    let cancel = Arc::new(AtomicBool::new(false));
+    let worker_active = Arc::new((Mutex::new(false), Condvar::new()));
+
+    let cancel_trigger = Arc::clone(&cancel);
+    let active_wait = Arc::clone(&worker_active);
+    let trigger = std::thread::spawn(move || {
+        let mut active = active_wait.0.lock().unwrap();
+        while !*active {
+            active = active_wait.1.wait(active).unwrap();
+        }
+        drop(active);
+        // Allow calling thread to settle inside `state_cv.wait_timeout`.
+        std::thread::sleep(Duration::from_millis(15));
+        cancel_trigger.store(true, Release);
+    });
+
+    let q = Query::new(&t.0, &TreeQueryOptions::default()).unwrap();
+    let started = Instant::now();
+    let err = match WinWalkPool::execute(
+        q,
+        vec![()],
+        CancelWhileWaitingStrategy { worker_active },
+        &cancel,
+        &p,
+    ) {
+        Ok(_) => panic!("expected cancelled walk to return Err"),
+        Err(err) => err,
+    };
+    trigger.join().unwrap();
+    assert!(
+        err.to_string().contains("Operation aborted"),
+        "unexpected error: {err}"
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "cancellation took too long: {:?}",
+        started.elapsed()
+    );
+}
+
+#[cfg(windows)]
+fn assert_dir_exclusively_openable(path: &Path) {
+    use std::os::windows::ffi::OsStrExt;
+    use winapi::um::{
+        fileapi::{CreateFileW, OPEN_EXISTING},
+        handleapi::{CloseHandle, INVALID_HANDLE_VALUE},
+        winbase::FILE_FLAG_BACKUP_SEMANTICS,
+        winnt::GENERIC_READ,
+    };
+
+    let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+    let exclusive = unsafe {
+        CreateFileW(
+            wide.as_ptr(),
+            GENERIC_READ,
+            0,
+            std::ptr::null_mut(),
+            OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS,
+            std::ptr::null_mut(),
+        )
+    };
+    assert_ne!(
+        exclusive,
+        INVALID_HANDLE_VALUE,
+        "lingering handle kept directory {:?} open: {:?}",
+        path,
+        std::io::Error::last_os_error()
+    );
+    unsafe { CloseHandle(exclusive) };
+}
+
+#[cfg(windows)]
+struct SaturatedPoolGuard {
+    release: std::sync::Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>,
+}
+
+#[cfg(windows)]
+impl SaturatedPoolGuard {
+    fn saturate(pool: &rayon::ThreadPool, slots: usize) -> Self {
+        use std::sync::{Arc, Condvar, Mutex};
+        use std::time::{Duration, Instant};
+
+        let entered = Arc::new((Mutex::new(0usize), Condvar::new()));
+        let release = Arc::new((Mutex::new(false), Condvar::new()));
+        for _ in 0..slots {
+            let e = Arc::clone(&entered);
+            let r = Arc::clone(&release);
+            pool.spawn(move || {
+                {
+                    let mut n = e.0.lock().unwrap();
+                    *n += 1;
+                    e.1.notify_all();
+                }
+                let deadline = Instant::now() + Duration::from_secs(10);
+                let mut released = r.0.lock().unwrap();
+                while !*released {
+                    let rem = deadline.saturating_duration_since(Instant::now());
+                    if rem.is_zero() {
+                        break;
+                    }
+                    let (next, _) = r.1.wait_timeout(released, rem).unwrap();
+                    released = next;
+                }
+            });
+        }
+        let guard = Self { release };
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut count = entered.0.lock().unwrap();
+        while *count < slots {
+            let rem = deadline.saturating_duration_since(Instant::now());
+            assert!(
+                !rem.is_zero(),
+                "timed out waiting to saturate Rayon test pool"
+            );
+            let (next, _) = entered.1.wait_timeout(count, rem).unwrap();
+            count = next;
+        }
+        drop(count);
+        guard
+    }
+}
+
+#[cfg(windows)]
+impl Drop for SaturatedPoolGuard {
+    fn drop(&mut self) {
+        let mut released = self.release.0.lock().unwrap();
+        *released = true;
+        self.release.1.notify_all();
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn saturated_pool_walk_completed_by_caller_returns_immediately_without_waiting_for_queued_helpers()
+{
+    use super::walk_windows_fast::{FastStrategy, FastTask};
+    use super::win_pool::WinWalkPool;
+    use std::path::PathBuf;
+    use std::sync::{Arc, mpsc};
+    use std::time::Duration;
+
+    let t = Temp::new();
+    for i in 0..80 {
+        t.write(&format!("d{i:02}/f.txt"), "payload");
+    }
+
+    let p = Arc::new(crate::fs::pool_sized("saturated-complete", 2).unwrap());
+    let sat = SaturatedPoolGuard::saturate(&p, 2);
+
+    // Call `WinWalkPool::execute` directly on a bounded thread so this test always
+    // exercises `WinWalkPool` (independent of process-global `ACTIVE_DISK_WALKS`) and
+    // fails cleanly on timeout without hanging the test runner.
+    let (tx, rx) = mpsc::channel();
+    let root = t.0.clone();
+    let p_worker = Arc::clone(&p);
+    let worker = std::thread::spawn(move || {
+        let opts = TreeQueryOptions {
+            entry_kind: "files".into(),
+            mode: "count".into(),
+            ..Default::default()
+        };
+        let q = Query::new(&root, &opts).unwrap();
+        let root_handle = Arc::new(platform::open_dir_root(&root).unwrap());
+        let pending: Vec<FastTask> = (0..80)
+            .map(|i| {
+                let name = format!("d{i:02}");
+                FastTask::Child {
+                    parent: Arc::clone(&root_handle),
+                    name_utf16: name.encode_utf16().collect(),
+                    rel: PathBuf::from(name),
+                    depth: 1,
+                }
+            })
+            .collect();
+        drop(root_handle);
+        let res = WinWalkPool::execute(
+            q,
+            pending,
+            FastStrategy {
+                needs_rel: false,
+                step_hook: None,
+            },
+            &RUN,
+            &p_worker,
+        );
+        let _ = tx.send(res);
+    });
+
+    let r = match rx.recv_timeout(Duration::from_secs(5)) {
+        Ok(res) => res.unwrap(),
+        Err(e) => {
+            drop(sat);
+            panic!("saturated WinWalkPool::execute timed out: {e}");
+        }
+    };
+    worker.join().unwrap();
+    assert_eq!(r.backend, platform::DIRECTORY_BACKEND);
+    assert_eq!(r.total_matched, 80);
+
+    // While all Rayon threads are still blocked on `sat`, queued unstarted closures
+    // must hold zero open directory handles on BOTH the parent/root directory and children.
+    assert_dir_exclusively_openable(&t.0);
+    assert_dir_exclusively_openable(&t.0.join("d75"));
+
+    drop(sat);
+}
+
+#[cfg(windows)]
+#[test]
+fn win_pool_error_waits_for_peer_worker_to_drop_local_dir_handles_before_returning() {
+    use super::win_pool::{WinStepCtx, WinWalkPool, WinWalkStrategy};
+    use std::sync::{Arc, Condvar, Mutex, atomic::Ordering::Acquire};
+    use std::time::{Duration, Instant};
+
+    struct HeldPair {
+        _parent: Arc<platform::DirHandle>,
+        _child: platform::DirHandle,
+    }
+
+    enum ErrHandleTask {
+        Hold {
+            active: HeldPair,
+            extra_local: HeldPair,
+            extra_global: HeldPair,
+        },
+        Fail,
+        Inert(HeldPair),
+    }
+
+    struct ErrHandleStrategy {
+        holding: Arc<(Mutex<bool>, Condvar)>,
+    }
+
+    impl WinWalkStrategy for ErrHandleStrategy {
+        type Task = ErrHandleTask;
+        type Scratch = ();
+
+        fn new_scratch(&self, _query: &Query) {}
+
+        fn before_step(&self, _pool: &WinWalkPool<Self>, _has_local_pending: bool) -> bool {
+            rayon::current_thread_index().is_some()
+        }
+
+        fn step(&self, task: ErrHandleTask, ctx: WinStepCtx<'_, Self>) -> bool {
+            match task {
+                ErrHandleTask::Hold {
+                    active,
+                    extra_local,
+                    extra_global,
+                } => {
+                    ctx.pool.add_children(2);
+                    ctx.local.push(ErrHandleTask::Inert(extra_local));
+                    ctx.local.push(ErrHandleTask::Inert(extra_global));
+                    ctx.pool.donate_and_replenish(ctx.local, ctx.rayon_pool);
+                    {
+                        let mut g = self.holding.0.lock().unwrap();
+                        *g = true;
+                        self.holding.1.notify_all();
+                    }
+                    let deadline = Instant::now() + Duration::from_secs(3);
+                    while !ctx.pool.stop.load(Acquire) {
+                        assert!(Instant::now() < deadline, "timed out waiting for peer stop");
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                    // Simulate in-flight directory page unwind while still holding `active`
+                    // on stack and `extra_local` in `ctx.local`.
+                    std::thread::sleep(Duration::from_millis(35));
+                    drop(active);
+                    false
+                }
+                ErrHandleTask::Fail => {
+                    let mut g = self.holding.0.lock().unwrap();
+                    while !*g {
+                        g = self.holding.1.wait(g).unwrap();
+                    }
+                    drop(g);
+                    ctx.pool.fail(anyhow::anyhow!("boom-handle-test"));
+                    false
+                }
+                ErrHandleTask::Inert(h) => {
+                    drop(h);
+                    ctx.pool.finish_zero_children();
+                    true
+                }
+            }
+        }
+
+        fn finish_scratch(&self, _query: &Query, _scratch: ()) -> anyhow::Result<()> {
+            Ok(())
+        }
+    }
+
+    let t = Temp::new();
+    let locked_dir = t.0.join("locked");
+    std::fs::create_dir(&locked_dir).unwrap();
+    let root_parent = Arc::new(platform::open_dir_root(&t.0).unwrap());
+    let h_active = HeldPair {
+        _parent: Arc::clone(&root_parent),
+        _child: platform::open_dir_root(&locked_dir).unwrap(),
+    };
+    let h_local = HeldPair {
+        _parent: Arc::clone(&root_parent),
+        _child: platform::open_dir_root(&locked_dir).unwrap(),
+    };
+    let h_global = HeldPair {
+        _parent: Arc::clone(&root_parent),
+        _child: platform::open_dir_root(&locked_dir).unwrap(),
+    };
+    drop(root_parent);
+
+    let p = crate::fs::pool_sized("win-pool-err-handles", 2).unwrap();
+    let holding = Arc::new((Mutex::new(false), Condvar::new()));
+    let q = Query::new(&t.0, &TreeQueryOptions::default()).unwrap();
+    let err = match WinWalkPool::execute(
+        q,
+        vec![
+            ErrHandleTask::Fail,
+            ErrHandleTask::Hold {
+                active: h_active,
+                extra_local: h_local,
+                extra_global: h_global,
+            },
+        ],
+        ErrHandleStrategy { holding },
+        &RUN,
+        &p,
+    ) {
+        Ok(_) => panic!("expected walk to fail"),
+        Err(err) => err,
+    };
+    assert!(
+        err.to_string().contains("boom-handle-test"),
+        "unexpected err: {err}"
+    );
+
+    // Every worker's stack, `local`, and `global` `DirHandle` on BOTH the parent/root
+    // directory and child directory must already be closed BEFORE `execute()` returned `Err`.
+    assert_dir_exclusively_openable(&t.0);
+    assert_dir_exclusively_openable(&locked_dir);
+}
+
+#[cfg(windows)]
+#[test]
+fn finish_early_marks_early_stopped_when_only_global_queue_has_unscanned_dirs() {
+    use super::walk_windows_fast::{FastStrategy, FastTask};
+    use super::win_pool::WinWalkPool;
+    use std::path::PathBuf;
+    use std::sync::{Arc, mpsc};
+    use std::time::Duration;
+
+    let t = Temp::new();
+    t.write("z_hit1/a.txt", "1");
+    t.write("z_hit2/b.txt", "2");
+
+    // Saturate a 1-thread Rayon pool so no helper steals `z_hit2` from `pool.global`.
+    // Calling `WinWalkPool::execute` directly guarantees pool execution regardless of
+    // process-global `ACTIVE_DISK_WALKS`.
+    let p = Arc::new(crate::fs::pool_sized("early-global-only", 1).unwrap());
+    let sat = SaturatedPoolGuard::saturate(&p, 1);
+
+    let run_direct = |limit: usize| -> TreeQueryResult {
+        let (tx, rx) = mpsc::channel();
+        let root = t.0.clone();
+        let p_worker = Arc::clone(&p);
+        let worker = std::thread::spawn(move || {
+            let opts = TreeQueryOptions {
+                entry_kind: "files".into(),
+                limit: Some(limit),
+                early_stop: true,
+                omit_metadata: true,
+                ..Default::default()
+            };
+            let q = Query::new(&root, &opts).unwrap();
+            let root_handle = Arc::new(platform::open_dir_root(&root).unwrap());
+            // `execute` pushes `pending.into_iter().rev()`, so `z_hit1` is popped first
+            // (`local` empty, `scratch.subdirs` empty) while `z_hit2` stays in `pool.global`.
+            let pending = vec![
+                FastTask::Child {
+                    parent: Arc::clone(&root_handle),
+                    name_utf16: "z_hit2".encode_utf16().collect(),
+                    rel: PathBuf::from("z_hit2"),
+                    depth: 1,
+                },
+                FastTask::Child {
+                    parent: Arc::clone(&root_handle),
+                    name_utf16: "z_hit1".encode_utf16().collect(),
+                    rel: PathBuf::from("z_hit1"),
+                    depth: 1,
+                },
+            ];
+            drop(root_handle);
+            let res = WinWalkPool::execute(
+                q,
+                pending,
+                FastStrategy {
+                    needs_rel: true,
+                    step_hook: None,
+                },
+                &RUN,
+                &p_worker,
+            );
+            let _ = tx.send(res);
+        });
+        let res = rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("WinWalkPool::execute timed out")
+            .unwrap();
+        worker.join().unwrap();
+        res
+    };
+
+    let r1 = run_direct(1);
+    assert_eq!(r1.backend, platform::DIRECTORY_BACKEND);
+    assert_eq!(r1.entries.len(), 1);
+    assert!(
+        r1.early_stopped,
+        "expected early_stopped=true when global queue still held z_hit2"
+    );
+
+    // Exhausting both `z_hit1` and `z_hit2` (`limit: Some(2)`) must keep `early_stopped = false`.
+    let r2 = run_direct(2);
+    assert_eq!(r2.backend, platform::DIRECTORY_BACKEND);
+    assert_eq!(r2.entries.len(), 2);
+    assert!(
+        !r2.early_stopped,
+        "expected early_stopped=false when entire tree was exhausted"
+    );
+
+    assert_dir_exclusively_openable(&t.0);
+    drop(sat);
+}
+
+#[cfg(windows)]
+#[test]
+fn fast_walk_marks_early_stopped_when_dequeued_child_or_discovered_subdirs_abort_on_peer_stop() {
+    use super::walk_windows_fast::{FastHookPhase, FastStepHook, FastStrategy, FastTask};
+    use super::win_pool::WinWalkPool;
+    use std::path::{Path, PathBuf};
+    use std::sync::{Arc, Condvar, Mutex, atomic::Ordering::Acquire};
+    use std::time::{Duration, Instant};
+
+    let p = crate::fs::pool_sized("fast-peer-stop-early", 2).unwrap();
+
+    // 1. Dequeued `FastTask::Child`: `global`, `local`, and `current` are all empty when
+    // Worker A calls `finish_early(false)`, while Worker B already popped `"skipped"` and
+    // sees `pool.stop` before `open_dir_child`.
+    let t1 = Temp::new();
+    t1.write("hit/a.txt", "1");
+    t1.write("skipped/b.txt", "2");
+    let dequeued = Arc::new((Mutex::new(false), Condvar::new()));
+    let dequeued_hook = Arc::clone(&dequeued);
+    let hook1: FastStepHook = Arc::new(move |phase, pool| {
+        let FastHookPhase::BeforeOpen(FastTask::Child { rel, .. }) = phase else {
+            return;
+        };
+        let deadline = Instant::now() + Duration::from_secs(3);
+        if rel == Path::new("skipped") {
+            {
+                let mut d = dequeued_hook.0.lock().unwrap();
+                *d = true;
+                dequeued_hook.1.notify_all();
+            }
+            while !pool.stop.load(Acquire) {
+                assert!(Instant::now() < deadline, "timed out waiting for peer stop");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        } else if rel == Path::new("hit") {
+            let mut d = dequeued_hook.0.lock().unwrap();
+            while !*d {
+                let rem = deadline.saturating_duration_since(Instant::now());
+                assert!(!rem.is_zero(), "timed out waiting for peer dequeue");
+                let (next, _) = dequeued_hook.1.wait_timeout(d, rem).unwrap();
+                d = next;
+            }
+        }
+    });
+    let opts1 = TreeQueryOptions {
+        entry_kind: "files".into(),
+        limit: Some(1),
+        early_stop: true,
+        omit_metadata: true,
+        ..Default::default()
+    };
+    let root1 = Arc::new(platform::open_dir_root(&t1.0).unwrap());
+    let pending1 = vec![
+        FastTask::Child {
+            parent: Arc::clone(&root1),
+            name_utf16: "skipped".encode_utf16().collect(),
+            rel: PathBuf::from("skipped"),
+            depth: 1,
+        },
+        FastTask::Child {
+            parent: Arc::clone(&root1),
+            name_utf16: "hit".encode_utf16().collect(),
+            rel: PathBuf::from("hit"),
+            depth: 1,
+        },
+    ];
+    drop(root1);
+    let r1 = WinWalkPool::execute(
+        Query::new(&t1.0, &opts1).unwrap(),
+        pending1,
+        FastStrategy {
+            needs_rel: true,
+            step_hook: Some(hook1),
+        },
+        &RUN,
+        &p,
+    )
+    .unwrap();
+    assert_eq!(r1.entries.len(), 1);
+    assert_eq!(r1.entries[0].rel_path, "hit/a.txt");
+    assert!(
+        r1.early_stopped,
+        "dequeued FastTask::Child dropped on peer stop must mark early_stopped=true"
+    );
+
+    // 2. Discovered `scratch.subdirs` dropped after `scan_fast_dir` when a peer triggers
+    // `finish_early(false)` right after `unordered_early_stop_reached()` returned false.
+    let t2 = Temp::new();
+    t2.write("hit/a.txt", "1");
+    t2.write("branch/nested/b.txt", "2");
+    let after_scan = Arc::new((Mutex::new(false), Condvar::new()));
+    let after_scan_hook = Arc::clone(&after_scan);
+    let hook2: FastStepHook = Arc::new(move |phase, pool| {
+        let deadline = Instant::now() + Duration::from_secs(3);
+        match phase {
+            FastHookPhase::BeforeOpen(FastTask::Child { rel, .. }) if rel == Path::new("hit") => {
+                let mut ready = after_scan_hook.0.lock().unwrap();
+                while !*ready {
+                    let rem = deadline.saturating_duration_since(Instant::now());
+                    assert!(!rem.is_zero(), "timed out waiting for branch scan");
+                    let (next, _) = after_scan_hook.1.wait_timeout(ready, rem).unwrap();
+                    ready = next;
+                }
+            }
+            FastHookPhase::AfterScan(subdirs) if !subdirs.is_empty() => {
+                {
+                    let mut ready = after_scan_hook.0.lock().unwrap();
+                    *ready = true;
+                    after_scan_hook.1.notify_all();
+                }
+                while !pool.stop.load(Acquire) {
+                    assert!(Instant::now() < deadline, "timed out waiting for peer stop");
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+            }
+            _ => {}
+        }
+    });
+    let root2 = Arc::new(platform::open_dir_root(&t2.0).unwrap());
+    let pending2 = vec![
+        FastTask::Child {
+            parent: Arc::clone(&root2),
+            name_utf16: "branch".encode_utf16().collect(),
+            rel: PathBuf::from("branch"),
+            depth: 1,
+        },
+        FastTask::Child {
+            parent: Arc::clone(&root2),
+            name_utf16: "hit".encode_utf16().collect(),
+            rel: PathBuf::from("hit"),
+            depth: 1,
+        },
+    ];
+    drop(root2);
+    let r2 = WinWalkPool::execute(
+        Query::new(&t2.0, &opts1).unwrap(),
+        pending2,
+        FastStrategy {
+            needs_rel: true,
+            step_hook: Some(hook2),
+        },
+        &RUN,
+        &p,
+    )
+    .unwrap();
+    assert_eq!(r2.entries.len(), 1);
+    assert_eq!(r2.entries[0].rel_path, "hit/a.txt");
+    assert!(
+        r2.early_stopped,
+        "scratch.subdirs dropped on peer stop must mark early_stopped=true"
+    );
+
+    // 3. Genuine exhaustion of all directories with 0 skipped tasks keeps `early_stopped = false`.
+    let opts_all = TreeQueryOptions {
+        limit: Some(2),
+        ..opts1
+    };
+    let root3 = Arc::new(platform::open_dir_root(&t1.0).unwrap());
+    let pending3 = vec![
+        FastTask::Child {
+            parent: Arc::clone(&root3),
+            name_utf16: "skipped".encode_utf16().collect(),
+            rel: PathBuf::from("skipped"),
+            depth: 1,
+        },
+        FastTask::Child {
+            parent: Arc::clone(&root3),
+            name_utf16: "hit".encode_utf16().collect(),
+            rel: PathBuf::from("hit"),
+            depth: 1,
+        },
+    ];
+    drop(root3);
+    let r3 = WinWalkPool::execute(
+        Query::new(&t1.0, &opts_all).unwrap(),
+        pending3,
+        FastStrategy {
+            needs_rel: true,
+            step_hook: None,
+        },
+        &RUN,
+        &p,
+    )
+    .unwrap();
+    assert_eq!(r3.entries.len(), 2);
+    assert!(
+        !r3.early_stopped,
+        "genuinely exhausted walk must leave early_stopped=false"
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn win_pool_helper_thread_spawns_additional_workers_via_rayon_spawn_on_wide_subtree() {
+    use super::win_pool::{WinStepCtx, WinWalkPool, WinWalkStrategy};
+    use std::collections::HashSet;
+    use std::sync::{Arc, Condvar, Mutex};
+    use std::time::{Duration, Instant};
+
+    enum WideTask {
+        Hub,
+        Leaf,
+    }
+
+    struct HelperWideStrategy {
+        seen_threads: Arc<(Mutex<HashSet<usize>>, Condvar)>,
+    }
+
+    impl WinWalkStrategy for HelperWideStrategy {
+        type Task = WideTask;
+        type Scratch = ();
+
+        fn new_scratch(&self, _query: &Query) {}
+
+        fn before_step(&self, _pool: &WinWalkPool<Self>, _has_local_pending: bool) -> bool {
+            // Exit immediately on the calling thread so ONLY the single initial Rayon helper
+            // discovers `WideTask::Hub` (with `ctx.rayon_pool == None`).
+            rayon::current_thread_index().is_some()
+        }
+
+        fn step(&self, task: WideTask, ctx: WinStepCtx<'_, Self>) -> bool {
+            match task {
+                WideTask::Hub => {
+                    assert!(
+                        ctx.rayon_pool.is_none(),
+                        "Hub must be expanded by a Rayon helper with rayon_pool=None"
+                    );
+                    ctx.pool.add_children(7);
+                    *ctx.current = Some(WideTask::Leaf);
+                    for _ in 0..7 {
+                        ctx.local.push(WideTask::Leaf);
+                    }
+                    ctx.pool.donate_and_replenish(ctx.local, ctx.rayon_pool);
+                    true
+                }
+                WideTask::Leaf => {
+                    let idx = rayon::current_thread_index().expect("must run on Rayon thread");
+                    let deadline = Instant::now() + Duration::from_secs(3);
+                    let mut seen = self.seen_threads.0.lock().unwrap();
+                    seen.insert(idx);
+                    self.seen_threads.1.notify_all();
+                    while seen.len() < 2 {
+                        let rem = deadline.saturating_duration_since(Instant::now());
+                        assert!(
+                            !rem.is_zero(),
+                            "helper failed to replenish sibling workers via rayon::spawn"
+                        );
+                        let (next, _) = self.seen_threads.1.wait_timeout(seen, rem).unwrap();
+                        seen = next;
+                    }
+                    drop(seen);
+                    ctx.pool.finish_zero_children();
+                    true
+                }
+            }
+        }
+
+        fn finish_scratch(&self, _query: &Query, _scratch: ()) -> anyhow::Result<()> {
+            Ok(())
+        }
+    }
+
+    let t = Temp::new();
+    let p = crate::fs::pool_sized("helper-rayon-spawn", 4).unwrap();
+    let seen_threads = Arc::new((Mutex::new(HashSet::new()), Condvar::new()));
+    let q = Query::new(&t.0, &TreeQueryOptions::default()).unwrap();
+    WinWalkPool::execute(
+        q,
+        vec![WideTask::Hub],
+        HelperWideStrategy {
+            seen_threads: Arc::clone(&seen_threads),
+        },
+        &RUN,
+        &p,
+    )
+    .unwrap();
+    assert!(seen_threads.0.lock().unwrap().len() >= 2);
+}

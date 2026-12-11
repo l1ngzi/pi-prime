@@ -100,6 +100,15 @@ fn pipe_round_trip_concurrency_read_only_protocol_and_shutdown() {
             walk.iter()
                 .any(|row| row.parent != 0 && row.info.name == "alias")
         );
+        let stats = client
+            .request::<Value>(json!({"op":"stats"}), budget)
+            .unwrap()
+            .result
+            .unwrap();
+        assert_eq!(stats["backend"], "mft_service");
+        assert_eq!(stats["strict_acl"], false);
+        assert_eq!(stats["loaded_volumes"], 1);
+        assert!(stats["total_mft_nodes"].as_u64().unwrap() > 0);
         for p in [r"\\server\share", r"Q:\Lab\junction"] {
             assert!(
                 client
@@ -534,5 +543,116 @@ fn ping_info_reports_live_strict_acl_and_surrogate_paths_fail_closed() {
         assert_eq!(live_strict, Some(true));
         drop(_shutdown);
         server.join().unwrap().unwrap();
+    });
+}
+
+#[test]
+fn stats_op_round_trips_with_live_pipe_impersonation_auth() {
+    use std::io::{BufRead, BufReader, Write};
+    use winapi::um::{
+        fileapi::{CreateFileW, OPEN_EXISTING},
+        namedpipeapi::ConnectNamedPipe,
+        winbase::{SECURITY_ANONYMOUS, SECURITY_SQOS_PRESENT},
+        winnt::{GENERIC_READ, GENERIC_WRITE},
+    };
+
+    let sid = user_sid().unwrap();
+    let sddl = pipe_sddl(&sid).unwrap();
+    let sd = descriptor(&sddl).unwrap();
+    let manager = fixture_manager();
+    let stop = AtomicBool::new(false);
+    let end = Instant::now() + Duration::from_secs(5);
+    let budget = Budget {
+        deadline: Some(end),
+        cancel: None,
+    };
+
+    // 1. Authenticated named-pipe client (`fixture: false` forces real `caller_auth()`
+    // impersonation + `validate_client_token`).
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let auth_name = format!(
+        r"\\.\pipe\pi-prime-fs-stats-auth-{}-{nonce}",
+        std::process::id()
+    );
+    let server_pipe = listen(&wide(&auth_name), &sd, true).unwrap();
+    std::thread::scope(|s| {
+        let srv = s.spawn(|| {
+            server_pipe
+                .io(budget, |ov| unsafe {
+                    ConnectNamedPipe(server_pipe.raw(), ov)
+                })
+                .unwrap();
+            let conn = Connection {
+                fixture: false,
+                pipe: server_pipe,
+                busy: false.into(),
+                cancel: false.into(),
+            };
+            let _ = handle(&conn, true, &manager, &stop, None);
+        });
+        let mut client =
+            MftClient::connect(&auth_name, CONNECT_MS, Some(std::process::id())).unwrap();
+        let stats = client
+            .request::<Value>(json!({"op":"stats"}), budget)
+            .unwrap()
+            .result
+            .unwrap();
+        assert_eq!(stats["backend"], "mft_service");
+        assert_eq!(stats["strict_acl"], true);
+        assert_eq!(stats["loaded_volumes"], 1);
+        assert!(stats["total_mft_nodes"].as_u64().unwrap() > 0);
+        drop(client);
+        srv.join().unwrap();
+    });
+
+    // 2. Anonymous named-pipe client (`SECURITY_ANONYMOUS`) must fail `caller_auth()`
+    // with `code: "auth_denied"` on `op: "stats"`.
+    let anon_name = format!(
+        r"\\.\pipe\pi-prime-fs-stats-anon-{}-{nonce}",
+        std::process::id()
+    );
+    let server_pipe = listen(&wide(&anon_name), &sd, true).unwrap();
+    std::thread::scope(|s| {
+        let srv = s.spawn(|| {
+            server_pipe
+                .io(budget, |ov| unsafe {
+                    ConnectNamedPipe(server_pipe.raw(), ov)
+                })
+                .unwrap();
+            let conn = Connection {
+                fixture: false,
+                pipe: server_pipe,
+                busy: false.into(),
+                cancel: false.into(),
+            };
+            let _ = handle(&conn, true, &manager, &stop, None);
+        });
+        let wide_name = wide(&anon_name);
+        let raw_client = owned(unsafe {
+            CreateFileW(
+                wide_name.as_ptr(),
+                GENERIC_READ | GENERIC_WRITE,
+                0,
+                null_mut(),
+                OPEN_EXISTING,
+                SECURITY_SQOS_PRESENT | SECURITY_ANONYMOUS,
+                null_mut(),
+            )
+        })
+        .unwrap();
+        let mut file = std::fs::File::from(raw_client);
+        file.write_all(b"{\"id\":7,\"op\":\"stats\"}\n").unwrap();
+        file.flush().unwrap();
+        let mut reply_line = String::new();
+        BufReader::new(&file).read_line(&mut reply_line).unwrap();
+        let reply: Value = serde_json::from_str(&reply_line).unwrap();
+        assert_eq!(reply["id"], 7);
+        assert_eq!(reply["ok"], false);
+        assert_eq!(reply["code"], "auth_denied");
+        drop(file);
+        srv.join().unwrap();
     });
 }
