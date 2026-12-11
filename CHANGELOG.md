@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.1.23] - 2026-12-11
+
+- **Producer-gated smart folding for polling and test-runner terminal outputs (`src/terminal/smart-fold.ts`, `src/terminal/runtime.ts`, `src/terminal/index.ts`)**:
+  - Kept the default 8,000-token output budget unchanged while intelligently folding noisy model-facing terminal output only when the command matches a known polling/status-watch command (`gh pr checks --watch`, `kubectl -w`/`--watch`/`--watch-only`, `watch`, shell `while`/`for` + `sleep` loops) or test runner (`node`/`tsx --test`, `npm`/`pnpm`/`yarn`/`bun test`, `cargo test`/`nextest`, `pytest`, `go test`, `jest`/`vitest`, `ctest`, `dotnet test`, `mvn`/`gradle test`), failing closed whenever any shell segment invokes a file reader or search tool (`cat`, `rg`, `grep`, `Get-Content`, `Select-String`, etc.).
+  - Preserves state transitions, error/failure diagnostics, Rust `failures:` / `---- ... stdout ----` / `thread '...' panicked at` blocks, TAP `not ok` YAML diagnostics, and summary lines while keeping raw `TerminalOutput` / `codemode` structured fields untouched, recovering full single-batch logs up to 2 MiB from disk before closing (gated on `!session.logTruncated` and `deliveredBytes === 0` for test output), retaining `full_output_path` whenever folded, and storing the display side-channel on `globalThis[Symbol.for("pi-prime.terminal.modelDisplays")]` so `/reload` preserves folded rendering.
+- **Line-range hints on `edit` misses and consistent `read` window footers (`src/edit.ts`, `src/read.ts`)**:
+  - Kept `edit` strictly exact-match while reporting exact line numbers (first 5 + count, capped at `1000+`) on duplicate matches and a bounded 2-tier closest-match line-range hint (`use read with offset=..., limit=...`) on `No exact match` (skipping bare-CR files and bounding line/token scan budgets).
+  - Appended consistent `[Showing lines X-Y of Z]` / `(end of file)` footers to model-facing `read` `content[0].text` while leaving `structuredContent` untouched for `codemode`.
+- **Codebase modularization, Pi `^1.9.1` target & Windows `$MFT` compatibility (`src/`, `src/terminal/native/src/`, `package.json`)**:
+  - Split 12 large TypeScript and Rust files (`google-interactions`, `codemode`, `tui-redaction`, `terminal/fast-path`, Rust `fs/{tree,ntfs_mft,win_service,platform,ops,workspace,shell_grep}`, `main`/`session`) into cohesive submodules and dropped obsolete pre-1.9 Pi and legacy v1 MFT service shims.
+  - Upgraded `@earendil-works/pi-coding-agent` target to `^1.9.1` (aligning cross-model resume tests with Pi 1.9.1's `<model>` `system_input` patch), restored `mft_query_pool()` sizing and `PI_PRIME_FS_THREADS` parity, preserved bidirectional `v0.1.22 ↔ v0.1.23` `win_service` probing (`protocol_version: 1` + additive `ops_version: 2` + `supports_ensure`), preserved `?query` module isolation for `wcWidthCache`, and stabilized cross-platform CI timing flakes.
+
 ## [0.1.22] - 2026-12-10
 
 - **Pi 1.9.0 runtime & SDK adaptation (`package.json`, `src/codemode.ts`, `src/tool-mode.ts`, `src/model-selector.ts`)**:
