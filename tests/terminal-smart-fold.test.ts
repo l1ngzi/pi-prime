@@ -21,6 +21,11 @@ test("classifyCommandIntent gates strictly on test and polling producers while r
     "go test -v ./...",
     "npx vitest run",
     "pnpm test:unit",
+    'cd "my dir" && npm test',
+    "npm test 2>&1",
+    "# comment\nnpm test",
+    "npm test || true",
+    "((((((((npm test))))))))",
   ]) {
     assert.equal(classifyCommandIntent(cmd), "test", cmd);
   }
@@ -34,6 +39,8 @@ test("classifyCommandIntent gates strictly on test and polling producers while r
     "kubectl get pods --watch-only",
     "watch uptime",
     "watch -n 2 kubectl get pods",
+    "docker events",
+    "docker compose ps --watch",
     "for ($i = 0; $i -lt 10; $i++) { gh pr checks 2; Start-Sleep -Seconds 5 }",
     "while true; do status; sleep 2; done",
   ]) {
@@ -48,8 +55,18 @@ test("classifyCommandIntent gates strictly on test and polling producers while r
     "gh run view 48750772114 --log-failed",
     "echo \"npm test\"",
     "node -e 'console.log(\"npm test\")'",
+    "node -p '1 + 1'",
     "cargo test -- --help",
     "cargo test | rg FAILED",
+    "cargo test | tee out.txt | rg FAILED",
+    'echo "$(cat a.log)" && npm test',
+    "watch cat a.log",
+    "watch -n 2 cat a.log",
+    "& 'Get-Content' a.log && npm test",
+    "$x = (Get-Content archive.log); npm test",
+    "$x = @'\nnpm test\n'@\nnpm test",
+    "npm test & cat archive.log",
+    "(((((((((npm test)))))))))",
     "cat old.log || npm test",
     "npm test && cat previous.tap",
     "Get-Content archive.log; cargo test",
@@ -57,6 +74,7 @@ test("classifyCommandIntent gates strictly on test and polling producers while r
   ]) {
     assert.equal(classifyCommandIntent(cmd), null, cmd);
   }
+  assert.equal(classifyCommandIntent('echo "`cat a.log`" && npm test', "linux"), null);
 });
 
 test("foldTerminalOutput collapses repeated polling frames while preserving every state transition", () => {

@@ -1,4 +1,5 @@
 import { utf8FloorBoundary } from "./output.ts";
+import { tokenizeForInspection, type Platform } from "./shell-lexer.ts";
 
 type CommandIntent = "test" | "poll";
 
@@ -14,60 +15,441 @@ const MIN_SAVED_BYTES_TEST = 384;
 const MIN_TOTAL_PASS_ENTRIES = 8;
 const MIN_PASS_RUN = 6;
 const MAX_POLL_FRAME_LINES = 40;
+const MAX_GROUP_DEPTH = 8;
 
-const READ_OR_SEARCH_PREFIX_RE = /^(?:get-content|gc|cat|type|head|tail|more|less|rg|grep|egrep|fgrep|select-string|sls|git\s+(?:show|diff|log)|gh\s+(?:run|pr)\s+view)\b/i;
-const EMBEDDED_READER_RE = /(?:^|[\s{(&|;])(?:get-content|gc|cat|type|head|tail|more|less|rg|grep|egrep|fgrep|select-string|sls|git\s+(?:show|diff|log)|gh\s+(?:run|pr)\s+view)(?=$|\s)/i;
+const STATEMENT_SEPARATORS = new Set([";", "&&", "||", "\n"]);
+const REDIRECT_DISCARD_RE = /^2>(?:&1|[ \t]*(?:\/dev\/null|\$null))$/i;
 
-const POLL_COMMAND_RE = /^(?:gh\s+(?:pr\s+checks\b[^\n;&|]*--watch\b|run\s+watch\b)|watch\s+(?:-\S+\s+)*\S+|kubectl\s+[^\n;&|]*(?:--watch(?:=\S+|-only(?:=\S+)?)?|-w)(?=$|\s)|docker\s+(?:events\b|compose\s+ps\b[^\n;&|]*--watch\b))(?=$|\s)/i;
-const SHELL_POLL_LOOP_RE = /^(?:while|for|until)\b[\s\S]*\b(?:sleep|start-sleep)\b/i;
+const READER_CMDS = new Set([
+  "get-content",
+  "gc",
+  "cat",
+  "type",
+  "head",
+  "tail",
+  "more",
+  "less",
+  "rg",
+  "grep",
+  "egrep",
+  "fgrep",
+  "select-string",
+  "sls",
+]);
 
-const TEST_COMMAND_RE = /^(?:(?:npm|pnpm|yarn|bun)\s+(?:run\s+)?test(?::[\w-]+)?|(?:npx|pnpx|bunx)?\s*(?:tsx|node)\s+[^\n;&|]*--test|cargo\s+(?:\+\S+\s+)?(?:test|nextest\s+run)|(?:python3?|py|uv\s+run|poetry\s+run)?\s*pytest|python3?\s+-m\s+(?:pytest|unittest)|go\s+test|(?:npx|pnpx|bunx|pnpm|yarn)?\s*(?:vitest|jest|mocha|ava)|dotnet\s+test|ctest)(?=$|[\s;&|()'"])/i;
+const PIPE_CONSUMER_CMDS = new Set([
+  ...READER_CMDS,
+  "findstr",
+  "jq",
+  "awk",
+  "sed",
+]);
 
-function stripCommandBoilerplate(cmd: string): string {
-  // Drop comments and quoted strings containing only data? Keep command structure while ignoring heredocs/node -e bodies.
-  const trimmed = cmd.trim();
-  if (!trimmed) return "";
-  // Inline node/python script bodies are not test runners even if they mention "npm test" in strings.
-  if (/(?:^|\|\s*)node\s+(?:-e|-)\b/i.test(trimmed) || /^@['"]/m.test(trimmed)) return "";
-  return trimmed
-    .replace(/;\s*exit\s+(?:\$LASTEXITCODE|\$\?|\d+)\s*$/i, "")
-    .trim();
+const NAVIGATION_CMDS = new Set([
+  "cd",
+  "sl",
+  "set-location",
+  "push-location",
+  "pop-location",
+  "pushd",
+  "popd",
+  "export",
+  "exit",
+  "true",
+  ":",
+]);
+
+const PACKAGE_MANAGERS = new Set(["npm", "pnpm", "yarn", "bun"]);
+const PACKAGE_RUNNERS = new Set(["npx", "pnpx", "bunx"]);
+const JS_TEST_RUNNERS = new Set(["vitest", "jest", "mocha", "ava"]);
+const PYTHON_BINS = new Set(["python", "python3", "py"]);
+
+interface InspectSummary {
+  sawPoll: boolean;
+  sawTest: boolean;
+  hasLoop: boolean;
+  hasSleep: boolean;
 }
 
-export function classifyCommandIntent(cmd: string): CommandIntent | null {
-  const cleaned = stripCommandBoilerplate(cmd);
-  if (!cleaned) return null;
+function isGroupToken(tok: string): boolean {
+  return (
+    tok.length >= 2 &&
+    ((tok.startsWith("{") && tok.endsWith("}")) || (tok.startsWith("(") && tok.endsWith(")")))
+  );
+}
 
-  // Fail closed if any unquoted part of the command invokes a file reader/searcher (including inside if/for blocks).
-  const unquoted = cleaned.replace(/'[^']*'|"[^"]*"/g, " ");
-  if (EMBEDDED_READER_RE.test(unquoted)) return null;
-
-  // Check each top-level statement segment (outside simple pipelines into search/view commands).
-  const segments = cleaned.split(/(?:&&|\|\||;|\r?\n)+/).map(s => s.trim()).filter(Boolean);
-  if (!segments.length) return null;
-
-  let sawPoll = false;
-  let sawTest = false;
-  for (const seg of segments) {
-    // Strip leading cd / env assignments / call prefixes.
-    const body = seg
-      .replace(/^(?:(?:cd|sl|set-location|push-location)\s+\S+\s*)+/i, "")
-      .replace(/^(?:(?:\$env:[A-Za-z_]\w*\s*=\s*\S+|export\s+[A-Za-z_]\w*=\S+|[A-Za-z_]\w*=\S+|env|time|sudo)\s+)+/i, "")
-      .replace(/^&\s+/, "")
-      .trim();
-    if (!body) continue;
-    // Fail closed if ANY segment reads/searches files or logs so archived content is never folded as live test/poll output.
-    if (READ_OR_SEARCH_PREFIX_RE.test(body)) return null;
-    const pipeParts = body.split(/\|(?!\|)/);
-    if (pipeParts.length > 1 && /^\s*(?:rg|grep|select-string|sls|findstr|jq|awk|sed)\b/i.test(pipeParts[1]!)) return null;
-    if (POLL_COMMAND_RE.test(body)) sawPoll = true;
-    else if (TEST_COMMAND_RE.test(body) && !/--help\b|--version\b|-V\b/.test(body)) sawTest = true;
+function decodeTokenText(raw: string, platform: Platform): string {
+  const win = platform === "win32";
+  let out = "";
+  let quote = "";
+  for (let i = 0; i < raw.length; i++) {
+    const c = raw[i]!;
+    if (quote) {
+      if (c === quote) {
+        if (win && raw[i + 1] === c) {
+          out += c;
+          i++;
+        } else {
+          quote = "";
+        }
+      } else if (quote === '"' && (win ? c === "`" : c === "\\") && i + 1 < raw.length) {
+        out += raw[++i]!;
+      } else {
+        out += c;
+      }
+      continue;
+    }
+    if (c === "'" || c === '"') {
+      quote = c;
+      continue;
+    }
+    if ((win ? c === "`" : c === "\\") && i + 1 < raw.length) {
+      out += raw[++i]!;
+      continue;
+    }
+    out += c;
   }
+  return out;
+}
 
-  if (sawPoll || (!sawTest && SHELL_POLL_LOOP_RE.test(cleaned))) {
+function normalizeBaseCommand(word: string): string {
+  const trimmed = word.replace(/^.*[\\/]/, "").toLowerCase();
+  return trimmed.replace(/\.(?:exe|cmd|bat|ps1)$/, "");
+}
+
+function splitByToken(tokens: readonly string[], sep: string | ReadonlySet<string>): string[][] {
+  const isSep = typeof sep === "string" ? (t: string) => t === sep : (t: string) => sep.has(t);
+  const parts: string[][] = [];
+  let cur: string[] = [];
+  for (const tok of tokens) {
+    if (isSep(tok)) {
+      parts.push(cur);
+      cur = [];
+    } else {
+      cur.push(tok);
+    }
+  }
+  parts.push(cur);
+  return parts;
+}
+
+function isInlineNodeEval(baseCmd: string, args: readonly string[]): boolean {
+  if (baseCmd !== "node") return false;
+  for (const arg of args) {
+    if (arg === "--") break;
+    if (
+      arg === "-e" ||
+      arg === "--eval" ||
+      arg.startsWith("--eval=") ||
+      arg === "-p" ||
+      arg === "--print" ||
+      arg.startsWith("--print=") ||
+      arg === "-"
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function isReaderInvocation(baseCmd: string, args: readonly string[]): boolean {
+  if (READER_CMDS.has(baseCmd)) return true;
+  if (baseCmd === "git") {
+    const sub = args.find((a) => !a.startsWith("-"))?.toLowerCase();
+    return sub === "show" || sub === "diff" || sub === "log";
+  }
+  if (baseCmd === "gh") {
+    const subs = args.filter((a) => !a.startsWith("-")).map((a) => a.toLowerCase());
+    return (subs[0] === "run" || subs[0] === "pr") && subs[1] === "view";
+  }
+  return false;
+}
+
+function matchPollCommand(baseCmd: string, args: readonly string[]): "poll" | "reader" | null {
+  const lower = args.map((a) => a.toLowerCase());
+  if (baseCmd === "gh") {
+    if (lower[0] === "pr" && lower[1] === "checks" && lower.includes("--watch")) return "poll";
+    if (lower[0] === "run" && lower[1] === "watch") return "poll";
+    return null;
+  }
+  if (baseCmd === "watch") {
+    let i = 0;
+    while (i < args.length) {
+      const a = args[i]!;
+      if (a === "--") {
+        i++;
+        break;
+      }
+      if (a === "-n" || a === "--interval") {
+        i += 2;
+        continue;
+      }
+      if (a.startsWith("-")) {
+        i++;
+        continue;
+      }
+      break;
+    }
+    if (i >= args.length) return null;
+    if (lower.includes("--help") || lower.includes("--version") || args.includes("-v")) return null;
+    const targetCmd = normalizeBaseCommand(args[i]!);
+    const targetArgs = args.slice(i + 1);
+    if (isReaderInvocation(targetCmd, targetArgs) || isInlineNodeEval(targetCmd, targetArgs)) {
+      return "reader";
+    }
     return "poll";
   }
-  return sawTest ? "test" : null;
+  if (baseCmd === "kubectl") {
+    const hasWatch = lower.some(
+      (a) =>
+        a === "-w" ||
+        a === "--watch" ||
+        a.startsWith("--watch=") ||
+        a === "--watch-only" ||
+        a.startsWith("--watch-only="),
+    );
+    return hasWatch ? "poll" : null;
+  }
+  if (baseCmd === "docker") {
+    if (lower[0] === "events") return "poll";
+    if (lower[0] === "compose" && lower[1] === "ps" && lower.includes("--watch")) return "poll";
+  }
+  return null;
+}
+
+function isTestCommand(cmdLower: string, args: readonly string[]): boolean {
+  if (args.some((a) => a === "-V" || /^--(?:help|version)$/i.test(a))) return false;
+  const lower = args.map((a) => a.toLowerCase());
+
+  if (PACKAGE_MANAGERS.has(cmdLower)) {
+    const first = lower[0];
+    if (first === "test" || (first && /^test:[\w-]+$/.test(first))) return true;
+    if (first === "run" && (lower[1] === "test" || (lower[1] && /^test:[\w-]+$/.test(lower[1])))) {
+      return true;
+    }
+    if ((cmdLower === "pnpm" || cmdLower === "yarn") && first && JS_TEST_RUNNERS.has(first)) {
+      return true;
+    }
+    if (
+      (cmdLower === "pnpm" || cmdLower === "yarn") &&
+      (first === "exec" || first === "dlx") &&
+      lower[1] &&
+      JS_TEST_RUNNERS.has(lower[1])
+    ) {
+      return true;
+    }
+    return false;
+  }
+
+  if (PACKAGE_RUNNERS.has(cmdLower)) {
+    let i = 0;
+    while (i < lower.length && (lower[i] === "-y" || lower[i] === "--yes" || lower[i] === "--no-install")) {
+      i++;
+    }
+    const tool = lower[i];
+    if (!tool) return false;
+    if (JS_TEST_RUNNERS.has(tool)) return true;
+    if (tool === "tsx" || tool === "node") return lower.slice(i + 1).includes("--test");
+    return false;
+  }
+
+  if (cmdLower === "tsx" || cmdLower === "node") {
+    return lower.includes("--test");
+  }
+
+  if (cmdLower === "cargo") {
+    const i = lower[0]?.startsWith("+") ? 1 : 0;
+    return lower[i] === "test" || (lower[i] === "nextest" && lower[i + 1] === "run");
+  }
+
+  if (cmdLower === "pytest" || JS_TEST_RUNNERS.has(cmdLower) || cmdLower === "ctest") {
+    return true;
+  }
+
+  if ((cmdLower === "uv" || cmdLower === "poetry") && lower[0] === "run" && lower[1] === "pytest") {
+    return true;
+  }
+
+  if (PYTHON_BINS.has(cmdLower)) {
+    return (
+      lower[0] === "pytest" ||
+      (lower[0] === "-m" && (lower[1] === "pytest" || lower[1] === "unittest"))
+    );
+  }
+
+  if (cmdLower === "go" || cmdLower === "dotnet") {
+    return lower[0] === "test";
+  }
+
+  return false;
+}
+
+function stripStagePrefixes(
+  stage: readonly string[],
+  platform: Platform,
+  summary: InspectSummary,
+): { argv: string[]; skipStage: boolean } {
+  let i = 0;
+  while (i < stage.length) {
+    const raw = stage[i]!;
+    if (raw === "&") {
+      i++;
+      continue;
+    }
+    // Bash inline VAR=value prefix.
+    if (/^[A-Za-z_]\w*=/.test(raw)) {
+      i++;
+      continue;
+    }
+    // PowerShell $var = ... or $env:VAR = ... assignment statement.
+    if (/^\$(?:env:)?[A-Za-z_]\w*=/i.test(raw) || (/^\$(?:env:)?[A-Za-z_]\w*$/i.test(raw) && stage[i + 1] === "=")) {
+      return { argv: [], skipStage: true };
+    }
+    if (isGroupToken(raw)) break;
+
+    const head = decodeTokenText(raw, platform).toLowerCase();
+    if (head === "for" || head === "while" || head === "until") {
+      summary.hasLoop = true;
+      if (head === "for") return { argv: [], skipStage: true };
+      i++;
+      if (stage[i] === "!") i++;
+      continue;
+    }
+    if (head === "if" || head === "elif" || head === "elseif") {
+      i++;
+      if (stage[i] === "!") i++;
+      if (stage[i] && isGroupToken(stage[i]!)) return { argv: [], skipStage: true };
+      continue;
+    }
+    if (head === "do" || head === "then" || head === "else") {
+      i++;
+      continue;
+    }
+    if (head === "done" || head === "fi") {
+      i++;
+      if (i >= stage.length) return { argv: [], skipStage: true };
+      continue;
+    }
+    if (head === "time") {
+      i++;
+      if (stage[i] === "-p") i++;
+      continue;
+    }
+    if (head === "env") {
+      i++;
+      while (i < stage.length) {
+        const opt = stage[i]!;
+        if (opt === "-i" || opt === "-0" || opt.startsWith("--unset=") || /^[A-Za-z_]\w*=/.test(opt)) {
+          i++;
+        } else if (opt === "-u") {
+          i += 2;
+        } else {
+          break;
+        }
+      }
+      continue;
+    }
+    if (head === "sudo") {
+      i++;
+      while (i < stage.length) {
+        const opt = stage[i]!;
+        if (opt === "-E" || opt === "-n" || opt === "-H" || opt === "-S" || opt.startsWith("--preserve-env")) {
+          i++;
+        } else if (opt === "-u") {
+          i += 2;
+        } else {
+          break;
+        }
+      }
+      continue;
+    }
+    break;
+  }
+  return { argv: stage.slice(i), skipStage: false };
+}
+
+function inspectSource(source: string, platform: Platform, depth: number): InspectSummary | null {
+  if (depth > MAX_GROUP_DEPTH) return null;
+  const tokens = tokenizeForInspection(source, platform);
+  if (!tokens) return null;
+
+  const summary: InspectSummary = {
+    sawPoll: false,
+    sawTest: false,
+    hasLoop: false,
+    hasSleep: false,
+  };
+
+  const statements = splitByToken(tokens, STATEMENT_SEPARATORS);
+  for (const stmt of statements) {
+    if (stmt.length === 0) continue;
+    const pipeStages = splitByToken(stmt, "|");
+    if (pipeStages.length > 1 && pipeStages.some((s) => s.length === 0)) return null;
+
+    for (let stageIndex = 0; stageIndex < pipeStages.length; stageIndex++) {
+      const stage = pipeStages[stageIndex]!.filter((tok) => !REDIRECT_DISCARD_RE.test(tok));
+      if (stage.length === 0) continue;
+
+      // Recursively inspect every {...} and (...) group token in any position before skipping assignments/conditionals.
+      let standaloneSubshellSummary: InspectSummary | null = null;
+      for (const tok of stage) {
+        if (!isGroupToken(tok)) continue;
+        const inner = inspectSource(tok.slice(1, -1), platform, depth + 1);
+        if (!inner) return null;
+        if (inner.hasSleep) summary.hasSleep = true;
+        if (stage.length === 1 && tok.startsWith("(")) standaloneSubshellSummary = inner;
+      }
+      if (standaloneSubshellSummary) {
+        if (standaloneSubshellSummary.sawPoll) summary.sawPoll = true;
+        if (standaloneSubshellSummary.sawTest) summary.sawTest = true;
+        if (standaloneSubshellSummary.hasLoop) summary.hasLoop = true;
+        continue;
+      }
+
+      const { argv, skipStage } = stripStagePrefixes(stage, platform, summary);
+      if (skipStage || argv.length === 0) continue;
+      if (argv.every(isGroupToken)) continue;
+
+      const decoded = argv.map((tok) => decodeTokenText(tok, platform));
+      const cmdLower = decoded[0]!.toLowerCase();
+      const baseCmd = normalizeBaseCommand(decoded[0]!);
+      const args = decoded.slice(1);
+
+      if (NAVIGATION_CMDS.has(cmdLower)) continue;
+      if (isInlineNodeEval(baseCmd, args)) return null;
+      if (isReaderInvocation(baseCmd, args)) return null;
+      if (stageIndex >= 1 && PIPE_CONSUMER_CMDS.has(baseCmd)) return null;
+
+      if (cmdLower === "sleep" || cmdLower === "start-sleep") {
+        summary.hasSleep = true;
+        continue;
+      }
+
+      const pollMatch = matchPollCommand(baseCmd, args);
+      if (pollMatch === "reader") return null;
+      if (pollMatch === "poll") {
+        summary.sawPoll = true;
+        continue;
+      }
+
+      if (isTestCommand(baseCmd, args)) {
+        summary.sawTest = true;
+      }
+    }
+  }
+
+  return summary;
+}
+
+export function classifyCommandIntent(cmd: string, platform: Platform = process.platform): CommandIntent | null {
+  const trimmed = cmd.trim();
+  if (!trimmed) return null;
+  const summary = inspectSource(trimmed, platform, 0);
+  if (!summary) return null;
+  if (summary.sawPoll || (!summary.sawTest && summary.hasLoop && summary.hasSleep)) {
+    return "poll";
+  }
+  return summary.sawTest ? "test" : null;
 }
 
 function formatTokens(bytes: number): string {

@@ -16,7 +16,8 @@ export function numberArg(s: string | undefined): number {
 
 // Preserve spelling and quoting until the command grammar assigns each word a role.
 // Groups remain opaque to the outer pipeline; only their own grammar can open them.
-export function tokenize(source: string, platform: Platform): string[] {
+function scanTokens(source: string, platform: Platform, mode: "strict" | "inspect"): string[] {
+  const inspect = mode === "inspect";
   supported(!/[\0-\x08\x0b\x0c\x0e-\x1f]/.test(source));
   const win = platform === "win32";
   // PowerShell treats Unicode curly quotes as interchangeable string delimiters even inside ASCII quotes.
@@ -35,7 +36,24 @@ export function tokenize(source: string, platform: Platform): string[] {
       if (c === quote) {
         if (win && source[i + 1] === c) i++;
         else quote = "";
-      } else if (quote === '"' && (win ? c === tick : c === "\\")) i++;
+      } else if (quote === '"') {
+        if (win ? c === tick : c === "\\") i++;
+        else if (inspect) {
+          supported(!(c === "$" && source[i + 1] === "(") && (win || c !== tick));
+        }
+      }
+      continue;
+    }
+    if (
+      inspect &&
+      c === "@" &&
+      (source[i + 1] === "'" || source[i + 1] === '"') &&
+      /^[ \t]*(?:\r?\n|$)/.test(source.slice(i + 2))
+    ) {
+      supported(false);
+    }
+    if (inspect && c === "#" && (stack.length ? /[\s{(|;&]/.test(source[i - 1]!) : start < 0)) {
+      while (i + 1 < source.length && source[i + 1] !== "\n" && source[i + 1] !== "\r") i++;
       continue;
     }
     if (c === "'" || c === '"') {
@@ -66,12 +84,18 @@ export function tokenize(source: string, platform: Platform): string[] {
     }
     supported(c !== tick && !(c === "$" && source[i + 1] === "("));
     if (c === "{" || c === "(") {
-      if (start < 0) start = i;
+      if (inspect && !stack.length) {
+        end(i);
+        start = i;
+      } else if (start < 0) {
+        start = i;
+      }
       stack.push(c === "{" ? "}" : ")");
       continue;
     }
     if (c === "}" || c === ")") {
       supported(stack.pop() === c);
+      if (inspect && !stack.length) end(i + 1);
       continue;
     }
     if (stack.length) continue;
@@ -87,19 +111,58 @@ export function tokenize(source: string, platform: Platform): string[] {
         i += discard[0].length - 1;
         continue;
       }
+      if (inspect && /^2>&1(?=$|[\s|;&])/.test(source.slice(i))) {
+        tokens.push("2>&1");
+        i += 3;
+        continue;
+      }
     }
-    supported(!"<>".includes(c) && c !== "#" && !(c === "|" && /[|&]/.test(source[i + 1] ?? " ")));
+    supported(
+      !"<>".includes(c) &&
+        c !== "#" &&
+        !(c === "|" && (inspect ? source[i + 1] === "&" : /[|&]/.test(source[i + 1] ?? " "))),
+    );
     if ("|;&".includes(c)) {
-      end(i);
       if (c === "&") {
-        supported(source[++i] === "&");
-        tokens.push("&&");
-      } else tokens.push(c);
+        if (source[i + 1] === "&") {
+          end(i);
+          i++;
+          tokens.push("&&");
+        } else {
+          const prev = tokens.at(-1);
+          supported(
+            inspect &&
+              start < 0 &&
+              (source[i + 1] === " " || source[i + 1] === "\t") &&
+              (prev === undefined || prev === ";" || prev === "&&" || prev === "||" || prev === "\n" || prev === "|"),
+          );
+          tokens.push("&");
+        }
+      } else if (inspect && c === "|" && source[i + 1] === "|") {
+        end(i);
+        i++;
+        tokens.push("||");
+      } else {
+        end(i);
+        tokens.push(c);
+      }
     } else if (start < 0) start = i;
   }
   supported(!quote && !stack.length);
   end(source.length);
   return tokens;
+}
+
+export function tokenize(source: string, platform: Platform): string[] {
+  return scanTokens(source, platform, "strict");
+}
+
+export function tokenizeForInspection(source: string, platform: Platform): string[] | null {
+  try {
+    return scanTokens(source, platform, "inspect");
+  } catch {
+    return null;
+  }
 }
 
 // Decode a literal argument without invoking the shell. Callers explicitly opt into
