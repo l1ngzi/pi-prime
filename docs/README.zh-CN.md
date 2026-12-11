@@ -1,6 +1,6 @@
 # pi-prime (π′)
 
-[English](README.md) · **简体中文**
+[English](../README.md) · **简体中文**
 
 **面向 [Pi](https://pi.dev) 的 Rust + TypeScript 核心底座增强包——零额外工具，零运行时 npm 依赖。**
 
@@ -72,9 +72,9 @@ pi install npm:pi-prime
 <details>
 <summary>测试方法与公开流水线说明</summary>
 
-- **三家同台流水线**（[`.github/workflows/benchmark-harnesses.yml`](.github/workflows/benchmark-harnesses.yml)）：现场从 npm 安装 `pi-prime@0.1.20`、`@openai/codex@0.175.0`（`--dangerously-bypass-approvals-and-sandbox`）与 `@anthropic-ai/claude-code@2.1.337`（`--dangerously-skip-permissions --tools Bash,Grep,Glob`）。每项任务单独起干净会话（1 次预热 + 5 次计时），对称测量 `tool_call → tool_result` 真实耗时。
+- **三家同台流水线**（[`.github/workflows/benchmark-harnesses.yml`](../.github/workflows/benchmark-harnesses.yml)）：现场从 npm 安装 `pi-prime@0.1.20`、`@openai/codex@0.175.0`（`--dangerously-bypass-approvals-and-sandbox`）与 `@anthropic-ai/claude-code@2.1.337`（`--dangerously-skip-permissions --tools Bash,Grep,Glob`）。每项任务单独起干净会话（1 次预热 + 5 次计时），对称测量 `tool_call → tool_result` 真实耗时。
 - **`5000` 次 `\r` 进度条噪声（原始输出 270 KB）**：`pi-prime` 折叠后仅向模型回传 **75 B**（约 19 tokens）；Claude Code 撑爆输出上限写盘 265 KB 并回传 **2235–2263 B**；Codex CLI 回传 **10213 B** 原始 `\r` 刷新并触发 67733-token 截断警告。
-- **Shell 透明快路径流水线**（[`.github/workflows/benchmark.yml`](.github/workflows/benchmark.yml)）：同命令对比原生 `pwsh` / `bash` / `grep` / `find` / `du` / `rg`，校验完整溢出日志的行数与退出码一致性，并实测 TUI 脱敏耗时（49 KB / 200 API Key + 200 JWT 耗时 `1.78–2.46 ms`，0 泄漏）。
+- **Shell 透明快路径流水线**（[`.github/workflows/benchmark.yml`](../.github/workflows/benchmark.yml)）：同命令对比原生 `pwsh` / `bash` / `grep` / `find` / `du` / `rg`，校验完整溢出日志的行数与退出码一致性，并实测 TUI 脱敏耗时（49 KB / 200 API Key + 200 JWT 耗时 `1.78–2.46 ms`，0 泄漏）。
 
 </details>
 
@@ -184,4 +184,4 @@ npm test                                                        # 重新编译 b
 
 ---
 
-[更新日志](CHANGELOG.md) · 基于 [Apache-2.0](LICENSE) 开源 · 上游声明见 [NOTICE](NOTICE) 与 [THIRD-PARTY-NOTICES.txt](THIRD-PARTY-NOTICES.txt) *（Windows 终端实现包含衍生自 OpenAI Codex Apache-2.0 与 WezTerm ConPTY MIT 的代码）*。
+[更新日志](../CHANGELOG.md) · 基于 [Apache-2.0](../LICENSE) 开源 · 上游声明见 [NOTICE](../NOTICE) 与 [THIRD-PARTY-NOTICES.txt](../THIRD-PARTY-NOTICES.txt) *（Windows 终端实现包含衍生自 OpenAI Codex Apache-2.0 与 WezTerm ConPTY MIT 的代码）*。

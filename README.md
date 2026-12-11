@@ -1,6 +1,6 @@
 # pi-prime (π′)
 
-**English** · [简体中文](README.zh-CN.md)
+**English** · [简体中文](https://github.com/l1ngzi/pi-prime/blob/main/docs/README.zh-CN.md)
 
 **A Rust + TypeScript foundation upgrade for [Pi](https://pi.dev) — zero extra tools, zero runtime npm dependencies.**
 
