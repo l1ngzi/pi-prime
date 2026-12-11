@@ -51,6 +51,17 @@ fn eventually(mut check: impl FnMut() -> bool) {
     }
 }
 
+fn detach_watcher_when_ready(ws: &Arc<WorkspaceIndex>) {
+    // Stop live OS watcher callbacks once Ready so delayed setup events (such as
+    // macOS FSEvents for `.git/info/exclude`) cannot race with synthetic dirty tests.
+    eventually(|| {
+        ws.watcher.lock().unwrap().take();
+        let _ = std::mem::take(&mut *ws.dirty.lock().unwrap());
+        ws.state.lock().unwrap().phase == Phase::Ready && ws.watcher.lock().unwrap().is_none()
+    });
+    let _ = std::mem::take(&mut *ws.dirty.lock().unwrap());
+}
+
 #[test]
 fn directory_events_refresh_leaves_without_full_reconcile() {
     let t = Temp::new();
@@ -60,6 +71,7 @@ fn directory_events_refresh_leaves_without_full_reconcile() {
     let m = WorkspaceManager::new().unwrap();
     eventually(|| warm_files(&m, &t.0).is_some());
     let ws = m.active().into_iter().next().unwrap();
+    detach_watcher_when_ready(&ws);
 
     // Simulate a delayed directory-level event (as emitted by macOS FSEvents or
     // Windows ReadDirectoryChangesW) after a leaf file edit.
@@ -156,6 +168,7 @@ fn replaced_directories_and_root_trigger_reconcile_and_refresh_honors_cancel() {
     });
 
     // Cancelling a directory refresh preserves the dirty path for the next caller.
+    detach_watcher_when_ready(&ws);
     let many_dir = repo.join("pkg");
     for i in 0..16 {
         fs::write(many_dir.join(format!("extra_{i}.txt")), "cancel_resume_tok").unwrap();
@@ -343,7 +356,21 @@ fn nested_repositories_restart_ignore_precedence_and_nonrepos_honor_rules() {
     let m = WorkspaceManager::new().unwrap();
     let opts = grep_opts(true);
     for pass in 0..2 {
-        let res = shell_grep(&m, &t.0, "marker", &opts, &RUN).unwrap();
+        let res = if pass == 0 {
+            shell_grep(&m, &t.0, "marker", &opts, &RUN).unwrap()
+        } else {
+            let mut warm = None;
+            eventually(|| {
+                let candidate = shell_grep(&m, &t.0, "marker", &opts, &RUN).unwrap();
+                if candidate.indexed {
+                    warm = Some(candidate);
+                    true
+                } else {
+                    false
+                }
+            });
+            warm.unwrap()
+        };
         let mut paths: Vec<_> = res.rows.iter().map(|r| r.path.as_str()).collect();
         paths.sort_unstable();
         assert_eq!(
