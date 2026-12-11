@@ -41,11 +41,16 @@ test("classifyCommandIntent gates strictly on test and polling producers while r
     "watch -n 2 kubectl get pods",
     "docker events",
     "docker compose ps --watch",
-    "for ($i = 0; $i -lt 10; $i++) { gh pr checks 2; Start-Sleep -Seconds 5 }",
     "while true; do status; sleep 2; done",
   ]) {
-    assert.equal(classifyCommandIntent(cmd), "poll", cmd);
+    assert.equal(classifyCommandIntent(cmd, "win32"), "poll", `${cmd} (win32)`);
+    assert.equal(classifyCommandIntent(cmd, "linux"), "poll", `${cmd} (linux)`);
+    assert.equal(classifyCommandIntent(cmd, "darwin"), "poll", `${cmd} (darwin)`);
   }
+  assert.equal(
+    classifyCommandIntent("for ($i = 0; $i -lt 10; $i++) { gh pr checks 2; Start-Sleep -Seconds 5 }", "win32"),
+    "poll",
+  );
 
   for (const cmd of [
     "Get-Content checks.tsv",
