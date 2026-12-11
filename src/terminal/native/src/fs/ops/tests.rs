@@ -1,12 +1,12 @@
 use super::super::trigram;
 use super::super::workspace::WorkspaceManager;
+use super::du::*;
+use super::grep::*;
+use super::*;
+use crate::fs::tests::Temp;
 use std::fs;
 use std::sync::atomic::AtomicBool;
 use std::time::Instant;
-use crate::fs::tests::Temp;
-use super::*;
-use super::du::*;
-use super::grep::*;
 static RUN: AtomicBool = AtomicBool::new(false);
 
 #[test]
@@ -296,8 +296,7 @@ fn large_text_with_unique_matches_is_searchable_when_warm() {
     let m = WorkspaceManager::new().unwrap();
     let deadline = Instant::now() + std::time::Duration::from_secs(12);
     loop {
-        let result =
-            grep(&m, &t.0, "unique-at-the-end", &GrepOptions::default(), &RUN).unwrap();
+        let result = grep(&m, &t.0, "unique-at-the-end", &GrepOptions::default(), &RUN).unwrap();
         assert_eq!(result.matches, 1);
         assert_eq!(result.lines[0].line_number, 2);
         if result.indexed {

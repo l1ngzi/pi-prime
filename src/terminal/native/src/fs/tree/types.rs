@@ -5,7 +5,6 @@ use serde::{Deserialize, Serialize};
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 
-
 pub(in crate::fs) const INLINE_DIRS: usize = 64;
 pub(super) const MAX_PARALLEL_DISK_WALKS: usize = 4;
 pub(super) const STREAMING_SPILL_FLUSH_BYTES: usize = 64 * 1024;

@@ -1,6 +1,6 @@
-use super::*;
-use super::super::ntfs_mft::{self};
 use super::super::PIPE_NAME;
+use super::super::ntfs_mft::{self};
+use super::*;
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use serde_json::{Value, json};
 use std::ffi::{OsStr, OsString};
@@ -15,10 +15,7 @@ use std::sync::{
 };
 use std::time::{Duration, Instant};
 use winapi::shared::winerror::*;
-use winapi::um::{
-    processthreadsapi::*, synchapi::*, winnt::*,
-    winsvc::*,
-};
+use winapi::um::{processthreadsapi::*, synchapi::*, winnt::*, winsvc::*};
 
 use super::client::MftClient;
 use super::ipc::serve;

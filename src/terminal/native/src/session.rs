@@ -1,9 +1,9 @@
+#[cfg(unix)]
+use crate::unix;
 use crate::{
     MAX_ERROR_CHARS, MAX_LOG_BYTES, SCRIPT_THRESHOLD, ScriptFile, bounded, direct, emit, output,
     shell_args, utf8_floor_boundary, wake,
 };
-#[cfg(unix)]
-use crate::unix;
 #[cfg(windows)]
 use crate::{extended_windows_path, resolve_windows_cwd, win, windows_input};
 use anyhow::{Context, Result, bail};

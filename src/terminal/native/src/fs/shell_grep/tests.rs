@@ -1,8 +1,8 @@
 use super::super::workspace::WorkspaceManager;
-use std::sync::atomic::AtomicBool;
-use super::*;
 use super::scan::*;
+use super::*;
 use crate::fs::tests::Temp;
+use std::sync::atomic::AtomicBool;
 
 #[test]
 fn bom_crlf_and_regex_anchors_match_in_buffered_and_streaming_files() {

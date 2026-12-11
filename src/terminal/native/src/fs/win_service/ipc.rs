@@ -1,9 +1,9 @@
-use super::*;
 #[cfg(test)]
 use super::super::PIPE_NAME;
 use super::super::ntfs_mft::{self, NtfsVolumeManager, QueryPolicy};
 use super::super::ops::DuOptions;
 use super::super::tree::{TreeQueryOptions, TreeQueryResult};
+use super::*;
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -20,8 +20,7 @@ use std::sync::{
 use std::time::{Duration, Instant};
 use winapi::shared::winerror::*;
 use winapi::um::{
-    fileapi::*, namedpipeapi::*,
-    processthreadsapi::*, securitybaseapi::*, winbase::*, winnt::*,
+    fileapi::*, namedpipeapi::*, processthreadsapi::*, securitybaseapi::*, winbase::*, winnt::*,
 };
 
 use super::win_api::*;
@@ -104,7 +103,11 @@ pub(super) struct Answer<T> {
     ok: bool,
     result: T,
 }
-pub(super) fn answer<T: Serialize>(w: &mut impl Write, id: u64, result: Result<Option<T>>) -> Result<()> {
+pub(super) fn answer<T: Serialize>(
+    w: &mut impl Write,
+    id: u64,
+    result: Result<Option<T>>,
+) -> Result<()> {
     match result {
         Ok(result) => send(
             w,
@@ -209,7 +212,11 @@ impl CallerAuth {
     }
 }
 
-pub(super) fn verify_handle_identity(handle: &OwnedHandle, serial: u64, reference: u64) -> Result<()> {
+pub(super) fn verify_handle_identity(
+    handle: &OwnedHandle,
+    serial: u64,
+    reference: u64,
+) -> Result<()> {
     let mut info = std::mem::MaybeUninit::uninit();
     ok(unsafe { GetFileInformationByHandle(handle.as_raw_handle().cast(), info.as_mut_ptr()) })?;
     let info = unsafe { info.assume_init() };
@@ -583,7 +590,6 @@ pub(super) fn handle(
         client.busy.store(false, Ordering::Relaxed);
     }
 }
-
 
 pub(super) fn serve(
     name: &str,

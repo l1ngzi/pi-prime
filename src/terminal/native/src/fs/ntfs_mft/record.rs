@@ -1,15 +1,12 @@
-use super::*;
 use super::super::ops::Totals;
 use super::super::platform::DirEntryInfo;
 use super::super::tree::RawEntryView;
+use super::*;
 use anyhow::{Context, Result, ensure};
 use std::ffi::OsString;
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::path::{Component, Path, Prefix};
-use winapi::um::{
-    stringapiset::CompareStringOrdinal, winnt::*,
-};
-
+use winapi::um::{stringapiset::CompareStringOrdinal, winnt::*};
 
 pub(super) fn field<const N: usize>(buf: &[u8], at: usize) -> Result<[u8; N]> {
     buf.get(at..)
@@ -34,7 +31,6 @@ pub(super) fn slice(b: &[u8], at: usize, len: usize) -> Result<&[u8]> {
         .and_then(|s| s.get(..len))
         .context("Invalid NTFS attribute bounds")
 }
-
 
 pub(super) fn drive(path: &Path) -> Result<u8> {
     let mut components = path.components();
@@ -128,7 +124,10 @@ pub(super) fn fixup(record: &mut [u8], sector: usize, from_driver: bool) -> Resu
     Ok(())
 }
 
-pub(super) fn attributes(record: &[u8], mut visit: impl FnMut(u32, &[u8]) -> Result<()>) -> Result<()> {
+pub(super) fn attributes(
+    record: &[u8],
+    mut visit: impl FnMut(u32, &[u8]) -> Result<()>,
+) -> Result<()> {
     let used = dword(record, 24)? as usize;
     let mut p = word(record, 20)? as usize;
     ensure!(
@@ -278,7 +277,11 @@ pub(super) struct Parsed {
     pub(super) base: u64,
     pub(super) node: MftNode,
 }
-pub(super) fn parse_record(record: &mut [u8], sector: usize, driver: bool) -> Result<Option<Parsed>> {
+pub(super) fn parse_record(
+    record: &mut [u8],
+    sector: usize,
+    driver: bool,
+) -> Result<Option<Parsed>> {
     if record.get(..4) != Some(b"FILE") || word(record, 22)? & 1 == 0 {
         return Ok(None);
     }

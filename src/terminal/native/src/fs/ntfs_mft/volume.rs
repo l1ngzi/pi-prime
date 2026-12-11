@@ -1,5 +1,5 @@
-use super::*;
 use super::super::check_cancel;
+use super::*;
 use anyhow::{Context, Result, bail, ensure};
 use rayon::prelude::*;
 use std::collections::HashSet;
@@ -8,12 +8,10 @@ use std::io;
 use std::os::windows::fs::FileExt;
 use std::os::windows::io::{AsRawHandle, FromRawHandle};
 use std::ptr::null_mut;
-use std::sync::{
-    Mutex, OnceLock,
-    atomic::AtomicBool,
-};
+use std::sync::{Mutex, OnceLock, atomic::AtomicBool};
 use winapi::um::{
-    fileapi::*, handleapi::INVALID_HANDLE_VALUE, ioapiset::DeviceIoControl, winbase::FILE_FLAG_SEQUENTIAL_SCAN, winioctl::*, winnt::*,
+    fileapi::*, handleapi::INVALID_HANDLE_VALUE, ioapiset::DeviceIoControl,
+    winbase::FILE_FLAG_SEQUENTIAL_SCAN, winioctl::*, winnt::*,
 };
 
 use super::index::*;
@@ -324,7 +322,12 @@ impl Volume {
         }
         Ok(())
     }
-    pub(super) fn stream(&self, runs: &[MftRun], mut offset: u64, mut out: &mut [u8]) -> Result<()> {
+    pub(super) fn stream(
+        &self,
+        runs: &[MftRun],
+        mut offset: u64,
+        mut out: &mut [u8],
+    ) -> Result<()> {
         let mut i = runs
             .partition_point(|r| r.vcn <= offset / self.cluster)
             .saturating_sub(1);

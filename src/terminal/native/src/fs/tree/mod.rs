@@ -15,7 +15,7 @@ pub(super) use accumulator::{Accumulator, normalized};
 pub(super) use accumulator::{MatchedRaw, RawEntryView};
 pub(super) use query::Query;
 pub use query::tree_query;
-pub(super) use types::{DiskWalkGuard, Excludes, INLINE_DIRS};
-pub use types::{GlobFilter, TreeQueryOptions, TreeQueryResult};
 #[cfg(test)]
 pub(super) use types::Predicate;
+pub(super) use types::{DiskWalkGuard, Excludes, INLINE_DIRS};
+pub use types::{GlobFilter, TreeQueryOptions, TreeQueryResult};

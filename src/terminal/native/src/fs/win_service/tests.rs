@@ -1,6 +1,13 @@
+use super::super::ntfs_mft::tests::fixture_manager;
 use super::super::ntfs_mft::{self, MftTreeEntry};
 use super::super::ops::{Du, DuOptions};
 use super::super::tree::{TreeQueryOptions, TreeQueryResult};
+use super::client::*;
+use super::ipc::*;
+use super::lifecycle::*;
+use super::scm::*;
+use super::win_api::*;
+use super::*;
 use serde_json::{Value, json};
 use std::ffi::{OsStr, OsString};
 use std::io::{self};
@@ -8,6 +15,7 @@ use std::os::windows::ffi::OsStringExt;
 use std::os::windows::io::AsRawHandle;
 use std::path::{Path, PathBuf};
 use std::ptr::null_mut;
+use std::sync::Barrier;
 use std::sync::{
     Arc, Mutex,
     atomic::{AtomicBool, Ordering},
@@ -15,17 +23,7 @@ use std::sync::{
 };
 use std::time::{Duration, Instant};
 use winapi::shared::{sddl::*, winerror::*};
-use winapi::um::{
-    processthreadsapi::*, securitybaseapi::*, winnt::*,
-};
-use super::super::ntfs_mft::tests::fixture_manager;
-use super::*;
-use super::client::*;
-use super::ipc::*;
-use super::lifecycle::*;
-use super::scm::*;
-use super::win_api::*;
-use std::sync::Barrier;
+use winapi::um::{processthreadsapi::*, securitybaseapi::*, winnt::*};
 #[test]
 fn pipe_round_trip_concurrency_read_only_protocol_and_shutdown() {
     let nonce = std::time::SystemTime::now()
@@ -522,8 +520,7 @@ fn ping_info_reports_live_strict_acl_and_surrogate_paths_fail_closed() {
         while !*started {
             started = ready.1.wait(started).unwrap();
         }
-        let mut client =
-            MftClient::connect(&name, CONNECT_MS, Some(std::process::id())).unwrap();
+        let mut client = MftClient::connect(&name, CONNECT_MS, Some(std::process::id())).unwrap();
         let (ver, live_strict) = client
             .ping_info(Instant::now() + Duration::from_secs(5))
             .unwrap();

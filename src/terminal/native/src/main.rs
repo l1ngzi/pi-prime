@@ -1,20 +1,20 @@
 mod direct;
 mod fs;
 mod output;
+mod session;
 #[cfg(unix)]
 mod unix;
 #[cfg(windows)]
 mod win;
 #[cfg(windows)]
 mod windows_input;
-mod session;
 
-use session::{Session, spawn};
-#[cfg(windows)]
-use session::Utf8DirectSpec;
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, de::IgnoredAny};
 use serde_json::{Deserializer, Value, json};
+#[cfg(windows)]
+use session::Utf8DirectSpec;
+use session::{Session, spawn};
 use std::borrow::Cow;
 use std::collections::HashMap;
 #[cfg(windows)]
@@ -548,8 +548,8 @@ async fn bridge_main() -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
     use super::session::*;
+    use super::*;
     use portable_pty::PtySize;
     use std::sync::{Arc, Mutex};
     use tokio::sync::mpsc;

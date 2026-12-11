@@ -3,10 +3,10 @@ mod grep;
 #[cfg(test)]
 mod tests;
 
-pub(in crate::fs) use super::shell_grep::{ShellGrepOptions, shell_grep};
-pub(in crate::fs) use super::tree::{TreeQueryOptions, tree_query};
 use super::check_cancel;
 use super::platform;
+pub(in crate::fs) use super::shell_grep::{ShellGrepOptions, shell_grep};
+pub(in crate::fs) use super::tree::{TreeQueryOptions, tree_query};
 use super::workspace::WorkspaceManager;
 use anyhow::{Context, Result, ensure};
 use globset::{GlobBuilder, GlobMatcher};

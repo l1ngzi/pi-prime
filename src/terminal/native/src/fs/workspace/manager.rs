@@ -1,7 +1,5 @@
 use super::super::platform::{self};
-use super::super::trigram::{
-    QueryPlan, TrigramIndex,
-};
+use super::super::trigram::{QueryPlan, TrigramIndex};
 use super::super::{
     check_cancel, env_threads, index_pool_threads, logical_cpus, pool_sized, search_pool_threads,
 };
@@ -16,8 +14,8 @@ use std::sync::{
 };
 use std::time::{Duration, Instant};
 
-use super::*;
 use super::index::*;
+use super::*;
 
 pub struct WorkspaceManager {
     pub(super) cache: Mutex<VecDeque<(Instant, Arc<WorkspaceIndex>)>>,

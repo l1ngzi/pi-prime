@@ -1,5 +1,5 @@
-use super::super::platform::{self, DirEntryInfo};
 use super::super::check_cancel;
+use super::super::platform::{self, DirEntryInfo};
 use anyhow::Result;
 use notify::{RecommendedWatcher, RecursiveMode, Watcher};
 use rayon::prelude::*;

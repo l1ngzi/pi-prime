@@ -16,7 +16,6 @@ use winapi::um::{
     processthreadsapi::*, securitybaseapi::*, shellapi::*, synchapi::*, winbase::*, winnt::*,
 };
 
-
 pub(super) fn default_true() -> bool {
     true
 }

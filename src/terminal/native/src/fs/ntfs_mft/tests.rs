@@ -1,8 +1,8 @@
-use super::*;
 use super::super::ops::DuOptions;
 use super::super::platform::DirEntryInfo;
 use super::super::tree::TreeQueryOptions;
 use super::super::win_service::CallerAuth;
+use super::*;
 use anyhow::{Context, Result};
 use std::collections::{HashMap, HashSet};
 use std::io;
@@ -12,9 +12,7 @@ use std::sync::{
     atomic::{AtomicBool, Ordering},
 };
 use std::time::{Duration, Instant};
-use winapi::um::{
-    winioctl::*, winnt::*,
-};
+use winapi::um::{winioctl::*, winnt::*};
 
 use super::index::*;
 use super::manager::*;
@@ -615,9 +613,9 @@ impl VolumeIo for Device {
             }
             FSCTL_QUERY_USN_JOURNAL => {
                 disk.journal_queries += 1;
-                let j = disk.mark.ok_or_else(|| {
-                    io::Error::from_raw_os_error(ERROR_JOURNAL_NOT_ACTIVE as i32)
-                })?;
+                let j = disk
+                    .mark
+                    .ok_or_else(|| io::Error::from_raw_os_error(ERROR_JOURNAL_NOT_ACTIVE as i32))?;
                 q(out, 0, j.id);
                 q(out, 8, j.first);
                 q(out, 16, j.next);

@@ -374,20 +374,20 @@ fn detect_macos_storage(path: &Path) -> StorageKind {
     StorageKind::Ssd
 }
 
+#[cfg(test)]
+mod tests;
 #[cfg(unix)]
 mod unix;
 #[cfg(windows)]
 mod windows;
-#[cfg(test)]
-mod tests;
 
 #[cfg(unix)]
-pub use unix::{
-    entry_info, long_path, mtime_ns, ps_has_nonstandard_ascii_case, ps_sort_key,
-    scan_dir_entries, scan_dir_entries_fast,
-};
-#[cfg(unix)]
 pub(in crate::fs) use unix::UnixDirReader;
+#[cfg(unix)]
+pub use unix::{
+    entry_info, long_path, mtime_ns, ps_has_nonstandard_ascii_case, ps_sort_key, scan_dir_entries,
+    scan_dir_entries_fast,
+};
 
 #[cfg(windows)]
 pub fn scan_dir_entries_fast(dir: &Path, need_metadata: bool) -> io::Result<Vec<DirEntryInfo>> {

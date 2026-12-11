@@ -23,7 +23,12 @@ pub(super) struct Ranked {
     pub(super) entry: TreeQueryEntry,
 }
 impl Ranked {
-    pub(super) fn cmp_parts(key: &SortKey, order: &[usize], descending: bool, other: &Self) -> Ordering {
+    pub(super) fn cmp_parts(
+        key: &SortKey,
+        order: &[usize],
+        descending: bool,
+        other: &Self,
+    ) -> Ordering {
         let cmp = key.cmp(&other.key);
         (if descending { cmp.reverse() } else { cmp }).then_with(|| order.cmp(&other.order))
     }
@@ -191,7 +196,11 @@ impl<'a> RawEntryView<'a> {
     }
 }
 #[cfg(windows)]
-pub(super) fn record_group_ext_utf16(groups: &mut BTreeMap<String, GroupRow>, name_utf16: &[u16], size: u64) {
+pub(super) fn record_group_ext_utf16(
+    groups: &mut BTreeMap<String, GroupRow>,
+    name_utf16: &[u16],
+    size: u64,
+) {
     let ext_slice = name_utf16
         .iter()
         .rposition(|&u| u == 46)

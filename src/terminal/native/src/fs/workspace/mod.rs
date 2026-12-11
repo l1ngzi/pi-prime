@@ -3,11 +3,11 @@ mod manager;
 #[cfg(test)]
 mod tests;
 
+use super::check_cancel;
 use super::platform::{self, DirEntryInfo};
 use super::trigram::{
     BINARY_PREFIX, CandidateSet, Document, MAX_INDEXED_FILE_BYTES, QueryPlan, TrigramIndex, binary,
 };
-use super::check_cancel;
 use anyhow::Result;
 use ignore::gitignore::{Gitignore, GitignoreBuilder};
 use notify::{Event, EventKind};
@@ -19,7 +19,6 @@ use std::sync::{Arc, Mutex, atomic::AtomicBool};
 use std::time::Duration;
 
 pub use manager::WorkspaceManager;
-
 
 pub(super) const MAX_WORKSPACES: usize = 8;
 pub(super) const IDLE: Duration = Duration::from_secs(15 * 60);

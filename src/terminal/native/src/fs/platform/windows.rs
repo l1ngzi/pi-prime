@@ -53,8 +53,7 @@ pub fn ps_sort_key(name: &str) -> Vec<u8> {
         if n <= 0 {
             return None;
         }
-        let locale =
-            String::from_utf16_lossy(&locale[..n as usize - 1]) + "@colStrength=secondary";
+        let locale = String::from_utf16_lossy(&locale[..n as usize - 1]) + "@colStrength=secondary";
         let locale = CString::new(locale).ok()?;
         let dll_name: Vec<_> = "icu.dll\0".encode_utf16().collect();
         let dll = LoadLibraryExW(dll_name.as_ptr(), null_mut(), LOAD_LIBRARY_SEARCH_SYSTEM32);
@@ -161,8 +160,7 @@ fn is_verbatim_root(units: &[u16]) -> bool {
         return true;
     }
     // `\\?\Volume{GUID}\` (no `\` inside `Volume{GUID}`)
-    if starts_with_ascii_ci(units, br"\\?\volume{") && !units[4..units.len() - 1].contains(&92)
-    {
+    if starts_with_ascii_ci(units, br"\\?\volume{") && !units[4..units.len() - 1].contains(&92) {
         return true;
     }
     // `\\?\UNC\server\share\` (exactly one `\` separating server and share)
@@ -246,8 +244,7 @@ pub fn long_path(path: &Path) -> PathBuf {
     }
     let mut buf = vec![0u16; needed];
     let written =
-        unsafe { GetLongPathNameW(input.as_ptr(), buf.as_mut_ptr(), buf.len() as u32) }
-            as usize;
+        unsafe { GetLongPathNameW(input.as_ptr(), buf.as_mut_ptr(), buf.len() as u32) } as usize;
     if written == 0 || written >= buf.len() {
         return path.to_path_buf();
     }
@@ -286,8 +283,7 @@ fn open(path: &Path, access: u32, flags: u32) -> io::Result<OwnedHandle> {
 
 fn handle_info(handle: &OwnedHandle) -> io::Result<BY_HANDLE_FILE_INFORMATION> {
     let mut info = std::mem::MaybeUninit::uninit();
-    if unsafe { GetFileInformationByHandle(handle.as_raw_handle().cast(), info.as_mut_ptr()) }
-        == 0
+    if unsafe { GetFileInformationByHandle(handle.as_raw_handle().cast(), info.as_mut_ptr()) } == 0
     {
         return Err(io::Error::last_os_error());
     }
@@ -418,17 +414,13 @@ fn ntdll_api() -> Option<NtdllApi> {
         Some(NtdllApi {
             query: std::mem::transmute::<winapi::shared::minwindef::FARPROC, Query>(query_addr),
             open: (!open_addr.is_null()).then(|| {
-                std::mem::transmute::<winapi::shared::minwindef::FARPROC, NtOpenFileFn>(
-                    open_addr,
+                std::mem::transmute::<winapi::shared::minwindef::FARPROC, NtOpenFileFn>(open_addr)
+            }),
+            to_dos_error: (!dos_addr.is_null()).then(|| {
+                std::mem::transmute::<winapi::shared::minwindef::FARPROC, RtlNtStatusToDosErrorFn>(
+                    dos_addr,
                 )
             }),
-            to_dos_error:
-                (!dos_addr.is_null()).then(|| {
-                    std::mem::transmute::<
-                        winapi::shared::minwindef::FARPROC,
-                        RtlNtStatusToDosErrorFn,
-                    >(dos_addr)
-                }),
         })
     })
 }
@@ -803,10 +795,7 @@ where
         }
         // The buffer, record starts and UTF-16 name offsets are aligned.
         let name = unsafe {
-            std::slice::from_raw_parts(
-                data.as_ptr().add(name_offset).cast::<u16>(),
-                name_len / 2,
-            )
+            std::slice::from_raw_parts(data.as_ptr().add(name_offset).cast::<u16>(), name_len / 2)
         };
         if name != [46] && name != [46, 46] {
             let attr = word(56);
@@ -1035,9 +1024,8 @@ fn dir_handle_is_empty_with(
                 0x8000_0006 | 0xC000_000F => return Ok(true),
                 0xC000_0003 | 0xC000_00BB | 0xC000_000D if restart == 1 => break,
                 0 if (1..=size_of_val(&buf)).contains(&io.information) => {
-                    let bytes = unsafe {
-                        std::slice::from_raw_parts(buf.as_ptr().cast(), io.information)
-                    };
+                    let bytes =
+                        unsafe { std::slice::from_raw_parts(buf.as_ptr().cast(), io.information) };
                     let mut found = false;
                     decode_stream::<io::Error>(bytes, FULL, |_| {
                         found = true;
@@ -1186,11 +1174,7 @@ mod tests {
 
         let empty_name: Vec<u16> = std::ffi::OsStr::new("empty").encode_wide().collect();
         let full_name: Vec<u16> = std::ffi::OsStr::new("full").encode_wide().collect();
-        assert!(
-            dir_handle_is_empty_with(&dir_handle, &empty_name, Some(limited_volume)).unwrap()
-        );
-        assert!(
-            !dir_handle_is_empty_with(&dir_handle, &full_name, Some(limited_volume)).unwrap()
-        );
+        assert!(dir_handle_is_empty_with(&dir_handle, &empty_name, Some(limited_volume)).unwrap());
+        assert!(!dir_handle_is_empty_with(&dir_handle, &full_name, Some(limited_volume)).unwrap());
     }
 }

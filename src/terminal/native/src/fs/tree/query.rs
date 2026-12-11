@@ -46,7 +46,6 @@ pub(in crate::fs) struct Query {
     pub(super) result: Mutex<Accumulator>,
 }
 
-
 impl Query {
     pub fn new(root: &Path, opts: &TreeQueryOptions) -> Result<Self> {
         ensure!(
@@ -825,7 +824,11 @@ impl Query {
         }
         Ok(())
     }
-    pub(in crate::fs) fn merge_into(&self, dst: &mut Accumulator, batch: Accumulator) -> Result<()> {
+    pub(in crate::fs) fn merge_into(
+        &self,
+        dst: &mut Accumulator,
+        batch: Accumulator,
+    ) -> Result<()> {
         if batch.count == 0 && batch.spill_buf.is_empty() {
             return Ok(());
         }
@@ -922,7 +925,11 @@ impl Query {
     ) -> Result<TreeQueryResult> {
         self.finish_locked(backend, cancel)
     }
-    pub(super) fn finish_locked(&self, backend: &str, cancel: &AtomicBool) -> Result<TreeQueryResult> {
+    pub(super) fn finish_locked(
+        &self,
+        backend: &str,
+        cancel: &AtomicBool,
+    ) -> Result<TreeQueryResult> {
         check_cancel(cancel)?;
         let a = std::mem::take(&mut *self.result.lock().unwrap());
         let o = &self.opts;

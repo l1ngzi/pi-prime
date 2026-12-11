@@ -1,5 +1,5 @@
-use super::*;
 use super::super::PIPE_NAME;
+use super::*;
 use anyhow::{Context, Result, bail, ensure};
 use std::ffi::{OsStr, OsString};
 use std::fs::{self, File};
@@ -12,9 +12,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 use winapi::shared::winerror::*;
 use winapi::um::{
-    fileapi::*,
-    processthreadsapi::*, securitybaseapi::*, shellapi::*, synchapi::*, winbase::*, winnt::*,
-    winsvc::*, winuser::SW_HIDE,
+    fileapi::*, processthreadsapi::*, securitybaseapi::*, shellapi::*, synchapi::*, winbase::*,
+    winnt::*, winsvc::*, winuser::SW_HIDE,
 };
 
 use super::client::MftClient;
@@ -317,7 +316,10 @@ pub(super) fn stage(source: &Path, target: &Path) -> Result<Staged> {
         return Ok(temp);
     }
 }
-pub(super) fn start_expecting(service: &Sc, expected_version: Option<&str>) -> Result<(String, Option<bool>)> {
+pub(super) fn start_expecting(
+    service: &Sc,
+    expected_version: Option<&str>,
+) -> Result<(String, Option<bool>)> {
     ok(unsafe { StartServiceW(service.0, 0, null_mut()) })?;
     let end = Instant::now() + Duration::from_secs(5);
     while Instant::now() < end {
@@ -511,7 +513,11 @@ pub(super) fn install(target: &Path, sid: &str, strict_acl: bool) -> Result<()> 
     install_locked(target, sid, None, strict_acl)
 }
 
-pub(super) fn ensure_service(target: &Path, caller_sid: &str, request_strict_acl: bool) -> Result<()> {
+pub(super) fn ensure_service(
+    target: &Path,
+    caller_sid: &str,
+    request_strict_acl: bool,
+) -> Result<()> {
     use std::cmp::Ordering;
     let _maintenance = Maintenance::lock()?;
     let scm = Sc::manager(SC_MANAGER_CONNECT | SC_MANAGER_CREATE_SERVICE)?;

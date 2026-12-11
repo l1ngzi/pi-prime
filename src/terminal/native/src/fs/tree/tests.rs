@@ -685,8 +685,7 @@ fn ordered_windows_walk_early_stop_matches_full_scan_and_handles_skip_and_cutoff
         std::fs::create_dir_all(t.0.join(&dir_name).join("nested")).unwrap();
         t.write(&format!("{dir_name}/plain.txt"), "x");
         if i % 3 == 0 {
-            std::fs::create_dir_all(t.0.join(&dir_name).join("nested").join("hit_sovits"))
-                .unwrap();
+            std::fs::create_dir_all(t.0.join(&dir_name).join("nested").join("hit_sovits")).unwrap();
         }
         if i % 7 == 0 {
             std::fs::create_dir_all(t.0.join(&dir_name).join("hit_cosyvoice")).unwrap();

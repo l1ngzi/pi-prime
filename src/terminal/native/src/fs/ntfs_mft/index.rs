@@ -1,4 +1,3 @@
-use super::*;
 use super::super::check_cancel;
 use super::super::ops::{Du, DuOptions, DuRows, Totals};
 use super::super::platform::DirEntryInfo;
@@ -6,6 +5,7 @@ use super::super::tree::{
     Accumulator, Excludes, MatchedRaw, Query, TreeQueryOptions, TreeQueryResult,
 };
 use super::super::win_service::{CallerAuth, ImpersonationGuard};
+use super::*;
 use anyhow::{Context, Result, ensure};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -15,10 +15,7 @@ use std::io;
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::os::windows::io::OwnedHandle;
 use std::path::{Component, Path, PathBuf};
-use std::sync::{
-    Arc,
-    atomic::AtomicBool,
-};
+use std::sync::{Arc, atomic::AtomicBool};
 use std::time::Instant;
 use winapi::um::winnt::*;
 
@@ -1079,7 +1076,13 @@ impl VolumeIndex {
     ) -> Result<Option<OwnedHandle>> {
         let node = self.nodes[id as usize].as_ref().unwrap();
         let reference = (u64::from(node.sequence) << 48) | u64::from(id);
-        crate::fs::win_service::open_client_root(guard, path, self.serial, reference, node.directory())
+        crate::fs::win_service::open_client_root(
+            guard,
+            path,
+            self.serial,
+            reference,
+            node.directory(),
+        )
     }
 
     pub(super) fn open_child(

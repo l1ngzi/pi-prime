@@ -7,10 +7,10 @@ use std::path::Path;
 use std::sync::{Arc, Condvar, Mutex, atomic::AtomicBool};
 use std::time::{Duration, Instant};
 
-use crate::fs::{ops, tests::Temp};
-use super::*;
 use super::index::*;
 use super::manager::*;
+use super::*;
+use crate::fs::{ops, tests::Temp};
 use std::fs::File;
 static RUN: AtomicBool = AtomicBool::new(false);
 fn find(m: &WorkspaceManager, p: &Path, pattern: &str) -> Value {
@@ -265,9 +265,7 @@ fn volume_walk_and_index_build_share_ignore_rules_and_keep_virtual_entries() {
         }
     }
     cold.sort();
-    assert!(
-        cold.contains(&t.0.join("only-in-mft")) && cold.contains(&t.0.join("nested/keep.log"))
-    );
+    assert!(cold.contains(&t.0.join("only-in-mft")) && cold.contains(&t.0.join("nested/keep.log")));
     for ignored in [
         "excluded",
         "ignored",

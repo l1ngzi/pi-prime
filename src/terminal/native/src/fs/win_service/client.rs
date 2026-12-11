@@ -1,8 +1,8 @@
-use super::*;
 use super::super::ntfs_mft::{self, MftTreeEntry, QueryPolicy};
 use super::super::ops::{Du, DuOptions};
 use super::super::tree::{TreeQueryOptions, TreeQueryResult};
 use super::super::{PIPE_NAME, check_cancel};
+use super::*;
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::{Value, json};
@@ -14,9 +14,7 @@ use std::ptr::null_mut;
 use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant};
 use winapi::shared::winerror::*;
-use winapi::um::{
-    fileapi::*, namedpipeapi::*, winbase::*,
-};
+use winapi::um::{fileapi::*, namedpipeapi::*, winbase::*};
 
 use super::ipc::access_denied;
 use super::scm::{service_process, service_process_and_config};
@@ -212,7 +210,10 @@ pub(super) fn remote_outcome<T: DeserializeOwned>(
     })
 }
 
-pub(super) fn remote<T: DeserializeOwned>(request: Value, cancel: &AtomicBool) -> Result<Option<T>> {
+pub(super) fn remote<T: DeserializeOwned>(
+    request: Value,
+    cancel: &AtomicBool,
+) -> Result<Option<T>> {
     match remote_outcome(request, true, cancel)? {
         RemoteOutcome::Value(v) => Ok(Some(v)),
         _ => Ok(None),

@@ -526,7 +526,11 @@ impl<'a> FusedGrep<'a> {
         r2
     }
 
-    pub(super) fn run(self, initial_rules: Option<Rules>, cancel: &AtomicBool) -> Result<ShellGrepResult> {
+    pub(super) fn run(
+        self,
+        initial_rules: Option<Rules>,
+        cancel: &AtomicBool,
+    ) -> Result<ShellGrepResult> {
         if self.opts.max_depth == Some(0) {
             return Ok(ShellGrepResult {
                 backend: platform::DIRECTORY_BACKEND.into(),
