@@ -294,7 +294,12 @@ function replaceExact(original: string, edits: Edit[], path: string, hasBom: boo
 		}
 		let lf = original.indexOf("\n", from);
 		if (lf < 0) lf = original.lastIndexOf("\n", from);
-		const ending = lf < 0 && original.includes("\r") ? "\r" : original[lf - 1] === "\r" ? "\r\n" : "\n";
+		let ending = "\n";
+		if (lf < 0 && original.includes("\r")) {
+			ending = "\r";
+		} else if (original[lf - 1] === "\r") {
+			ending = "\r\n";
+		}
 		append(newText.replaceAll("\n", ending));
 	}
 	append(original.slice(cursor));

@@ -184,6 +184,12 @@ function loadedToolNames(message: ToolResultMessage): Set<string> | undefined {
 }
 
 
+function resolveToolChoice(hasTools: boolean, requested: RequestOptions["toolChoice"], validated: boolean) {
+	if (!hasTools || (!requested && !validated)) return undefined;
+	if (requested === "none" || requested === "any") return requested;
+	return validated ? "validated" : "auto";
+}
+
 export function planTranscript(model: ChatModel, targetOrigin: string, rawMessages: readonly Message[], options: RequestOptions,
 	caps: FeatureCaps): PlannedTranscript {
 	const messages: Message[] = rawMessages.map(message =>
@@ -194,9 +200,7 @@ export function planTranscript(model: ChatModel, targetOrigin: string, rawMessag
 	for (const tool of effectiveTools) {
 		if (toolParameters(tool, strictSupported).strict) { effectiveValidated = true; break; }
 	}
-	const effectiveToolChoice = effectiveTools.length && (options.toolChoice || effectiveValidated)
-		? (options.toolChoice === "none" || options.toolChoice === "any" ? options.toolChoice : effectiveValidated ? "validated" : "auto")
-		: undefined;
+	const effectiveToolChoice = resolveToolChoice(effectiveTools.length > 0, options.toolChoice, effectiveValidated);
 	// Google's tool_choice (validated/none/any) only governs initial top-level function tools,
 	// so keep top-level declarations folded whenever strict or explicit tool_choice applies.
 	const restrictiveChoice = effectiveToolChoice === "validated" || effectiveToolChoice === "none" || effectiveToolChoice === "any";
@@ -465,9 +469,8 @@ export function requestFields(model: ChatModel, plan: PlannedTranscript, options
 	const config: Record<string, unknown> = {};
 	if (options.maxTokens !== undefined) config.max_output_tokens = options.maxTokens;
 	if (options.temperature !== undefined) config.temperature = options.temperature;
-	if (plan.effectiveTools.length && (options.toolChoice || plan.effectiveValidated)) {
-		config.tool_choice = options.toolChoice === "none" || options.toolChoice === "any" ? options.toolChoice : plan.effectiveValidated ? "validated" : "auto";
-	}
+	const toolChoice = resolveToolChoice(plan.effectiveTools.length > 0, options.toolChoice, plan.effectiveValidated);
+	if (toolChoice !== undefined) config.tool_choice = toolChoice;
 	if (model.reasoning && options.thinking) {
 		const { enabled, level, budgetTokens } = options.thinking;
 		const requested = level === "THINKING_LEVEL_UNSPECIFIED" ? undefined : level?.toLowerCase() as GoogleInteractionsThinkingLevel | undefined;

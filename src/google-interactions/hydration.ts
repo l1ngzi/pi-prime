@@ -145,8 +145,12 @@ function matchesSentTail(sentTail: readonly Record<string, unknown>[], echoedPre
  * historical `function_call` inputs can never be confused with this turn's tool calls.
  */
 function outputStepsFromInteraction(steps: Snapshot[], sentInput: unknown): ExtractedOutputSteps {
-	const sent = Array.isArray(sentInput) ? sentInput.filter(isRecord)
-		: typeof sentInput === "string" && sentInput ? [{ type: "user_input", content: [{ type: "text", text: sentInput }] }] : [];
+	let sent: Record<string, unknown>[] = [];
+	if (Array.isArray(sentInput)) {
+		sent = sentInput.filter(isRecord);
+	} else if (typeof sentInput === "string" && sentInput) {
+		sent = [{ type: "user_input", content: [{ type: "text", text: sentInput }] }];
+	}
 	if (sent.length > 0) {
 		if (steps.length >= sent.length && sent.every((step, i) => sameInputStep(step, steps[i]))
 			&& !steps.slice(sent.length).some(step => isTurnInputStep(step))) {
@@ -238,10 +242,14 @@ async function hydrateInteraction(model: ChatModel, base: URL, headers: Headers,
 			.filter((step): step is Record<string, unknown> & { type: string } => isRecord(step) && typeof step.type === "string") as Snapshot[];
 		const extracted = outputStepsFromInteraction(rawSteps, sentInput);
 		const effectiveStatus = status ?? output.rawStopReason;
-		const pendingReason = status && !TERMINAL_STATUSES.has(status)
-			? `remained ${status} while hydrating snapshot`
-			: extracted.incompleteInputEcho ? "snapshot echoed incomplete input history"
-			: stream.snapshotReadinessError(extracted.steps, effectiveStatus);
+		let pendingReason: string | undefined;
+		if (status && !TERMINAL_STATUSES.has(status)) {
+			pendingReason = `remained ${status} while hydrating snapshot`;
+		} else if (extracted.incompleteInputEcho) {
+			pendingReason = "snapshot echoed incomplete input history";
+		} else {
+			pendingReason = stream.snapshotReadinessError(extracted.steps, effectiveStatus);
+		}
 		if (pendingReason) {
 			if (attempt >= MAX_HYDRATE_ATTEMPTS) {
 				const error = new Error(`Google interaction ${id} ${pendingReason}`);

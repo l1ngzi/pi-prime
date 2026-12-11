@@ -55,8 +55,14 @@ function pageEntry(text: string, offset: number, header: string, entryId?: strin
 	const end = boundary(Math.min(offset + 6000, text.length));
 	const nextOffset = end < text.length ? end : undefined;
 	const args = entryId ? `entryId=${entryId}` : "constraints=true";
-	const body = offset >= text.length ? `End of ${entryId ? `entry ${entryId}` : header} (${text.length} characters).`
-		: `${header} | chars ${offset}–${end} / ${text.length}\n${text.slice(offset, end)}${nextOffset !== undefined ? `\nContinue with ${args}, offset=${nextOffset}.` : ""}`;
+	let body: string;
+	if (offset >= text.length) {
+		const label = entryId ? `entry ${entryId}` : header;
+		body = `End of ${label} (${text.length} characters).`;
+	} else {
+		body = `${header} | chars ${offset}–${end} / ${text.length}\n${text.slice(offset, end)}`;
+		if (nextOffset !== undefined) body += `\nContinue with ${args}, offset=${nextOffset}.`;
+	}
 	return { content: [{ type: "text" as const, text: body }], details: { entryId, nextOffset } };
 }
 

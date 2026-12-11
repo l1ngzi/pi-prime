@@ -141,7 +141,11 @@ export const inFlight = (receipt: Receipt) => receipt.calls.some(call => !call.s
 /** Give calls the script stopped awaiting a bounded chance to report how they ended. */
 export function awaitPendingCalls(receipt: Receipt): Promise<void> {
 	return new Promise(resolve => {
-		const done = () => { clearTimeout(timer); receipt.onSettled = undefined; resolve(); };
+		const done = () => {
+			clearTimeout(timer);
+			receipt.onSettled = undefined;
+			resolve();
+		};
 		const timer = setTimeout(done, PENDING_CALL_GRACE_MS);
 		receipt.onSettled = done;
 	});
@@ -179,8 +183,12 @@ export async function nestedReport(calls: readonly NestedCall[], failed: boolean
 		if (!recover && (!call.summary || shown(call.summary) || terminalShown)) return [];
 		if (call.status === "ok" && !call.summary && !call.terminal && READ_ONLY_TOOLS.has(call.name)) return [];
 		const state = call.running && call.terminal?.cancelled ? "wait stopped" : call.status ?? "outcome unknown";
-		const summary = call.summary && shown(call.summary) ? undefined
-			: recover && call.terminal && !terminalShown ? call.summary?.replace(/ (?:Full output|Partial log): .+$/, "") : call.summary;
+		let summary = call.summary;
+		if (summary && shown(summary)) {
+			summary = undefined;
+		} else if (recover && call.terminal && !terminalShown) {
+			summary = summary?.replace(/ (?:Full output|Partial log): .+$/, "");
+		}
 		const label = `- ${call.name} [${id}] (${state})${summary ? `: ${summary}` : ""}`;
 		if (!recover || !call.terminal || terminalShown || (!call.terminal.output && !call.terminal.full_output_path)) return [label];
 		const { output, ...status } = call.terminal;

@@ -107,7 +107,14 @@ export function retryDelay(headers: Headers | undefined, attempt: number, limit:
 	const ms = Number.parseFloat(headers?.get("retry-after-ms") ?? "");
 	const after = headers?.get("retry-after") ?? "";
 	const seconds = Number.parseFloat(after);
-	const delay = Number.isFinite(ms) ? ms : Number.isNaN(seconds) ? Date.parse(after) - Date.now() : seconds * 1000;
+	let delay: number;
+	if (Number.isFinite(ms)) {
+		delay = ms;
+	} else if (Number.isNaN(seconds)) {
+		delay = Date.parse(after) - Date.now();
+	} else {
+		delay = seconds * 1000;
+	}
 	if (!Number.isFinite(delay)) return Math.min(0.5 * 2 ** attempt, 8) * 1000 * (1 - Math.random() * 0.25);
 	if (limit > 0 && delay > limit) throw new Error(`Server requested ${Math.ceil(delay / 1000)}s retry delay (max: ${Math.ceil(limit / 1000)}s). ${message}`);
 	return Math.max(0, delay);

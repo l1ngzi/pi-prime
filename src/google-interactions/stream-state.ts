@@ -286,8 +286,20 @@ export class InteractionStream {
 		const kind = delta.type;
 		let state = this.blocks.get(index);
 		if (!state) {
-			const type = kind === "text" ? "model_output" : kind === "arguments_delta" ? "function_call"
-				: ["thought", "thought_summary", "thought_signature"].includes(kind) ? "thought" : undefined;
+			let type: "model_output" | "function_call" | "thought" | undefined;
+			switch (kind) {
+				case "text":
+					type = "model_output";
+					break;
+				case "arguments_delta":
+					type = "function_call";
+					break;
+				case "thought":
+				case "thought_summary":
+				case "thought_signature":
+					type = "thought";
+					break;
+			}
 			if (type) state = this.open(index, { type, id: delta.id, name: delta.name });
 		}
 		if (!state || state.closed) return;

@@ -199,11 +199,11 @@ export async function writeTextFile(
 	let handle: FileHandle | undefined;
 	let mutated = false;
 	try {
-		const flags = process.platform === "win32"
-			? constants.O_WRONLY
-			: (expected ? constants.O_WRONLY : constants.O_WRONLY | constants.O_CREAT)
-				| (constants.O_NONBLOCK ?? 0)
-				| (constants.O_NOCTTY ?? 0);
+		let flags = constants.O_WRONLY;
+		if (process.platform !== "win32") {
+			if (!expected) flags |= constants.O_CREAT;
+			flags |= (constants.O_NONBLOCK ?? 0) | (constants.O_NOCTTY ?? 0);
+		}
 		try {
 			handle = await open(path, flags, 0o666);
 		} catch (error) {

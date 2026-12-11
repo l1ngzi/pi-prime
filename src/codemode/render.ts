@@ -54,10 +54,12 @@ function terminalBlock(output: TerminalOutput, theme: Theme, label?: string): st
 
 // Arbitrary script objects keep their JSON if a card would hide fields or invent a process state.
 export function isTerminalOutput(value: unknown): value is TerminalOutput {
-	return Check(terminalOutputSchema, value)
-		&& (value.session_id !== undefined) !== (value.exit_code !== undefined)
-		&& (value.stdin_pending_bytes === undefined || value.session_id !== undefined)
-		&& (value.termination_reason === undefined || value.exit_code !== undefined);
+	if (!Check(terminalOutputSchema, value)) return false;
+	const hasSession = value.session_id !== undefined;
+	const hasExitCode = value.exit_code !== undefined;
+	if (hasSession === hasExitCode) return false;
+	if (value.stdin_pending_bytes !== undefined && !hasSession) return false;
+	return value.termination_reason === undefined || hasExitCode;
 }
 
 // Old sessions may contain empty reasons; keep richer error metadata as JSON.
@@ -77,8 +79,15 @@ function rejection(reason: unknown): string | undefined {
 // Promise.all / Promise.allSettled arrays and { name: result } maps of terminal results.
 function terminalBlocks(value: unknown, theme: Theme): string | undefined {
 	if (isTerminalOutput(value)) return terminalBlock(value, theme);
-	const entries = Array.isArray(value) ? value.map((item, i) => [value.length > 1 ? `[${i}]` : undefined, item] as const)
-		: value && typeof value === "object" ? Object.entries(value) : [];
+	let entries: ReadonlyArray<readonly [string | undefined, unknown]> = [];
+	if (Array.isArray(value)) {
+		entries = value.map((item, index) => {
+			const label = value.length > 1 ? `[${index}]` : undefined;
+			return [label, item] as const;
+		});
+	} else if (value && typeof value === "object") {
+		entries = Object.entries(value);
+	}
 	if (!entries.length) return undefined;
 	const blocks: string[] = [];
 	for (const [label, item] of entries) {

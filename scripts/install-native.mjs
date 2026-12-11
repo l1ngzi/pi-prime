@@ -310,8 +310,10 @@ export async function installNative(options = {}) {
 	const stamp = `${pkg.version}:${platform}-${arch}`;
 	const mirror = env.PI_PRIME_RELEASE_BASE_URL?.trim();
 	const checkout = existsSync(join(rootDir, ".git"));
-	const useRelease = !options.build && env.PI_PRIME_BUILD_FROM_SOURCE !== "1" &&
-		(!!mirror || !checkout || matchesRelease(rootDir, pkg.version, spawnImpl));
+	let useRelease = false;
+	if (!options.build && env.PI_PRIME_BUILD_FROM_SOURCE !== "1") {
+		useRelease = Boolean(mirror) || !checkout || matchesRelease(rootDir, pkg.version, spawnImpl);
+	}
 
 	if (useRelease && env.PI_PRIME_FORCE_INSTALL !== "1" && existsSync(binaryPath) && existsSync(versionPath) &&
 		readFileSync(versionPath, "utf8").trim() === stamp) return { source: "cached", binaryPath };
