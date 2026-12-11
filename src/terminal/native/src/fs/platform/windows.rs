@@ -317,16 +317,19 @@ pub fn volume_serial(dir: &Path) -> u64 {
 
 pub fn entry_info(path: &Path) -> io::Result<DirEntryInfo> {
     let meta = fs::symlink_metadata(path)?;
+    let is_dir = meta.file_attributes() & FILE_ATTRIBUTE_DIRECTORY != 0;
     let mut entry = DirEntryInfo {
         name: path.file_name().unwrap_or_default().into(),
         attributes: Some(meta.file_attributes()),
         is_hidden: meta.file_attributes() & FILE_ATTRIBUTE_HIDDEN != 0,
-        is_dir: meta.file_attributes() & FILE_ATTRIBUTE_DIRECTORY != 0,
+        is_dir,
         is_file: meta.is_file(),
         is_symlink: meta.is_symlink(),
         is_reparse_point: meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0,
-        logical_size: meta.len(),
-        allocated_size: meta.len(),
+        // Match NTFS $MFT and PowerShell/Node on Windows: directories never report
+        // internal $INDEX_ALLOCATION B-tree bytes as file size.
+        logical_size: if is_dir { 0 } else { meta.len() },
+        allocated_size: if is_dir { 0 } else { meta.len() },
         mtime_ns: mtime_ns(&meta),
         ..Default::default()
     };
@@ -336,18 +339,20 @@ pub fn entry_info(path: &Path) -> io::Result<DirEntryInfo> {
             entry.file_id = (id != 0).then_some((info.dwVolumeSerialNumber.into(), id));
             entry.nlink = Some(info.nNumberOfLinks.into());
         }
-        let mut standard = std::mem::MaybeUninit::<FILE_STANDARD_INFO>::uninit();
-        if unsafe {
-            GetFileInformationByHandleEx(
-                handle.as_raw_handle().cast(),
-                FileStandardInfo,
-                standard.as_mut_ptr().cast(),
-                size_of::<FILE_STANDARD_INFO>() as u32,
-            )
-        } != 0
-        {
-            entry.allocated_size =
-                unsafe { (*standard.assume_init().AllocationSize.QuadPart()).max(0) as u64 };
+        if !is_dir {
+            let mut standard = std::mem::MaybeUninit::<FILE_STANDARD_INFO>::uninit();
+            if unsafe {
+                GetFileInformationByHandleEx(
+                    handle.as_raw_handle().cast(),
+                    FileStandardInfo,
+                    standard.as_mut_ptr().cast(),
+                    size_of::<FILE_STANDARD_INFO>() as u32,
+                )
+            } != 0
+            {
+                entry.allocated_size =
+                    unsafe { (*standard.assume_init().AllocationSize.QuadPart()).max(0) as u64 };
+            }
         }
     }
     Ok(entry)
@@ -776,6 +781,7 @@ fn decode_stream<B>(
         };
         if name != [46] && name != [46, 46] {
             let attr = word(56);
+            let is_dir = attr & FILE_ATTRIBUTE_DIRECTORY != 0;
             let id = match class {
                 ID_BOTH => quad(96) as u64,
                 ID_FULL => quad(72) as u64,
@@ -785,8 +791,8 @@ fn decode_stream<B>(
                 name_utf16: name,
                 attributes: attr,
                 reparse_tag: word(64),
-                logical_size: quad(40).max(0) as u64,
-                allocated_size: quad(48).max(0) as u64,
+                logical_size: if is_dir { 0 } else { quad(40).max(0) as u64 },
+                allocated_size: if is_dir { 0 } else { quad(48).max(0) as u64 },
                 mtime_ns: unix_ns(quad(24).into()),
                 file_id: id,
             };
@@ -1166,5 +1172,30 @@ mod tests {
         let full_name: Vec<u16> = std::ffi::OsStr::new("full").encode_wide().collect();
         assert!(dir_handle_is_empty_with(&dir_handle, &empty_name, Some(limited_volume)).unwrap());
         assert!(!dir_handle_is_empty_with(&dir_handle, &full_name, Some(limited_volume)).unwrap());
+    }
+
+    #[test]
+    fn non_resident_directories_report_zero_sizes_to_match_mft() {
+        let t = Temp::new();
+        let big = t.0.join("big");
+        fs::create_dir(&big).unwrap();
+        for i in 0..16 {
+            t.write(&format!("big/entry-{i:02}.txt"), "x");
+        }
+        let info = entry_info(&big).unwrap();
+        assert!(info.is_dir);
+        assert_eq!((info.logical_size, info.allocated_size), (0, 0));
+
+        let parent = open_dir_root(&t.0).unwrap();
+        let mut seen = None;
+        let flow = scan_dir_handle_streaming(&parent, true, |raw| {
+            if OsString::from_wide(raw.name_utf16) == "big" {
+                seen = Some((raw.logical_size, raw.allocated_size));
+            }
+            std::ops::ControlFlow::<()>::Continue(())
+        })
+        .unwrap();
+        assert_eq!(flow, std::ops::ControlFlow::Continue(()));
+        assert_eq!(seen, Some((0, 0)));
     }
 }
