@@ -492,12 +492,11 @@ export class TerminalRuntime {
     let updatePending = false;
     let logAvailable = false;
     const pollFailures: string[] = [];
-    const nextUpdateDeadline = () =>
-      !update || yieldMs <= 0
-        ? Infinity
-        : updatePending
-          ? lastOutputUpdate + 100
-          : Math.max(lastOutputUpdate, lastHeartbeat) + LIVE_HEARTBEAT_MS;
+    const nextUpdateDeadline = () => {
+      if (!update || yieldMs <= 0) return Infinity;
+      if (updatePending) return lastOutputUpdate + 100;
+      return Math.max(lastOutputUpdate, lastHeartbeat) + LIVE_HEARTBEAT_MS;
+    };
     const result = ({
       exitCode,
       cancelled,
@@ -514,21 +513,30 @@ export class TerminalRuntime {
       }
       let text = output.text;
       if (session.tty) text = text.replace(/\n(?:[ \t]*\n){2,}$/, "\n");
-      return {
-        wall_time_seconds: wallSeconds(started),
+      const wallTime = wallSeconds(started);
+      const status: Pick<TerminalOutput, "session_id" | "stdin_pending_bytes" | "exit_code"> = {};
+      if (exitCode === undefined) {
+        status.session_id = session.id;
+        if (pendingStdinBytes > 0) status.stdin_pending_bytes = pendingStdinBytes;
+      } else {
+        status.exit_code = exitCode;
+      }
+
+      const details: TerminalOutput = {
+        wall_time_seconds: wallTime,
         output: text,
-        ...(exitCode === undefined ? { session_id: session.id } : { exit_code: exitCode }),
-        ...(exitCode === undefined && pendingStdinBytes > 0 ? { stdin_pending_bytes: pendingStdinBytes } : {}),
+        ...status,
         original_token_count: Math.ceil(output.originalBytes / 4),
-        ...(output.truncated ? { truncated: true } : {}),
-        ...(session.keepLog && logAvailable ? { full_output_path: session.logPath } : {}),
-        ...(session.keepLog && session.logTruncated ? { log_truncated: true } : {}),
-        ...(cancelled ? { cancelled: true } : {}),
-        ...(interruptSent ? { interrupt_sent: true } : {}),
-        ...(exitCode !== undefined && session.terminationReason
-          ? { termination_reason: session.terminationReason }
-          : {}),
       };
+      if (output.truncated) details.truncated = true;
+      if (session.keepLog && logAvailable) details.full_output_path = session.logPath;
+      if (session.keepLog && session.logTruncated) details.log_truncated = true;
+      if (cancelled) details.cancelled = true;
+      if (interruptSent) details.interrupt_sent = true;
+      if (exitCode !== undefined && session.terminationReason) {
+        details.termination_reason = session.terminationReason;
+      }
+      return details;
     };
     const finalize = async ({
       exitCode,

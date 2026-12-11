@@ -172,7 +172,11 @@ const wideCell =
   /[\u1100-\u115f\u2329\u232a\u2e80-\u303e\u3040-\ua4cf\uac00-\ud7a3\uf900-\ufaff\ufe10-\ufe19\ufe30-\ufe6f\uff00-\uff60\uffe0-\uffe6]/;
 function cells(s: string): number {
   let width = s.length;
-  if (wideCell.test(s)) for (let i = 0; i < s.length; i++) if (wideCell.test(s[i])) width++;
+  if (wideCell.test(s)) {
+    for (let i = 0; i < s.length; i++) {
+      if (wideCell.test(s[i])) width++;
+    }
+  }
   return width;
 }
 
@@ -659,16 +663,16 @@ export function renderFastObjects(
   if (format?.columns.length) {
     const objects: ObjectRow[] = [];
     for (const row of rows) {
-      const columns =
-        format.list && row.kind === "entry"
-          ? format.columns.filter(
-              (c) =>
-                c.divisor !== undefined ||
-                (row.dir
-                  ? c.field !== "Length" && c.field !== "DirectoryName" && c.field !== "Directory"
-                  : c.field !== "Parent"),
-            )
-          : format.columns;
+      let columns = format.columns;
+      if (format.list && row.kind === "entry") {
+        columns = columns.filter((column) => {
+          if (column.divisor !== undefined) return true;
+          if (row.dir) {
+            return column.field !== "Length" && column.field !== "DirectoryName" && column.field !== "Directory";
+          }
+          return column.field !== "Parent";
+        });
+      }
       const obj = project(row, columns);
       if (!obj) return undefined;
       objects.push(obj);

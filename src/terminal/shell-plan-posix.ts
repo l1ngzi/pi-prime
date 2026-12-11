@@ -63,12 +63,15 @@ export function parseDu(
       (v === "-B1" || v === "-B" || v.startsWith("--block-size=") || v === "--block-size")
     ) {
       supported(p !== "darwin");
-      const bs =
-        v === "-B1"
-          ? "1"
-          : v === "-B" || v === "--block-size"
-            ? word(a[++i]!, p)
-            : v.slice(13);
+      let bs: string;
+      if (v === "-B1") {
+        bs = "1";
+      } else if (v === "-B" || v === "--block-size") {
+        i++;
+        bs = word(a[i]!, p);
+      } else {
+        bs = v.slice(13);
+      }
       supported(numberArg(bs) === 1);
       unit = 1;
     } else if (!positional && v.startsWith("-")) {
@@ -527,12 +530,16 @@ export function parseFd(
         stripCwd = mode;
         continue;
       }
-      const val = (isPath = false) =>
-        eqVal !== undefined
-          ? isPath && !/^['"]/.test(raw)
-            ? word(raw.slice(raw.indexOf("=") + 1), p, true)
-            : eqVal
-          : word(args[++i]!, p, isPath);
+      const val = (isPath = false) => {
+        if (eqVal === undefined) {
+          i++;
+          return word(args[i]!, p, isPath);
+        }
+        if (isPath && !/^['"]/.test(raw)) {
+          return word(raw.slice(raw.indexOf("=") + 1), p, true);
+        }
+        return eqVal;
+      };
       const noVal = () => supported(eqVal === undefined);
       switch (flag) {
         case "--extension":

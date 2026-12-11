@@ -246,7 +246,11 @@ export const strings = (rows: Row[]) =>
 export function textSort(lines: string[], s: Extract<Stage, { op: "sort" }>) {
   function value(line: string) {
     const m = /^\s*([+-]?[\d.]+)\s*([KMGTPE]?)/i.exec(line);
-    return m ? Number(m[1]) * (s.human ? 1024 ** (" KMGTPE".indexOf(m[2].toUpperCase()) || 0) : 1) : 0;
+    if (!m) return 0;
+    const amount = Number(m[1]);
+    if (!s.human) return amount;
+    const unitPower = " KMGTPE".indexOf(m[2].toUpperCase());
+    return amount * 1024 ** unitPower;
   }
   lines.sort(
     (a, b) =>

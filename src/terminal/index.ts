@@ -42,9 +42,15 @@ function assertRequiredInt(value: number | undefined, name: string, min: number)
 
 
 function result(output: TerminalOutput) {
-  let status = output.session_id !== undefined
-    ? `${output.cancelled ? "Wait cancelled; session available" : "Running"} · session_id=${output.session_id}`
-    : output.termination_reason === "ctrl_c" ? `Terminated (Ctrl+C) · exit ${output.exit_code}` : `Exit ${output.exit_code}`;
+  let status: string;
+  if (output.session_id !== undefined) {
+    const state = output.cancelled ? "Wait cancelled; session available" : "Running";
+    status = `${state} · session_id=${output.session_id}`;
+  } else if (output.termination_reason === "ctrl_c") {
+    status = `Terminated (Ctrl+C) · exit ${output.exit_code}`;
+  } else {
+    status = `Exit ${output.exit_code}`;
+  }
   if (output.interrupt_sent && !output.termination_reason) status += " · Ctrl+C sent";
   if (output.stdin_pending_bytes) status += ` · ${output.stdin_pending_bytes} stdin bytes pending`;
   const display = getModelDisplay(output);

@@ -225,33 +225,31 @@ export async function renderObjects(
       " | ForEach-Object { if ($_ -isnot [System.IO.FileSystemInfo]) { throw 'Expected filesystem item' }; $_.FullName })";
   }
   const program = preamble + "\n" + setup + cmd;
-  const serializedRows = paths
-    ? undefined
-    : rows.map((row) => {
-        if (row.kind !== "object") return row;
-        const props: Record<string, unknown> = {};
-        const dates: string[] = [];
-        const dirInfos: string[] = [];
-        for (const [k, val] of Object.entries(row.props)) {
-          if (val instanceof Date) {
-            props[k] = val.getTime();
-            dates.push(k);
-          } else if (isDirInfo(val)) {
-            props[k] = val.path;
-            dirInfos.push(k);
-          } else {
-            props[k] = val;
-          }
+  let serializedRows: Row[] | undefined;
+  if (!paths) {
+    serializedRows = rows.map((row) => {
+      if (row.kind !== "object") return row;
+      const props: typeof row.props = {};
+      const dates: string[] = [];
+      const dirInfos: string[] = [];
+      for (const [key, value] of Object.entries(row.props)) {
+        if (value instanceof Date) {
+          props[key] = value.getTime();
+          dates.push(key);
+        } else if (isDirInfo(value)) {
+          props[key] = value.path;
+          dirInfos.push(key);
+        } else {
+          props[key] = value;
         }
-        return dates.length || dirInfos.length
-          ? {
-              ...row,
-              props,
-              ...(dates.length ? { dates } : {}),
-              ...(dirInfos.length ? { dirInfos } : {}),
-            }
-          : row;
-      });
+      }
+      if (!dates.length && !dirInfos.length) return row;
+      const serialized: typeof row & { dates?: string[]; dirInfos?: string[] } = { ...row, props };
+      if (dates.length) serialized.dates = dates;
+      if (dirInfos.length) serialized.dirInfos = dirInfos;
+      return serialized;
+    });
+  }
   const bytes = await filterProcess(
     process.platform === "win32" ? "pwsh.exe" : "pwsh",
     [

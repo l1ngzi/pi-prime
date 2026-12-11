@@ -164,20 +164,24 @@ export async function outputRows(
     }
     if (s.op === "sort") {
       const sortKeys = s.keys?.length ? s.keys : s.key ? [s.key] : [];
-      const keyed = rows.map((row) => ({
-        row,
-        vals: sortKeys.length
-          ? sortKeys.map((k) => sortValue(row, k))
-          : [
-              row.kind === "text"
-                ? row.value
-                : row.kind === "object"
-                  ? ""
-                  : row.kind === "entry"
-                    ? row.name
-                    : undefined,
-            ],
-      }));
+      const keyed = rows.map((row) => {
+        if (sortKeys.length) {
+          return { row, vals: sortKeys.map((key) => sortValue(row, key)) };
+        }
+        let value: string | number | boolean | undefined;
+        switch (row.kind) {
+          case "text":
+            value = row.value;
+            break;
+          case "object":
+            value = "";
+            break;
+          case "entry":
+            value = row.name;
+            break;
+        }
+        return { row, vals: [value] };
+      });
       if (keyed.every((item) => item.vals.every((v) => v !== undefined))) {
         let hasDateTie = false;
         const numKeys = keyed[0]?.vals.length ?? 0;

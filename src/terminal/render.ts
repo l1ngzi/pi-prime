@@ -63,9 +63,19 @@ export function formatKeys(text: string, theme: Theme, inline = false): string {
   return text.split(/(\r\n|[\x00-\x1f\x7f-\x9f])/).map((part, i) => {
     if (!(i % 2)) return part ? theme.fg("text", part) : "";
     const newline = part === "\r\n" || part === "\r" || part === "\n";
-    const label = newline ? "⏎" : part === "\t" ? "⇥" : part === "\x1b" ? "␛" : part === "\x7f" ? "⌫"
-      : part.charCodeAt(0) < 32 ? `^${String.fromCharCode(part.charCodeAt(0) + 64)}`
-      : `U+${part.charCodeAt(0).toString(16).toUpperCase().padStart(4, "0")}`;
+    let label: string;
+    if (newline) {
+      label = "⏎";
+    } else if (part === "\t") {
+      label = "⇥";
+    } else if (part === "\x1b") {
+      label = "␛";
+    } else if (part === "\x7f") {
+      label = "⌫";
+    } else {
+      const code = part.charCodeAt(0);
+      label = code < 32 ? `^${String.fromCharCode(code + 64)}` : `U+${code.toString(16).toUpperCase().padStart(4, "0")}`;
+    }
     return theme.inverse(` ${label} `) + (newline && !inline ? "\n" : "");
   }).join("").replace(/\n$/, "");
 }
@@ -79,9 +89,16 @@ const SPINNER = ["◐", "◓", "◑", "◒"] as const;
 export function statusLine(output: TerminalOutput, theme: Theme, options?: { live?: boolean; waitMs?: number }): string {
   const live = Boolean(options?.live);
   const glyph = live ? SPINNER[Math.floor(Math.max(0, output.wall_time_seconds) * 2) % SPINNER.length]! : "◐";
-  const status = output.session_id !== undefined ? theme.fg(sessionColor(output.session_id), `${glyph} #${output.session_id} running`)
-    : output.termination_reason === "ctrl_c" ? theme.fg("warning", `■ terminated (Ctrl+C) · exit ${output.exit_code}`)
-    : output.exit_code === 0 ? theme.fg("success", "✓ exit 0") : theme.fg("error", `✗ exit ${output.exit_code}`);
+  let status: string;
+  if (output.session_id !== undefined) {
+    status = theme.fg(sessionColor(output.session_id), `${glyph} #${output.session_id} running`);
+  } else if (output.termination_reason === "ctrl_c") {
+    status = theme.fg("warning", `■ terminated (Ctrl+C) · exit ${output.exit_code}`);
+  } else if (output.exit_code === 0) {
+    status = theme.fg("success", "✓ exit 0");
+  } else {
+    status = theme.fg("error", `✗ exit ${output.exit_code}`);
+  }
   const waitMs = options?.waitMs;
   const elapsed = live && waitMs !== undefined && waitMs >= 1000 && output.wall_time_seconds <= waitMs / 1000
     ? `${seconds(output.wall_time_seconds)} / ${seconds(waitMs / 1000)}`

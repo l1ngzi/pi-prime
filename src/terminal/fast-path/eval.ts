@@ -226,6 +226,12 @@ export function psExtension(name: string) {
 export function fileRow(root: string, e: TreeQueryEntry): Row {
   const path = resolve(root, e.rel_path),
     name = basename(path);
+  let attributes = e.attributes ?? undefined;
+  if (attributes === undefined && windows) {
+    const archive = e.is_dir || e.is_symlink ? 0 : 0x20;
+    const hidden = e.is_hidden ? 0x02 : 0;
+    attributes = archive | hidden;
+  }
   return {
     kind: "entry",
     path,
@@ -235,8 +241,7 @@ export function fileRow(root: string, e: TreeQueryEntry): Row {
     dir: e.is_dir,
     extension: psExtension(name),
     mtime: e.mtime_ms,
-    attributes:
-      e.attributes ?? (windows ? (e.is_dir || e.is_symlink ? 0 : 32) | (e.is_hidden ? 2 : 0) : undefined),
+    attributes,
     link: e.is_symlink,
   };
 }

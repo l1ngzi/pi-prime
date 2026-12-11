@@ -187,11 +187,20 @@ export default function (pi: ExtensionAPI) {
 		const message = event.message;
 		const elapsed = current ? Math.max(0, performance.now() - current.startedAt) : 0;
 		const tokens = current && current.estimatedTokens > 0 ? current.estimatedTokens : estimateMessage(message);
-		const interrupted = message.stopReason === "aborted";
-		const failed = message.stopReason === "error";
+		let color: "error" | "warning" | "success" = "success";
+		let glyph = "✓";
+		let label = "";
+		if (message.stopReason === "error") {
+			color = "error";
+			glyph = "×";
+			label = " error";
+		} else if (message.stopReason === "aborted") {
+			color = "warning";
+			glyph = "■";
+			label = " stopped";
+		}
 		const theme = ctx.ui.theme;
-		const icon = theme.fg(failed ? "error" : interrupted ? "warning" : "success", failed ? "×" : interrupted ? "■" : "✓");
-		const label = failed ? " error" : interrupted ? " stopped" : "";
+		const icon = theme.fg(color, glyph);
 		if (tokens <= 0) {
 			ctx.ui.setStatus(STATUS_KEY, icon + theme.fg("dim", (label || " no output") + ` · ${formatDuration(elapsed)}`));
 			return;

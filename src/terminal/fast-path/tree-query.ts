@@ -270,12 +270,14 @@ function buildTreeSpill(
   if (expandFullName || source.absolute) return { ...base, use_root_prefix: true, sep };
   if (source.style === "gci" && source.names) return { ...base, use_root_basename: true, sep };
   const slash = windows && !["find", "grep", "du"].includes(source.style) ? sep : "/";
-  const prefix =
-    t.display === "." && t.implicit && ["rg", "rg-files", "fd", "grep"].includes(source.style)
-      ? ""
-      : source.style === "fd" && t.display === "."
-        ? "./"
-        : t.display + (/[\\/]$/.test(t.display) ? "" : slash);
+  let prefix = t.display;
+  if (t.display === "." && t.implicit && ["rg", "rg-files", "fd", "grep"].includes(source.style)) {
+    prefix = "";
+  } else if (source.style === "fd" && t.display === ".") {
+    prefix = "./";
+  } else if (!/[\\/]$/.test(t.display)) {
+    prefix += slash;
+  }
   return {
     ...base,
     prefix,

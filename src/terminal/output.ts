@@ -28,7 +28,16 @@ export function utf8FloorBoundary(bytes: Uint8Array, limit: number): number {
   const floor = Math.max(0, capped - 4);
   while (lead > floor && (bytes[lead] & 0xc0) === 0x80) lead--;
   const b = bytes[lead];
-  const width = b < 0x80 ? 1 : b >= 0xc2 && b <= 0xdf ? 2 : b >= 0xe0 && b <= 0xef ? 3 : b >= 0xf0 && b <= 0xf4 ? 4 : 0;
+  let width = 0;
+  if (b < 0x80) {
+    width = 1;
+  } else if (b >= 0xc2 && b <= 0xdf) {
+    width = 2;
+  } else if (b >= 0xe0 && b <= 0xef) {
+    width = 3;
+  } else if (b >= 0xf0 && b <= 0xf4) {
+    width = 4;
+  }
   return width > 0 && lead + width > capped ? lead : capped;
 }
 
@@ -40,7 +49,14 @@ function utf8(bytes: Buffer, trimStart: boolean, trimEnd: boolean): string {
     let lead = end - 1;
     while (lead > start && (bytes[lead] & 0xc0) === 0x80) lead--;
     const byte = bytes[lead];
-    const width = byte < 0x80 ? 1 : byte < 0xe0 ? 2 : byte < 0xf0 ? 3 : 4;
+    let width = 4;
+    if (byte < 0x80) {
+      width = 1;
+    } else if (byte < 0xe0) {
+      width = 2;
+    } else if (byte < 0xf0) {
+      width = 3;
+    }
     if (lead + width > end) end = lead;
   }
   return bytes.subarray(start, end).toString("utf8");
