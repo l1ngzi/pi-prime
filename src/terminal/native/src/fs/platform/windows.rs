@@ -139,7 +139,7 @@ pub fn shell_culture() -> Option<serde_json::Value> {
 fn unix_ns(ticks: i128) -> i128 {
     (ticks - FILETIME_EPOCH) * 100
 }
-pub fn mtime_ns(meta: &fs::Metadata) -> i128 {
+pub(super) fn mtime_ns(meta: &fs::Metadata) -> i128 {
     unix_ns(meta.last_write_time().into())
 }
 
@@ -426,7 +426,7 @@ fn ntdll_api() -> Option<NtdllApi> {
 }
 
 /// Resolve the verbatim path of an already-opened directory handle for compatibility fallback.
-pub fn handle_path(handle: &DirHandle) -> io::Result<PathBuf> {
+fn handle_path(handle: &DirHandle) -> io::Result<PathBuf> {
     let mut buf = vec![0u16; 512];
     loop {
         let n = unsafe {

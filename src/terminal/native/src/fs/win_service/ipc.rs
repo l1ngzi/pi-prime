@@ -35,7 +35,6 @@ pub(super) struct Request {
 #[serde(tag = "op", rename_all = "snake_case")]
 pub(super) enum Operation {
     Ping,
-    Stats,
     #[serde(rename = "shell_du_v2")]
     DuV2 {
         path: PathBuf,
@@ -58,7 +57,7 @@ pub(super) enum Operation {
         #[serde(default)]
         trigger_warm: bool,
         #[serde(flatten)]
-        options: TreeQueryOptions,
+        options: Box<TreeQueryOptions>,
     },
     #[serde(rename = "walk_dir_v2")]
     WalkDirV2 {
@@ -490,15 +489,6 @@ pub(super) fn handle(
                 &mut writer,
                 &json!({"id":id,"ok":true,"protocol_version":1,"ops_version":2,"version":VERSION,"strict_acl":service_strict_acl}),
             )?,
-            Operation::Stats => {
-                let result = client.caller_auth().map(|_auth| {
-                    let mut stats = manager.stats();
-                    stats["backend"] = json!("mft_service");
-                    stats["strict_acl"] = json!(service_strict_acl);
-                    Some(stats)
-                });
-                answer(&mut writer, id, result)?;
-            }
             Operation::DuV2 {
                 path,
                 strict_acl,

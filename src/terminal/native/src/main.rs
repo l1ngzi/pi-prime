@@ -439,8 +439,11 @@ fn main() -> Result<()> {
             clear_std_handle_inherit()?;
             return fs::run_bridge();
         }
-        Some("--du") => return fs::run_du_cli(&raw_args[2..]),
-        Some("--service-status") if raw_args.len() == 2 => {
+        Some("--service-status") => {
+            anyhow::ensure!(
+                raw_args.len() == 2,
+                "Unexpected argument for --service-status"
+            );
             println!("{}", fs::service_status());
             return Ok(());
         }
@@ -448,8 +451,7 @@ fn main() -> Result<()> {
             mode @ ("--install-service"
             | "--ensure-service"
             | "--uninstall-service"
-            | "--fs-service"
-            | "--service-status"),
+            | "--fs-service"),
         ) => {
             #[cfg(windows)]
             return fs::win_service::run(mode, &raw_args[2..]);

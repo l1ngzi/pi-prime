@@ -5,7 +5,7 @@ use std::collections::VecDeque;
 use std::path::Path;
 use std::sync::{
     Arc, Condvar, Mutex, OnceLock, RwLock, RwLockReadGuard, RwLockWriteGuard,
-    atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
+    atomic::{AtomicBool, AtomicUsize, Ordering},
 };
 use std::time::{Duration, Instant};
 
@@ -290,7 +290,6 @@ impl Slot {
 #[derive(Default)]
 pub(in crate::fs) struct NtfsVolumeManager {
     pub(super) volumes: Mutex<VecDeque<(u8, Instant, Arc<Slot>)>>,
-    pub(super) syncs: Arc<AtomicU64>,
     #[cfg(test)]
     pub(super) fixture: Option<VolumeIndex>,
 }
@@ -334,7 +333,8 @@ impl NtfsVolumeManager {
         };
         drop(evicted);
     }
-    pub fn stats(&self) -> serde_json::Value {
+    #[cfg(test)]
+    pub(super) fn stats(&self) -> serde_json::Value {
         let (mut volumes, mut nodes) = (0, 0);
         for (_, _, slot) in self.volumes.lock().unwrap().iter() {
             let count = slot.nodes.load(Ordering::Relaxed);
@@ -343,12 +343,11 @@ impl NtfsVolumeManager {
                 nodes += count;
             }
         }
-        #[cfg(test)]
         if let Some(g) = &self.fixture {
             volumes += 1;
             nodes += g.count;
         }
-        serde_json::json!({"backend":"mft","loaded_volumes":volumes,"total_mft_nodes":nodes,"usn_sync_count":self.syncs.load(Ordering::Relaxed)})
+        serde_json::json!({"backend":"mft","loaded_volumes":volumes,"total_mft_nodes":nodes})
     }
     pub fn query_with<T>(
         &self,
@@ -398,7 +397,6 @@ impl NtfsVolumeManager {
             return;
         };
         let slot_for_thread = Arc::clone(slot);
-        let syncs = Arc::clone(&self.syncs);
         let builder = std::thread::Builder::new().name(format!("mft-warm-{}", char::from(letter)));
         if builder
             .spawn(move || {
@@ -442,7 +440,6 @@ impl NtfsVolumeManager {
                                 {
                                     v.mark.next = new_cursor;
                                     slot.nodes.store(v.graph.count, Ordering::Relaxed);
-                                    syncs.fetch_add(1, Ordering::Relaxed);
                                     write.finish_publish();
                                     return;
                                 }
@@ -493,7 +490,6 @@ impl NtfsVolumeManager {
                                 mark,
                             });
                             slot.nodes.store(count, Ordering::Relaxed);
-                            syncs.fetch_add(1, Ordering::Relaxed);
                             write.finish_publish();
                         }
                     }
@@ -609,7 +605,6 @@ impl NtfsVolumeManager {
             {
                 match v.volume.journal() {
                     Ok(end) if end.id == v.mark.id && end.next == v.mark.next => {
-                        self.syncs.fetch_add(1, Ordering::Relaxed);
                         return query(&v.graph);
                     }
                     Ok(end)
@@ -651,7 +646,6 @@ impl NtfsVolumeManager {
                                 .ok()
                                 .is_some_and(|end| end.id == v.mark.id && end.next == v.mark.next)
                         {
-                            self.syncs.fetch_add(1, Ordering::Relaxed);
                             return query(&v.graph);
                         }
                         if deadline.is_some_and(|end| Instant::now() >= end) {
@@ -673,7 +667,6 @@ impl NtfsVolumeManager {
                     cancel,
                 ) {
                     Ok(()) => {
-                        self.syncs.fetch_add(1, Ordering::Relaxed);
                         slot.nodes.store(v.graph.count, Ordering::Relaxed);
                         let read = write.downgrade()?;
                         return query(&read.get().unwrap().graph);
@@ -729,7 +722,6 @@ impl NtfsVolumeManager {
                     .ok()
                     .is_some_and(|end| end.id == v.mark.id && end.next == v.mark.next)
             {
-                self.syncs.fetch_add(1, Ordering::Relaxed);
                 return query(&v.graph);
             }
         }
@@ -744,7 +736,6 @@ impl NtfsVolumeManager {
                             .ok()
                             .is_some_and(|end| end.id == v.mark.id && end.next == v.mark.next)
                     {
-                        self.syncs.fetch_add(1, Ordering::Relaxed);
                         return query(&v.graph);
                     }
                 }
@@ -756,7 +747,6 @@ impl NtfsVolumeManager {
             if v.graph.serial == serial {
                 match v.volume.sync_usn(&mut v.graph, &mut v.mark, cancel) {
                     Ok(()) => {
-                        self.syncs.fetch_add(1, Ordering::Relaxed);
                         slot.nodes.store(v.graph.count, Ordering::Relaxed);
                         let read = write.downgrade()?;
                         return query(&read.get().unwrap().graph);
@@ -789,7 +779,6 @@ impl NtfsVolumeManager {
                 }
                 return Err(e);
             }
-            self.syncs.fetch_add(1, Ordering::Relaxed);
             slot.nodes.store(graph.count, Ordering::Relaxed);
             *write.get_mut() = Some(Cached {
                 volume,

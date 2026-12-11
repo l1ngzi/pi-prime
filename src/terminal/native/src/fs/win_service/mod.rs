@@ -25,7 +25,7 @@ pub(super) const PIPE_CLIENT_OPEN_ACCESS: u32 =
     FILE_READ_DATA | FILE_WRITE_DATA | FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES | SYNCHRONIZE;
 pub(super) const PIPE_OWNER_SDDL_MASK: &str = "0x0012019b";
 
-pub(super) use client::{du, query_tree, walk, with_volume_stats};
+pub(super) use client::{du, query_tree, walk};
 pub(super) use ipc::{CallerAuth, ImpersonationGuard, open_client_child, open_client_root};
 pub(crate) use lifecycle::run;
 pub(super) use scm::status;

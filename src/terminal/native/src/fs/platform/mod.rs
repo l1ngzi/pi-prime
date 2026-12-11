@@ -22,8 +22,6 @@ pub struct DirEntryInfo {
     #[cfg(windows)]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub attributes: Option<u32>,
-    #[cfg(unix)]
-    pub(in crate::fs) link_target_dir: Option<bool>,
     pub logical_size: u64,
     pub allocated_size: u64,
     pub mtime_ns: i128,
@@ -74,17 +72,6 @@ impl DirEntryInfo {
     }
     pub fn searchable(&self) -> bool {
         self.is_file && !self.is_symlink && !self.is_reparse_point
-    }
-    pub fn listing_dir(&self, _parent: &Path) -> Option<bool> {
-        if self.is_symlink || self.is_reparse_point {
-            #[cfg(unix)]
-            return self.link_target_dir;
-            #[cfg(windows)]
-            return fs::metadata(_parent.join(&self.name))
-                .ok()
-                .map(|m| m.is_dir());
-        }
-        Some(self.is_dir)
     }
 }
 
@@ -383,23 +370,21 @@ mod windows;
 
 #[cfg(unix)]
 pub(in crate::fs) use unix::UnixDirReader;
+#[cfg(all(unix, test))]
+use unix::mtime_ns;
 #[cfg(unix)]
 pub use unix::{
-    entry_info, long_path, mtime_ns, ps_has_nonstandard_ascii_case, ps_sort_key, scan_dir_entries,
-    scan_dir_entries_fast,
+    entry_info, long_path, ps_has_nonstandard_ascii_case, ps_sort_key, scan_dir_entries,
 };
 
-#[cfg(windows)]
-pub fn scan_dir_entries_fast(dir: &Path, need_metadata: bool) -> io::Result<Vec<DirEntryInfo>> {
-    scan_dir_entries(dir, need_metadata)
-}
-
+#[cfg(all(windows, test))]
+use windows::mtime_ns;
 #[cfg(windows)]
 pub use windows::{
-    DirHandle, RawDirEntry, dir_handle_is_empty, entry_info, exact_path, long_path, mtime_ns,
-    open_dir_child, open_dir_child_access, open_dir_exact, open_dir_root,
-    ps_has_nonstandard_ascii_case, ps_sort_key, scan_dir_entries, scan_dir_handle,
-    scan_dir_handle_streaming, shell_culture, volume_serial, wide_exact,
+    DirHandle, RawDirEntry, dir_handle_is_empty, entry_info, exact_path, long_path, open_dir_child,
+    open_dir_child_access, open_dir_exact, open_dir_root, ps_has_nonstandard_ascii_case,
+    ps_sort_key, scan_dir_entries, scan_dir_handle, scan_dir_handle_streaming, shell_culture,
+    volume_serial, wide_exact,
 };
 
 pub(super) fn is_nonstandard_ascii_case_locale_name(name: &str) -> bool {

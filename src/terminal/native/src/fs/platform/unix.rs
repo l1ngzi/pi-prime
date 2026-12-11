@@ -4,7 +4,7 @@ use std::fs;
 use std::io;
 use std::path::Path;
 
-pub fn mtime_ns(meta: &fs::Metadata) -> i128 {
+pub(super) fn mtime_ns(meta: &fs::Metadata) -> i128 {
     use std::os::unix::fs::MetadataExt;
     i128::from(meta.mtime()) * 1_000_000_000 + i128::from(meta.mtime_nsec())
 }
@@ -23,7 +23,6 @@ pub fn entry_info(path: &Path) -> io::Result<DirEntryInfo> {
         is_file: meta.is_file(),
         is_symlink: meta.is_symlink(),
         is_reparse_point: false,
-        link_target_dir: None,
         logical_size: meta.size(),
         allocated_size: meta.blocks() * 512,
         mtime_ns: mtime_ns(&meta),
@@ -35,7 +34,6 @@ pub fn entry_info(path: &Path) -> io::Result<DirEntryInfo> {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum UnixScanMode {
     FullMetadata,
-    Listing,
     FastTypes,
 }
 
@@ -69,7 +67,6 @@ fn dir_entry_from_stat(name: OsString, st: &libc::stat) -> DirEntryInfo {
         is_file: fmt == libc::S_IFREG,
         is_symlink: fmt == libc::S_IFLNK,
         is_reparse_point: false,
-        link_target_dir: None,
         logical_size: u64::try_from(st.st_size).unwrap_or(0),
         allocated_size: u64::try_from(st.st_blocks).unwrap_or(0).saturating_mul(512),
         mtime_ns: i128::from(st.st_mtime) * 1_000_000_000 + i128::from(st.st_mtime_nsec),
@@ -225,18 +222,10 @@ impl UnixDirReader {
                         )
                     }
                 };
-                let link_target_dir = if self.mode == UnixScanMode::Listing && is_symlink {
-                    let mut st: libc::stat = unsafe { std::mem::zeroed() };
-                    (unsafe { libc::fstatat(self.dirfd, name_ptr, &mut st, 0) } == 0)
-                        .then(|| (st.st_mode & libc::S_IFMT) == libc::S_IFDIR)
-                } else {
-                    None
-                };
                 DirEntryInfo {
                     is_hidden: name_bytes.starts_with(b"."),
                     name,
                     is_dir,
-                    link_target_dir,
                     is_file,
                     is_symlink,
                     ..DirEntryInfo::default()
@@ -247,35 +236,13 @@ impl UnixDirReader {
     }
 }
 
-fn scan_dir_unix(dir: &Path, mode: UnixScanMode) -> io::Result<Vec<DirEntryInfo>> {
-    let mut reader = UnixDirReader::open_mode(dir, mode)?;
+pub fn scan_dir_entries(dir: &Path, need_metadata: bool) -> io::Result<Vec<DirEntryInfo>> {
+    let mut reader = UnixDirReader::open_fast(dir, need_metadata)?;
     let mut found = Vec::new();
     while let Some(info) = reader.next_entry()? {
         found.push(info);
     }
     Ok(found)
-}
-
-pub fn scan_dir_entries(dir: &Path, need_metadata: bool) -> io::Result<Vec<DirEntryInfo>> {
-    scan_dir_unix(
-        dir,
-        if need_metadata {
-            UnixScanMode::FullMetadata
-        } else {
-            UnixScanMode::Listing
-        },
-    )
-}
-
-pub fn scan_dir_entries_fast(dir: &Path, need_metadata: bool) -> io::Result<Vec<DirEntryInfo>> {
-    scan_dir_unix(
-        dir,
-        if need_metadata {
-            UnixScanMode::FullMetadata
-        } else {
-            UnixScanMode::FastTypes
-        },
-    )
 }
 
 pub fn long_path(path: &Path) -> std::path::PathBuf {

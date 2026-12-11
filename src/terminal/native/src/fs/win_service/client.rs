@@ -213,16 +213,6 @@ pub(super) fn remote_outcome<T: DeserializeOwned>(
     })
 }
 
-pub(super) fn remote<T: DeserializeOwned>(
-    request: Value,
-    cancel: &AtomicBool,
-) -> Result<Option<T>> {
-    match remote_outcome(request, true, cancel)? {
-        RemoteOutcome::Value(v) => Ok(Some(v)),
-        _ => Ok(None),
-    }
-}
-
 pub(super) fn installed_service_strict_acl() -> bool {
     match service_process_and_config() {
         Ok(None) => false,
@@ -232,20 +222,6 @@ pub(super) fn installed_service_strict_acl() -> bool {
     }
 }
 
-pub(in crate::fs) fn with_volume_stats(mut stats: Value, cancel: &AtomicBool) -> Result<Value> {
-    let volume = if elevated() {
-        Some(ntfs_mft::local().stats())
-    } else {
-        remote::<Value>(json!({"op":"stats"}), cancel)?
-    };
-    if let Some(volume) = volume {
-        if volume["loaded_volumes"].as_u64().is_some_and(|n| n > 0) {
-            stats["backend"] = volume["backend"].clone();
-        }
-        stats["volume"] = volume;
-    }
-    Ok(stats)
-}
 pub(in crate::fs) fn query_tree(
     path: &Path,
     opts: &TreeQueryOptions,

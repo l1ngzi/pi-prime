@@ -125,15 +125,16 @@ fn pipe_round_trip_concurrency_read_only_protocol_and_shutdown() {
                 clients.spawn(|| {
                     barrier.wait();
                     let mut c = connect();
-                    let stats = c
-                        .request::<Value>(json!({"op":"stats"}), budget)
+                    let tree = c
+                        .request::<TreeQueryResult>(
+                            json!({"op":"query_tree_v2","path":r"Q:\Lab","mode":"count","strict_acl":false}),
+                            budget,
+                        )
                         .unwrap()
                         .result
                         .unwrap();
-                    assert_eq!(stats["backend"], "mft_service");
-                    assert_eq!(stats["loaded_volumes"], 1);
-                    assert!(stats["total_mft_nodes"].as_u64().unwrap() > 0);
-                    assert!(stats["usn_sync_count"].is_number());
+                    assert_eq!(tree.backend, "mft_service");
+                    assert!(tree.total_matched > 1);
                 });
             }
         });

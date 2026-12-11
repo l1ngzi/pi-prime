@@ -411,3 +411,54 @@ fn files_with_matches_limit_preserves_exact_totals() {
         ["z_unmatched.txt"]
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn explicit_file_links_keep_their_display_name_and_fifos_do_not_block() {
+    use std::ffi::CString;
+    use std::os::unix::{ffi::OsStrExt, fs::symlink};
+    let t = Temp::new();
+    let file = t.write("target", "needle\n");
+    let link = t.0.join("alias");
+    symlink(file, &link).unwrap();
+    let run = AtomicBool::new(false);
+    let m = WorkspaceManager::new().unwrap();
+    let result = shell_grep(&m, &link, "needle", &ShellGrepOptions::default(), &run).unwrap();
+    assert_eq!(result.rows[0].path, "alias");
+    let fifo = t.0.join("fifo");
+    let cpath = CString::new(fifo.as_os_str().as_bytes()).unwrap();
+    assert_eq!(unsafe { libc::mkfifo(cpath.as_ptr(), 0o600) }, 0);
+    // Direct open + explicit target + directory walk must never block on an unread FIFO.
+    assert!(super::super::platform::open_file(&fifo).is_ok());
+    assert!(shell_grep(&m, &fifo, "needle", &ShellGrepOptions::default(), &run).is_err());
+    let dir_res = shell_grep(&m, &t.0, "needle", &ShellGrepOptions::default(), &run).unwrap();
+    assert_eq!(dir_res.total_matches, 1);
+    assert_eq!(dir_res.rows[0].path, "target");
+}
+
+#[test]
+fn large_text_with_unique_matches_is_searchable_when_warm() {
+    let t = Temp::new();
+    let mut data = vec![b'x'; super::super::trigram::MAX_INDEXED_FILE_BYTES as usize];
+    data.extend_from_slice(b"\nunique-at-the-end\n");
+    t.write("large", data);
+    let m = WorkspaceManager::new().unwrap();
+    let run = AtomicBool::new(false);
+    let opts = ShellGrepOptions {
+        respect_gitignore: true,
+        literal: true,
+        ..Default::default()
+    };
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(12);
+    loop {
+        let result = shell_grep(&m, &t.0, "unique-at-the-end", &opts, &run).unwrap();
+        assert_eq!(result.total_matches, 1);
+        assert_eq!(result.rows[0].line_number, 2);
+        if result.indexed {
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline);
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert_eq!(m.unindexed_text_docs(), 1);
+}

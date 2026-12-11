@@ -122,7 +122,7 @@ impl Query {
             return Ok(children);
         }
         #[cfg(not(windows))]
-        let items = match platform::scan_dir_entries_fast(&dir, self.needs_metadata) {
+        let items = match platform::scan_dir_entries(&dir, self.needs_metadata) {
             Err(_) if self.opts.ignore_errors && depth > 0 => return Ok(Vec::new()),
             result => result?,
         };

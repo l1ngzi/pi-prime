@@ -392,8 +392,7 @@ impl<'a> FusedGrep<'a> {
         };
         let Some((entries, _)) = self.manager.warm_candidates(
             dir_path,
-            Some(plan),
-            usize::MAX,
+            plan,
             !self.opts.include_hidden,
             |e| {
                 e.file
@@ -402,7 +401,6 @@ impl<'a> FusedGrep<'a> {
                         .strip_prefix(self.root)
                         .is_ok_and(|rel| self.accepts(Path::new(&lossy_normalized(rel))))
             },
-            true,
             cancel,
         )?
         else {
@@ -434,7 +432,7 @@ impl<'a> FusedGrep<'a> {
         let dir_path = self.root.join(&rel);
         // Windows NtQueryDirectoryFile returns logical_size in the directory buffer for free;
         // on Unix avoid per-entry lstat syscalls and let `scan()` fstat only matched files.
-        let items = match platform::scan_dir_entries_fast(&dir_path, cfg!(windows)) {
+        let items = match platform::scan_dir_entries(&dir_path, cfg!(windows)) {
             Err(_) if self.opts.ignore_errors && depth > 0 => return Ok((Vec::new(), Vec::new())),
             result => result?,
         };
@@ -730,11 +728,9 @@ pub fn shell_grep(
         if let Some((entries, backend)) = manager.warm_candidates_or_start(
             &root,
             path,
-            Some(&plan),
-            usize::MAX,
+            &plan,
             !o.include_hidden,
             |e| e.file && e.path.strip_prefix(&root).is_ok_and(&accepts),
-            true,
             cancel,
         )? {
             let mut files: Vec<(PathBuf, String, Option<u64>)> = Vec::with_capacity(entries.len());

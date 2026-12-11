@@ -22,7 +22,6 @@ pub use manager::WorkspaceManager;
 
 pub(super) const MAX_WORKSPACES: usize = 8;
 pub(super) const IDLE: Duration = Duration::from_secs(15 * 60);
-pub(super) const WALK_BATCH: usize = 8;
 
 // Keep the original spelling for display. Compare paths component-wise, with
 // Windows case folding, including when a deleted path can no longer be resolved.
@@ -215,7 +214,7 @@ impl DirectorySource {
         if let Some(groups) = &self.groups {
             return Ok(groups.lock().unwrap().remove(path).unwrap_or_default());
         }
-        platform::scan_dir_entries_fast(path, metadata)
+        platform::scan_dir_entries(path, metadata)
     }
 }
 
@@ -362,7 +361,6 @@ pub(super) struct Tree {
     pub(super) records: HashMap<u32, Record>,
     pub(super) grams: TrigramIndex,
     pub(super) next_id: u32,
-    pub(super) files: usize,
 }
 impl Tree {
     pub(super) fn put(&mut self, key: PathKey, entry: SearchEntry, content: Option<Document>) {
@@ -379,16 +377,12 @@ impl Tree {
         } else {
             self.grams.remove_doc(id);
         }
-        self.files += usize::from(entry.file);
-        if let Some(old) = self.records.insert(id, Record { entry, seen: true }) {
-            self.files -= usize::from(old.entry.file);
-        }
+        self.records.insert(id, Record { entry, seen: true });
     }
     pub(super) fn remove(&mut self, key: &PathKey) -> Option<SearchEntry> {
         let id = self.paths.remove(key)?;
         let record = self.records.remove(&id).unwrap();
         self.grams.remove_doc(id);
-        self.files -= usize::from(record.entry.file);
         Some(record.entry)
     }
 
@@ -443,8 +437,7 @@ impl Tree {
     pub(super) fn select(
         &self,
         search: &Path,
-        plan: Option<&QueryPlan>,
-        limit: usize,
+        plan: &QueryPlan,
         skip_hidden: bool,
         filter: &impl Fn(&SearchEntry) -> bool,
         cancel: &AtomicBool,
@@ -452,9 +445,7 @@ impl Tree {
         let mut out = Vec::new();
         let base = path_key(search);
         let mut hidden_cache = HashMap::new();
-        if let Some(plan) = plan
-            && let CandidateSet::Docs(ids) = self.grams.query_candidates(plan)
-        {
+        if let CandidateSet::Docs(ids) = self.grams.query_candidates(plan) {
             for id in ids {
                 check_cancel(cancel)?;
                 let e = &self.records[&id].entry;
@@ -463,9 +454,6 @@ impl Tree {
                     && (!skip_hidden || !self.is_hidden_under(search, e, &mut hidden_cache)?)
                 {
                     out.push(e.clone());
-                    if out.len() == limit {
-                        return Ok(out);
-                    }
                 }
             }
         } else {
@@ -477,14 +465,11 @@ impl Tree {
                     }
                     check_cancel(cancel)?;
                     let e = &self.records[id].entry;
-                    if (plan.is_none() || !self.grams.is_binary(*id))
+                    if !self.grams.is_binary(*id)
                         && filter(e)
                         && (!skip_hidden || !self.is_hidden_under(search, e, &mut hidden_cache)?)
                     {
                         out.push(e.clone());
-                        if out.len() == limit {
-                            return Ok(out);
-                        }
                     }
                 }
             }

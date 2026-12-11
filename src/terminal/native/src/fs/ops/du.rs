@@ -1,7 +1,6 @@
-use super::super::check_cancel;
 use super::super::platform::{self, DirEntryInfo};
 use super::super::tree::Excludes;
-use super::display_path;
+use super::super::{check_cancel, display_path};
 use anyhow::Result;
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -135,7 +134,7 @@ impl DuRows {
             return;
         }
         let row = DuRow {
-            path: display_path(path),
+            path: display_path(path).into_owned(),
             is_dir: dir,
             allocated_bytes: total.allocated_bytes,
             logical_bytes: total.logical_bytes,

@@ -56,9 +56,7 @@ pub(super) struct WorkspaceIndex {
     pub(super) root: PathBuf,
     pub(super) allow_volume: bool,
     pub(super) state: Mutex<State>,
-    pub(super) state_cv: Condvar,
     pub(super) tree: Mutex<Tree>,
-    pub(super) refresh_scheduled: AtomicBool,
     pub(super) dirty: Arc<Mutex<Dirty>>,
     pub(super) watcher: Mutex<Option<RecommendedWatcher>>,
     pub(super) extra_dirs: Mutex<HashSet<PathBuf>>,
@@ -557,13 +555,11 @@ impl WorkspaceIndex {
     pub(super) fn ready_guard<'a>(
         self: &'a Arc<Self>,
         cancel: &AtomicBool,
-        wait_if_refreshing: bool,
     ) -> Result<Option<std::sync::MutexGuard<'a, State>>> {
         struct RefreshGuard<'b>(&'b WorkspaceIndex);
         impl Drop for RefreshGuard<'_> {
             fn drop(&mut self) {
                 self.0.state.lock().unwrap().refreshing = false;
-                self.0.state_cv.notify_all();
             }
         }
         let mut state = self.state.lock().unwrap();
@@ -579,16 +575,7 @@ impl WorkspaceIndex {
                 return Ok(None);
             }
             if state.refreshing {
-                if !wait_if_refreshing {
-                    return Ok(None);
-                }
-                check_cancel(cancel)?;
-                let (next, _) = self
-                    .state_cv
-                    .wait_timeout(state, Duration::from_millis(10))
-                    .unwrap();
-                state = next;
-                continue;
+                return Ok(None);
             }
             check_cancel(cancel)?;
             let dirty = std::mem::take(&mut *self.dirty.lock().unwrap());
@@ -637,7 +624,6 @@ impl WorkspaceIndex {
 
     pub(super) fn retire(&self) {
         self.stopped.store(true, Ordering::Relaxed);
-        self.state_cv.notify_all();
         self.watcher.lock().unwrap().take();
     }
 }

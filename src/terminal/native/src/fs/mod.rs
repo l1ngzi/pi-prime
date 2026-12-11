@@ -11,13 +11,13 @@ pub(crate) mod win_service;
 mod workspace;
 
 use crate::{MAX_ERROR_CHARS, bounded, emit, request_id};
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Result, ensure};
 use platform::StorageKind;
 use rayon::{ThreadPool, ThreadPoolBuilder};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use std::borrow::Cow;
 use std::collections::{HashMap, hash_map::Entry};
-use std::ffi::OsString;
 use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{
@@ -43,6 +43,15 @@ pub fn service_status() -> Value {
 fn check_cancel(cancel: &AtomicBool) -> Result<()> {
     ensure!(!cancel.load(Ordering::Relaxed), "Operation aborted");
     Ok(())
+}
+
+pub(in crate::fs) fn display_path(path: &Path) -> Cow<'_, str> {
+    let s = path.to_string_lossy();
+    if cfg!(windows) && s.contains('\\') {
+        s.replace('\\', "/").into()
+    } else {
+        s
+    }
 }
 fn logical_cpus() -> usize {
     std::thread::available_parallelism().map_or(1, |n| n.get())
@@ -155,21 +164,6 @@ struct Request {
 #[derive(Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 enum Operation {
-    Ls {
-        path: PathBuf,
-        limit: Option<usize>,
-    },
-    Find {
-        path: PathBuf,
-        pattern: String,
-        limit: Option<usize>,
-    },
-    Grep {
-        path: PathBuf,
-        pattern: String,
-        #[serde(flatten)]
-        options: ops::GrepOptions,
-    },
     Du {
         path: PathBuf,
         #[serde(flatten)]
@@ -178,18 +172,14 @@ enum Operation {
     TreeQuery {
         path: PathBuf,
         #[serde(flatten)]
-        options: ops::TreeQueryOptions,
+        options: Box<ops::TreeQueryOptions>,
     },
     ShellGrep {
         path: PathBuf,
         pattern: String,
         #[serde(flatten)]
-        options: ops::ShellGrepOptions,
+        options: Box<ops::ShellGrepOptions>,
     },
-    NotifyWrite {
-        path: PathBuf,
-    },
-    Stats,
     ServiceStatus,
     Cancel {
         target_id: u64,
@@ -215,17 +205,6 @@ impl Request {
         check_cancel(cancel)?;
         let id = self.id;
         match self.operation {
-            Operation::Ls { path, limit } => encode_reply(id, ops::ls(&path, limit, cancel)?),
-            Operation::Find {
-                path,
-                pattern,
-                limit,
-            } => encode_reply(id, ops::find(manager, &path, &pattern, limit, cancel)?),
-            Operation::Grep {
-                path,
-                pattern,
-                options,
-            } => encode_reply(id, ops::grep(manager, &path, &pattern, &options, cancel)?),
             Operation::TreeQuery { path, options } => encode_reply(
                 id,
                 ops::tree_query(&path, &options, cancel, disk.for_path(&path))?,
@@ -240,15 +219,6 @@ impl Request {
             ),
             Operation::Du { path, options } => {
                 encode_reply(id, ops::du(&path, &options, cancel, disk.for_path(&path))?)
-            }
-            Operation::NotifyWrite { path } => {
-                encode_reply(id, json!({"updated": manager.notify_write(&path, cancel)?}))
-            }
-            Operation::Stats => {
-                let stats = manager.stats();
-                #[cfg(windows)]
-                let stats = win_service::with_volume_stats(stats, cancel)?;
-                encode_reply(id, stats)
             }
             Operation::ServiceStatus => encode_reply(id, service_status()),
             Operation::Cancel { .. } => unreachable!("cancel is handled by the reader"),
@@ -416,122 +386,6 @@ pub fn run_bridge() -> Result<()> {
         drop(end);
         result
     })
-}
-
-const DU_HELP: &str = "\
-Usage: pi-prime-terminal --du [path] [options]
-
-  -d, --depth N       List entries through depth N (default 1)
-  -n, --limit N       Show at most N entries (default 30)
-  -a, --apparent      Sort by logical size (default: allocated size)
-      --files         Include files in the table (default)
-      --no-files      List directories only
-      --exclude GLOB  Skip matching names or relative paths (repeatable)
-      --json          Print the complete structured result
-  -h, --help          Show this help";
-
-fn human(bytes: u64) -> String {
-    let units = ["B", "KiB", "MiB", "GiB", "TiB", "PiB", "EiB"];
-    let mut size = bytes as f64;
-    let mut i = 0;
-    while size >= 1024.0 && i + 1 < units.len() {
-        size /= 1024.0;
-        i += 1;
-    }
-    if i == 0 {
-        format!("{bytes} B")
-    } else {
-        format!("{size:.1} {}", units[i])
-    }
-}
-
-pub fn run_du_cli(args: &[OsString]) -> Result<()> {
-    let mut options = ops::DuOptions::default();
-    let (mut path, mut json, mut positional) = (None, false, false);
-    let mut args = args.iter();
-    while let Some(arg) = args.next() {
-        match if positional { None } else { arg.to_str() } {
-            Some("--help" | "-h") => {
-                println!("{DU_HELP}");
-                return Ok(());
-            }
-            Some("--") => positional = true,
-            Some("--depth" | "-d" | "--limit" | "-n") => {
-                let n = args
-                    .next()
-                    .and_then(|s| s.to_str())
-                    .and_then(|s| s.parse::<usize>().ok())
-                    .with_context(|| {
-                        format!(
-                            "Expected a non-negative integer after {}",
-                            arg.to_string_lossy()
-                        )
-                    })?;
-                if arg == "-d" || arg == "--depth" {
-                    options.max_depth = n;
-                } else {
-                    options.limit = n;
-                }
-            }
-            Some("--apparent" | "-a") => options.apparent_size = true,
-            Some("--files") => options.include_files = true,
-            Some("--no-files") => options.include_files = false,
-            Some("--exclude") => options.exclude_globs.push(
-                args.next()
-                    .and_then(|s| s.to_str())
-                    .context("Expected an exclusion glob")?
-                    .into(),
-            ),
-            Some(s) if s.starts_with("--exclude=") => options.exclude_globs.push(s[10..].into()),
-            Some("--json") => json = true,
-            Some(s) if s.starts_with('-') => bail!("Unknown option: {s}"),
-            _ => {
-                ensure!(path.is_none(), "Expected a single path");
-                path = Some(PathBuf::from(arg));
-            }
-        }
-    }
-    let path = path.unwrap_or_else(|| ".".into());
-    let du_pool = pool_sized(
-        "fs-du",
-        disk_pool_threads(logical_cpus(), platform::storage_kind(&path), env_threads()),
-    )?;
-    let result = ops::du(&path, &options, &AtomicBool::new(false), &du_pool)?;
-    if json {
-        println!("{}", serde_json::to_string(&result)?);
-    } else {
-        let t = &result.totals;
-        println!(
-            "{}  [backend: {}]\n{} allocated, {} logical   |   {} files, {} directories   |   {} ms",
-            result.path,
-            result.backend,
-            human(t.allocated_bytes),
-            human(t.logical_bytes),
-            t.file_count,
-            t.dir_count,
-            result.elapsed_ms
-        );
-        if t.error_count > 0 {
-            println!("Unreadable directories: {}", t.error_count);
-        }
-        if !result.entries.is_empty() {
-            println!(
-                "\n{:>12}  {:>12}  {:>10}  Path",
-                "Allocated", "Logical", "Files"
-            );
-            for row in result.entries {
-                println!(
-                    "{:>12}  {:>12}  {:>10}  {}{}",
-                    human(row.allocated_bytes),
-                    human(row.logical_bytes),
-                    row.file_count,
-                    row.path,
-                    if row.is_dir { "/" } else { "" }
-                );
-            }
-        }
-    }
-    Ok(())
 }
 
 #[cfg(test)]
@@ -794,7 +648,7 @@ mod tests {
             bridge.send(json!({"id":id,"op":"du","path":tmp.0}));
         }
         bridge.send(json!({"id":40,"op":"cancel","target_id":35}));
-        bridge.send(json!({"id":41,"op":"ls","path":short.parent()}));
+        bridge.send(json!({"id":41,"op":"tree_query","path":short.parent(),"max_depth":1}));
         let mut completed = 0;
         let (mut cancelled, mut quick, mut ack) = (false, false, false);
         while completed < 16 || !quick || !ack {
@@ -805,7 +659,7 @@ mod tests {
                     ack = true;
                 }
                 41 => {
-                    assert_eq!(msg["result"]["entries"], json!(["one"]));
+                    assert_eq!(msg["result"]["entries"][0]["rel_path"], "one");
                     assert!(completed < 16);
                     quick = true;
                 }
@@ -822,8 +676,9 @@ mod tests {
             }
         }
         assert!(cancelled);
-        bridge.send(json!({"id":50,"op":"find","path":tmp.0,"pattern":"one"}));
-        assert_eq!(bridge.reply()["result"]["entries"], json!(["short/one"]));
+        bridge
+            .send(json!({"id":50,"op":"shell_grep","path":tmp.0,"pattern":"hello","literal":true}));
+        assert_eq!(bridge.reply()["result"]["rows"][0]["path"], "short/one");
         bridge.send(json!({"id":51,"op":"du","path":tmp.0}));
         bridge.eof();
     }
@@ -868,67 +723,5 @@ mod tests {
             assert_eq!(status["version"].is_string(), status["reachable"] == true);
         }
         bridge.eof();
-    }
-
-    #[test]
-    fn actual_du_cli_json_table_defaults_and_flags() {
-        let root = Temp::new();
-        root.write("dir/file", "abcdef");
-        root.write("small", "x");
-        let run = |args: &[&str]| {
-            Command::new(executable())
-                .current_dir(&root.0)
-                .arg("--du")
-                .args(args)
-                .output()
-                .unwrap()
-        };
-        let output = run(&[
-            "--json",
-            "-d",
-            "2",
-            "-n",
-            "1",
-            "-a",
-            "--files",
-            "--no-files",
-        ]);
-        assert!(output.status.success());
-        let v: Value = serde_json::from_slice(&output.stdout).unwrap();
-        assert_eq!(v["path"], ".");
-        assert_eq!(v["file_count"], 2);
-        assert_eq!(v["entries"].as_array().unwrap().len(), 1);
-        assert_eq!(v["entries"][0]["path"], "dir");
-        let json_backend = v["backend"].as_str().unwrap();
-        assert!(matches!(
-            json_backend,
-            "nt_query_directory" | "mft_service" | "mft" | "posix"
-        ));
-        let table = String::from_utf8(run(&["."]).stdout).unwrap();
-        // On Windows with pi-prime-fs-svc running, the first invocation can warm the
-        // volume in the background so the second invocation upgrades to mft_service.
-        assert!(
-            table.contains(&format!("[backend: {json_backend}]"))
-                || (cfg!(windows)
-                    && (table.contains("[backend: mft_service]")
-                        || table.contains("[backend: nt_query_directory]"))),
-            "unexpected backend tag in table output: {table}"
-        );
-        for column in ["Allocated", "Logical", "Files", "dir/", "ms"] {
-            assert!(table.contains(column));
-        }
-        assert!(
-            String::from_utf8(run(&["-h"]).stdout)
-                .unwrap()
-                .contains("--apparent")
-        );
-        for args in [
-            &["--depth", "-1"][..],
-            &["--limit"],
-            &["--bad"],
-            &["a", "b"],
-        ] {
-            assert!(!run(args).status.success());
-        }
     }
 }

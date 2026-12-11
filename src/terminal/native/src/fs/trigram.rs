@@ -68,6 +68,7 @@ impl Document {
     }
 }
 
+#[cfg(test)]
 impl<T: AsRef<[u8]>> From<T> for Document {
     fn from(bytes: T) -> Self {
         Self::from_bytes(bytes.as_ref())
@@ -494,9 +495,9 @@ pub struct TrigramIndex {
     dead_postings: usize,
     live_docs: usize,
     dead_slots: usize,
-    pub unindexed_text_docs: HashSet<u32>,
+    unindexed_text_docs: HashSet<u32>,
     binary_docs: HashSet<u32>,
-    pub bytes: usize,
+    bytes: usize,
     budget: usize,
     shared_bytes: Arc<AtomicUsize>,
 }
@@ -530,6 +531,11 @@ impl TrigramIndex {
         let mut index = Self::default();
         index.shared_bytes = shared;
         index
+    }
+
+    #[cfg(test)]
+    pub(in crate::fs) fn unindexed_doc_count(&self) -> usize {
+        self.unindexed_text_docs.len()
     }
 
     #[inline]

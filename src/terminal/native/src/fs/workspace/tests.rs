@@ -1,8 +1,10 @@
+use super::super::display_path;
 use super::super::platform::{self, DirEntryInfo};
+use super::super::shell_grep::{ShellGrepOptions, ShellGrepResult, shell_grep};
+use super::super::trigram::QueryPlan;
 use notify::{Event, EventKind};
-use serde_json::{Value, json};
 use std::collections::HashSet;
-use std::fs;
+use std::fs::{self, File};
 use std::path::Path;
 use std::sync::{Arc, Condvar, Mutex, atomic::AtomicBool};
 use std::time::{Duration, Instant};
@@ -10,16 +12,36 @@ use std::time::{Duration, Instant};
 use super::index::*;
 use super::manager::*;
 use super::*;
-use crate::fs::{ops, tests::Temp};
-use std::fs::File;
+use crate::fs::tests::Temp;
+
 static RUN: AtomicBool = AtomicBool::new(false);
-fn find(m: &WorkspaceManager, p: &Path, pattern: &str) -> Value {
-    serde_json::to_value(ops::find(m, p, pattern, None, &RUN).unwrap()).unwrap()
+
+fn grep_opts(include_hidden: bool) -> ShellGrepOptions {
+    ShellGrepOptions {
+        respect_gitignore: true,
+        literal: true,
+        include_hidden,
+        ..Default::default()
+    }
 }
-fn grep(m: &WorkspaceManager, p: &Path, needle: &str) -> Value {
-    serde_json::to_value(ops::grep(m, p, needle, &ops::GrepOptions::default(), &RUN).unwrap())
-        .unwrap()
+
+fn grep(m: &WorkspaceManager, p: &Path, needle: &str) -> ShellGrepResult {
+    shell_grep(m, p, needle, &grep_opts(false), &RUN).unwrap()
 }
+
+fn warm_files(m: &WorkspaceManager, p: &Path) -> Option<Vec<String>> {
+    let root = fs::canonicalize(p).unwrap();
+    let (entries, _) = m
+        .warm_candidates_or_start(&root, p, &QueryPlan::FullScan, false, |e| e.file, &RUN)
+        .unwrap()?;
+    let mut files: Vec<String> = entries
+        .into_iter()
+        .map(|e| display_path(e.path.strip_prefix(&root).unwrap()).into_owned())
+        .collect();
+    files.sort_unstable();
+    Some(files)
+}
+
 fn eventually(mut check: impl FnMut() -> bool) {
     let deadline = Instant::now() + Duration::from_secs(12);
     while !check() {
@@ -29,50 +51,13 @@ fn eventually(mut check: impl FnMut() -> bool) {
 }
 
 #[test]
-fn warm_subpath_write_through_survives_same_size_and_mtime_and_removal() {
-    let t = Temp::new();
-    t.write(".git/info/exclude", "");
-    let file = t.write("src/file", "aaaaa");
-    t.write("other/file", "bbbbb");
-    let m = WorkspaceManager::new().unwrap();
-    eventually(|| find(&m, &t.0, "*")["indexed"] == true);
-    let stamp = fs::metadata(&file).unwrap().modified().unwrap();
-    fs::write(&file, "bbbbb").unwrap();
-    File::options()
-        .write(true)
-        .open(&file)
-        .unwrap()
-        .set_modified(stamp)
-        .unwrap();
-    assert!(m.notify_write(&file, &RUN).unwrap());
-    let sub = t.0.join("src");
-    let hits = grep(&m, &sub, "bbbbb");
-    assert_eq!(hits["lines"][0]["path"], "file");
-    assert_eq!(hits["total_lines"], 1);
-    assert_eq!(m.stats()["workspaces"], 1);
-    let new = t.write("src/new", "ccccc");
-    assert!(m.notify_write(&new, &RUN).unwrap());
-    assert_eq!(find(&m, &sub, "new")["entries"], json!(["new"]));
-    assert_eq!(grep(&m, &sub, "ccccc")["total_lines"], 1);
-    fs::remove_file(&file).unwrap();
-    assert!(m.notify_write(&file, &RUN).unwrap());
-    assert_eq!(grep(&m, &sub, "bbbbb")["total_lines"], 0);
-    assert!(
-        find(&m, &sub, "file")["entries"]
-            .as_array()
-            .unwrap()
-            .is_empty()
-    );
-}
-
-#[test]
 fn directory_events_refresh_leaves_without_full_reconcile() {
     let t = Temp::new();
     t.write(".git/info/exclude", "");
     let a = t.write("src/a.ts", "alpha_token");
     t.write("src/b.ts", "beta_token");
     let m = WorkspaceManager::new().unwrap();
-    eventually(|| find(&m, &t.0, "*")["indexed"] == true);
+    eventually(|| warm_files(&m, &t.0).is_some());
     let ws = m.active().into_iter().next().unwrap();
 
     // Simulate a delayed directory-level event (as emitted by macOS FSEvents or
@@ -81,22 +66,46 @@ fn directory_events_refresh_leaves_without_full_reconcile() {
     let src_dir = t.0.join("src");
     ws.dirty.lock().unwrap().push(src_dir.clone());
     {
-        let guard = ws.ready_guard(&RUN, true).unwrap();
+        let guard = ws.ready_guard(&RUN).unwrap();
         assert!(
             guard.is_some(),
             "directory leaf update must stay Ready without full reconcile"
         );
         assert!(guard.unwrap().phase == Phase::Ready);
     }
-    assert_eq!(grep(&m, &src_dir, "gamma_token_updated")["indexed"], true);
-    assert_eq!(grep(&m, &src_dir, "gamma_token_updated")["total_lines"], 1);
-    assert_eq!(grep(&m, &src_dir, "alpha_token")["total_lines"], 0);
+    let hit = grep(&m, &src_dir, "gamma_token_updated");
+    assert!(hit.indexed);
+    assert_eq!(hit.total_matches, 1);
+    assert_eq!(grep(&m, &src_dir, "alpha_token").total_matches, 0);
+
+    // Explicit file-level dirty event refreshes even when size and mtime are preserved,
+    // and removes deleted leaves cleanly.
+    let stamp = fs::metadata(&a).unwrap().modified().unwrap();
+    fs::write(&a, "omega_token_same_ln").unwrap();
+    File::options()
+        .write(true)
+        .open(&a)
+        .unwrap()
+        .set_modified(stamp)
+        .unwrap();
+    ws.dirty.lock().unwrap().push(a.clone());
+    assert!(ws.ready_guard(&RUN).unwrap().is_some());
+    assert_eq!(grep(&m, &src_dir, "omega_token_same_ln").total_matches, 1);
+
+    let extra = t.write("src/new.ts", "new_leaf_token");
+    ws.dirty.lock().unwrap().push(extra.clone());
+    assert!(ws.ready_guard(&RUN).unwrap().is_some());
+    assert_eq!(grep(&m, &src_dir, "new_leaf_token").total_matches, 1);
+    fs::remove_file(&extra).unwrap();
+    ws.dirty.lock().unwrap().push(extra);
+    assert!(ws.ready_guard(&RUN).unwrap().is_some());
+    assert_eq!(grep(&m, &src_dir, "new_leaf_token").total_matches, 0);
 
     // Creating a new subdirectory must still trigger a fail-safe reconcile.
     t.write("src/nested/c.ts", "delta_nested_token");
     ws.dirty.lock().unwrap().push(src_dir);
     {
-        let guard = ws.ready_guard(&RUN, true).unwrap();
+        let guard = ws.ready_guard(&RUN).unwrap();
         assert!(
             guard.is_none() || ws.state.lock().unwrap().phase == Phase::Reconciling,
             "new subdirectory must trigger reconcile"
@@ -104,7 +113,7 @@ fn directory_events_refresh_leaves_without_full_reconcile() {
     }
     eventually(|| {
         let r = grep(&m, &t.0, "delta_nested_token");
-        r["indexed"] == true && r["total_lines"] == 1
+        r.indexed && r.total_matches == 1
     });
 }
 
@@ -118,7 +127,7 @@ fn replaced_directories_and_root_trigger_reconcile_and_refresh_honors_cancel() {
     fs::write(repo.join("pkg/sub/old.txt"), "old_subtree_token").unwrap();
 
     let m = WorkspaceManager::new().unwrap();
-    eventually(|| find(&m, &repo, "*")["indexed"] == true);
+    eventually(|| warm_files(&m, &repo).is_some());
     let ws = m.active().into_iter().next().unwrap();
 
     // Replace `pkg` with another directory containing a same-named `sub` child.
@@ -142,7 +151,7 @@ fn replaced_directories_and_root_trigger_reconcile_and_refresh_honors_cancel() {
     eventually(|| {
         let new_hit = grep(&m, &repo, "new_subtree_token");
         let old_hit = grep(&m, &repo, "old_subtree_token");
-        new_hit["indexed"] == true && new_hit["total_lines"] == 1 && old_hit["total_lines"] == 0
+        new_hit.indexed && new_hit.total_matches == 1 && old_hit.total_matches == 0
     });
 
     // Cancelling a directory refresh preserves the dirty path for the next caller.
@@ -152,26 +161,23 @@ fn replaced_directories_and_root_trigger_reconcile_and_refresh_honors_cancel() {
     }
     ws.dirty.lock().unwrap().push(many_dir.clone());
     let canceled = AtomicBool::new(true);
-    assert!(ws.ready_guard(&canceled, true).is_err());
+    assert!(ws.ready_guard(&canceled).is_err());
     assert!(
         ws.dirty.lock().unwrap().paths.contains(&many_dir),
         "cancelled refresh must requeue directory for subsequent query"
     );
     eventually(|| {
         let r = grep(&m, &repo, "cancel_resume_tok");
-        r["indexed"] == true && r["total_lines"] == 16
+        r.indexed && r.total_matches == 16
     });
 
-    // While a refresh is active, non-blocking warm queries return None immediately and
-    // cancelled waiters abort instead of blocking on ws.state.
+    // While a refresh is active, non-blocking warm queries return None immediately.
     ws.state.lock().unwrap().refreshing = true;
     let nonblocking = m
-        .warm_candidates_or_start(&repo, &repo, None, 10, false, |_| true, true, &RUN)
+        .warm_candidates_or_start(&repo, &repo, &QueryPlan::FullScan, false, |_| true, &RUN)
         .unwrap();
     assert!(nonblocking.is_none());
-    assert!(ws.ready_guard(&canceled, true).is_err());
     ws.state.lock().unwrap().refreshing = false;
-    ws.state_cv.notify_all();
 
     // Unrelated folder create/remove events outside ws.root must not force reconcile.
     let mut dirty = Dirty::default();
@@ -187,8 +193,6 @@ fn replaced_directories_and_root_trigger_reconcile_and_refresh_honors_cancel() {
     fs::write(new_root.join(".git/info/exclude"), "").unwrap();
     fs::write(new_root.join("fresh.txt"), "replaced_root_token").unwrap();
     let moved_root = outer.0.join("repo_old");
-    // Retire watcher temporarily only if Windows holds a handle on `repo`, or test
-    // `refresh(&ws.root)` directly against a moved-away root_id mismatch.
     let replaced_on_disk = fs::rename(&repo, &moved_root).is_ok();
     if replaced_on_disk {
         fs::rename(&new_root, &repo).unwrap();
@@ -196,10 +200,10 @@ fn replaced_directories_and_root_trigger_reconcile_and_refresh_honors_cancel() {
             ws.refresh(&repo, &RUN).unwrap(),
             "replaced workspace root must require reconcile and watcher reattach"
         );
-        assert!(m.notify_write(&repo, &RUN).unwrap());
+        ws.dirty.lock().unwrap().reconcile = true;
         eventually(|| {
             let r = grep(&m, &repo, "replaced_root_token");
-            r["indexed"] == true && r["total_lines"] == 1
+            r.indexed && r.total_matches == 1
         });
     } else {
         // On Windows, ReadDirectoryChangesW holds an open handle preventing rename of
@@ -298,22 +302,27 @@ fn watcher_refreshes_external_creates_edits_renames_and_ignore_rules() {
     t.write("sample", "original");
     t.write(".git/info/exclude", "hidden-by-repo\n");
     let m = WorkspaceManager::new().unwrap();
-    eventually(|| find(&m, &t.0, "*")["indexed"] == true);
+    eventually(|| warm_files(&m, &t.0).is_some());
     let fresh = t.write("fresh", "brand-new");
-    eventually(|| grep(&m, &t.0, "brand-new")["total_lines"] == 1);
+    eventually(|| grep(&m, &t.0, "brand-new").total_matches == 1);
     fs::write(&fresh, "other-content").unwrap();
-    eventually(|| grep(&m, &t.0, "other-content")["total_lines"] == 1);
+    eventually(|| grep(&m, &t.0, "other-content").total_matches == 1);
     fs::rename(&fresh, t.0.join("renamed")).unwrap();
-    eventually(|| find(&m, &t.0, "renamed")["entries"] == json!(["renamed"]));
+    eventually(|| warm_files(&m, &t.0).is_some_and(|files| files == ["renamed", "sample"]));
     t.write(".gitignore", "renamed\n");
-    eventually(|| find(&m, &t.0, "renamed")["entries"] == json!([]));
-    let ignore = t.write(".gitignore", "");
-    assert!(m.notify_write(&ignore, &RUN).unwrap());
-    assert_eq!(grep(&m, &t.0, "other-content")["total_lines"], 1);
+    eventually(|| warm_files(&m, &t.0).is_some_and(|files| !files.iter().any(|f| f == "renamed")));
+    t.write(".gitignore", "");
+    eventually(|| {
+        let r = grep(&m, &t.0, "other-content");
+        r.indexed && r.total_matches == 1
+    });
     t.write("hidden-by-repo", "secret");
-    assert_eq!(find(&m, &t.0, "hidden-by-repo")["entries"], json!([]));
+    assert_eq!(grep(&m, &t.0, "secret").total_matches, 0);
     t.write(".git/info/exclude", "");
-    eventually(|| find(&m, &t.0, "hidden-by-repo")["entries"] == json!(["hidden-by-repo"]));
+    eventually(|| {
+        let r = grep(&m, &t.0, "secret");
+        r.indexed && r.total_matches == 1 && r.rows[0].path == "hidden-by-repo"
+    });
 }
 
 #[test]
@@ -321,41 +330,60 @@ fn nested_repositories_restart_ignore_precedence_and_nonrepos_honor_rules() {
     let t = Temp::new();
     t.write(".git/info/exclude", "repo-excluded\n");
     t.write(".gitignore", "*.log\n!keep.log\n");
-    t.write("parent.log", "x");
-    t.write("repo-excluded", "x");
-    t.write("keep.log", "x");
-    t.write(".github/workflows/ci.yml", "x");
+    t.write("parent.log", "marker\n");
+    t.write("repo-excluded", "marker\n");
+    t.write("keep.log", "marker\n");
+    t.write(".github/workflows/ci.yml", "marker\n");
     t.write("sub/.gitignore", "!local.log\n");
-    t.write("sub/local.log", "x");
+    t.write("sub/local.log", "marker\n");
     t.write("inner/.git/info/exclude", "inner-skip\n");
-    t.write("inner/inner-skip", "x");
-    t.write("inner/child.log", "x");
+    t.write("inner/inner-skip", "marker\n");
+    t.write("inner/child.log", "marker\n");
     let m = WorkspaceManager::new().unwrap();
-    for _ in 0..2 {
+    let opts = grep_opts(true);
+    for pass in 0..2 {
+        let res = shell_grep(&m, &t.0, "marker", &opts, &RUN).unwrap();
+        let mut paths: Vec<_> = res.rows.iter().map(|r| r.path.as_str()).collect();
+        paths.sort_unstable();
         assert_eq!(
-            find(&m, &t.0, "*.log")["entries"],
-            json!(["inner/child.log", "keep.log", "sub/local.log"])
+            paths,
+            [
+                ".github/workflows/ci.yml",
+                "inner/child.log",
+                "keep.log",
+                "sub/local.log",
+            ]
         );
-        let entries = find(&m, &t.0, "*")["entries"].as_array().unwrap().clone();
-        assert!(entries.contains(&json!(".github/workflows/ci.yml")));
-        for excluded in [".git/", "inner/.git/", "repo-excluded", "inner/inner-skip"] {
-            assert!(!entries.contains(&json!(excluded)));
+        if pass == 0 {
+            eventually(|| shell_grep(&m, &t.0, "marker", &opts, &RUN).unwrap().indexed);
+        } else {
+            assert!(res.indexed);
         }
-        eventually(|| find(&m, &t.0, "*")["indexed"] == true);
     }
+    let inner_res = shell_grep(&m, &t.0.join("inner"), "marker", &opts, &RUN).unwrap();
     assert_eq!(
-        find(&m, &t.0.join("inner"), "*.log")["entries"],
-        json!(["child.log"])
+        inner_res
+            .rows
+            .iter()
+            .map(|r| r.path.as_str())
+            .collect::<Vec<_>>(),
+        ["child.log"]
     );
-    assert_eq!(m.stats()["workspaces"], 2);
+    assert_eq!(m.active().len(), 2);
+
     let plain = Temp::new();
     plain.write(".gitignore", "*.log\n");
-    plain.write("foo.log", "ignore");
+    plain.write("foo.log", "marker\n");
     plain.write("sub/.gitignore", "!keep.log\n");
-    plain.write("sub/keep.log", "include");
+    plain.write("sub/keep.log", "marker\n");
+    let plain_res = shell_grep(&m, &plain.0, "marker", &opts, &RUN).unwrap();
     assert_eq!(
-        find(&m, &plain.0, "*.log")["entries"],
-        json!(["sub/keep.log"])
+        plain_res
+            .rows
+            .iter()
+            .map(|r| r.path.as_str())
+            .collect::<Vec<_>>(),
+        ["sub/keep.log"]
     );
 }
 
@@ -391,23 +419,24 @@ fn cold_and_reconciling_queries_finish_while_every_builder_is_paused() {
     t.write("nested/entry", "first");
     let m = WorkspaceManager::new().unwrap();
     let gate = pause_builders(&m);
-    let cold = find(&m, &t.0, "entry");
-    assert_eq!(cold["indexed"], false);
-    assert_eq!(cold["entries"], json!(["nested/entry"]));
-    let new = t.write("nested/next", "hit");
-    m.notify_write(&new, &RUN).unwrap();
-    assert_eq!(grep(&m, &t.0, "hit")["total_lines"], 1);
+    let cold = grep(&m, &t.0, "first");
+    assert!(!cold.indexed);
+    assert_eq!(cold.rows[0].path, "nested/entry");
+    t.write("nested/next", "hit");
+    assert_eq!(grep(&m, &t.0, "hit").total_matches, 1);
     drop(gate);
-    eventually(|| grep(&m, &t.0, "hit")["indexed"] == true);
+    eventually(|| grep(&m, &t.0, "hit").indexed);
     let gate = pause_builders(&m);
     let rules = t.write(".gitignore", "next\n");
-    m.notify_write(&rules, &RUN).unwrap();
+    let ws = m.active().into_iter().next().unwrap();
+    ws.dirty.lock().unwrap().push(rules);
     let cold = grep(&m, &t.0, "hit");
-    assert_eq!(cold["indexed"], false);
-    assert_eq!(cold["total_lines"], 0);
+    assert!(!cold.indexed);
+    assert_eq!(cold.total_matches, 0);
     drop(gate);
-    eventually(|| find(&m, &t.0, "next")["indexed"] == true);
-    assert_eq!(find(&m, &t.0, "next")["entries"], json!([]));
+    eventually(|| {
+        warm_files(&m, &t.0).is_some_and(|files| !files.iter().any(|f| f == "nested/next"))
+    });
 }
 
 #[test]
@@ -419,11 +448,11 @@ fn lru_and_idle_eviction_release_watchers() {
     }
     m.workspace(&dirs[0].0, cfg!(windows));
     m.workspace(&dirs[8].0, cfg!(windows));
-    assert_eq!(m.stats()["workspaces"], 8);
+    assert_eq!(m.active().len(), 8);
     assert!(!m.active().iter().any(|w| w.root == dirs[1].0));
     m.cache.lock().unwrap().front_mut().unwrap().0 = Instant::now() - IDLE;
     m.evict_idle();
-    assert_eq!(m.stats()["workspaces"], 7);
+    assert_eq!(m.active().len(), 7);
 }
 
 #[test]
@@ -453,9 +482,9 @@ fn replays_events_after_a_file_was_indexed_before_publishing_ready() {
             .any(|p| p.ends_with("sample"))
     });
     drop(publishing);
-    eventually(|| grep(&m, &t.0, "after!")["indexed"] == true);
-    assert_eq!(grep(&m, &t.0, "after!")["total_lines"], 1);
-    assert_eq!(grep(&m, &t.0, "before")["total_lines"], 0);
+    eventually(|| grep(&m, &t.0, "after!").indexed);
+    assert_eq!(grep(&m, &t.0, "after!").total_matches, 1);
+    assert_eq!(grep(&m, &t.0, "before").total_matches, 0);
 }
 
 #[test]
@@ -465,10 +494,13 @@ fn observes_external_worktree_excludes_and_nonrepo_parent_rules() {
     t.write(".gitignore", "*.tmp\n");
     let file = t.write("plain/file.tmp", "found");
     let plain = file.parent().unwrap();
-    eventually(|| find(&m, plain, "*")["indexed"] == true);
-    assert_eq!(find(&m, plain, "*")["entries"], json!([]));
+    eventually(|| warm_files(&m, plain).is_some());
+    assert_eq!(grep(&m, plain, "found").total_matches, 0);
     t.write(".gitignore", "");
-    eventually(|| find(&m, plain, "*")["entries"] == json!(["file.tmp"]));
+    eventually(|| {
+        let r = grep(&m, plain, "found");
+        r.indexed && r.total_matches == 1 && r.rows[0].path == "file.tmp"
+    });
 
     let git = Temp::new();
     let exclude = git.write("info/exclude", "outside\n");
@@ -479,8 +511,11 @@ fn observes_external_worktree_excludes_and_nonrepo_parent_rules() {
     );
     t.write("outer/nested/outside", "found");
     let outer = t.0.join("outer");
-    eventually(|| find(&m, &outer, "outside")["indexed"] == true);
-    assert_eq!(find(&m, &outer, "outside")["entries"], json!([]));
+    eventually(|| warm_files(&m, &outer).is_some());
+    assert_eq!(grep(&m, &outer, "found").total_matches, 0);
     fs::write(exclude, "").unwrap();
-    eventually(|| find(&m, &outer, "outside")["entries"] == json!(["nested/outside"]));
+    eventually(|| {
+        let r = grep(&m, &outer, "found");
+        r.indexed && r.total_matches == 1 && r.rows[0].path == "nested/outside"
+    });
 }
