@@ -33,13 +33,13 @@ const READER_CMDS = new Set([
   "grep",
   "egrep",
   "fgrep",
+  "findstr",
   "select-string",
   "sls",
 ]);
 
 const PIPE_CONSUMER_CMDS = new Set([
   ...READER_CMDS,
-  "findstr",
   "jq",
   "awk",
   "sed",
@@ -63,6 +63,18 @@ const PACKAGE_MANAGERS = new Set(["npm", "pnpm", "yarn", "bun"]);
 const PACKAGE_RUNNERS = new Set(["npx", "pnpx", "bunx"]);
 const JS_TEST_RUNNERS = new Set(["vitest", "jest", "mocha", "ava"]);
 const PYTHON_BINS = new Set(["python", "python3", "py"]);
+const POSIX_SHELLS = new Set(["sh", "bash", "dash", "zsh", "ksh"]);
+const PS_SHELLS = new Set(["pwsh", "powershell"]);
+const CMD_META_KEYWORDS = new Set([
+  "if",
+  "for",
+  "call",
+  "set",
+  "setlocal",
+  "endlocal",
+  "goto",
+  "start",
+]);
 
 interface InspectSummary {
   sawPoll: boolean;
@@ -92,6 +104,8 @@ function decodeTokenText(raw: string, platform: Platform): string {
         } else {
           quote = "";
         }
+      } else if (quote === '"' && !win && c === "\\" && raw[i + 1] === "\n") {
+        i++;
       } else if (quote === '"' && (win ? c === "`" : c === "\\") && i + 1 < raw.length) {
         out += raw[++i]!;
       } else {
@@ -103,6 +117,10 @@ function decodeTokenText(raw: string, platform: Platform): string {
       quote = c;
       continue;
     }
+    if (!win && c === "\\" && raw[i + 1] === "\n") {
+      i++;
+      continue;
+    }
     if ((win ? c === "`" : c === "\\") && i + 1 < raw.length) {
       out += raw[++i]!;
       continue;
@@ -110,6 +128,59 @@ function decodeTokenText(raw: string, platform: Platform): string {
     out += c;
   }
   return out;
+}
+
+function hasOuterShellExpansion(raw: string, platform: Platform): boolean {
+  const win = platform === "win32";
+  let quote = "";
+  for (let i = 0; i < raw.length; i++) {
+    const c = raw[i]!;
+    if (quote) {
+      if (c === quote) {
+        if (win && raw[i + 1] === c) i++;
+        else quote = "";
+      } else if (quote === '"') {
+        if (win ? c === "`" : c === "\\") {
+          i++;
+        } else if (c === "$" || (!win && c === "`")) {
+          return true;
+        }
+      }
+      continue;
+    }
+    if (c === "'" || c === '"') {
+      quote = c;
+      continue;
+    }
+    if (win ? c === "`" : c === "\\") {
+      i++;
+      continue;
+    }
+    if (c === "$" || (!win && c === "`")) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function isPureScalarToken(tok: string, platform: Platform): boolean {
+  if (/^[+-]?(?:\d+(?:\.\d+)?|0x[0-9a-f]+)$/i.test(tok)) return true;
+  if (/^\$(?:(?:env|script|global|local|private):)?[A-Za-z_]\w*$/i.test(tok)) return true;
+  const q = tok[0];
+  if ((q !== "'" && q !== '"') || tok.length < 2) return false;
+  const win = platform === "win32";
+  for (let i = 1; i < tok.length; i++) {
+    const c = tok[i]!;
+    if (c === q) {
+      if (win && tok[i + 1] === q) {
+        i++;
+        continue;
+      }
+      return i === tok.length - 1;
+    }
+    if (q === '"' && (win ? c === "`" : c === "\\")) i++;
+  }
+  return false;
 }
 
 function normalizeBaseCommand(word: string): string {
@@ -165,7 +236,13 @@ function isReaderInvocation(baseCmd: string, args: readonly string[]): boolean {
   return false;
 }
 
-function matchPollCommand(baseCmd: string, args: readonly string[]): "poll" | "reader" | null {
+function matchPollCommand(
+  baseCmd: string,
+  rawArgs: readonly string[],
+  args: readonly string[],
+  platform: Platform,
+  depth: number,
+): "poll" | "reader" | null {
   const lower = args.map((a) => a.toLowerCase());
   if (baseCmd === "gh") {
     if (lower[0] === "pr" && lower[1] === "checks" && lower.includes("--watch")) return "poll";
@@ -173,6 +250,7 @@ function matchPollCommand(baseCmd: string, args: readonly string[]): "poll" | "r
     return null;
   }
   if (baseCmd === "watch") {
+    let execMode = false;
     let i = 0;
     while (i < args.length) {
       const a = args[i]!;
@@ -180,24 +258,66 @@ function matchPollCommand(baseCmd: string, args: readonly string[]): "poll" | "r
         i++;
         break;
       }
-      if (a === "-n" || a === "--interval") {
-        i += 2;
-        continue;
-      }
-      if (a.startsWith("-")) {
+      if (a === "--help" || a === "--version") return null;
+      if (!a.startsWith("-") || a === "-") break;
+      if (a === "--exec") {
+        execMode = true;
         i++;
         continue;
       }
-      break;
+      if (a === "--interval" || a === "--equexit" || a === "--shotsdir") {
+        i += 2;
+        continue;
+      }
+      if (
+        a.startsWith("--interval=") ||
+        a.startsWith("--equexit=") ||
+        a.startsWith("--shotsdir=") ||
+        a === "--differences" ||
+        a.startsWith("--differences=") ||
+        a === "--precise" ||
+        a === "--color" ||
+        a === "--no-color" ||
+        a === "--beep" ||
+        a === "--errexit" ||
+        a === "--chgexit" ||
+        a === "--no-title" ||
+        a === "--no-wrap" ||
+        a === "--no-rerun"
+      ) {
+        i++;
+        continue;
+      }
+      if (a.startsWith("--")) return "reader";
+      let consumedNext = false;
+      for (let k = 1; k < a.length; k++) {
+        const ch = a[k]!;
+        if (ch === "v" || ch === "h") return null;
+        if (ch === "x") {
+          execMode = true;
+          continue;
+        }
+        if (ch === "n" || ch === "q" || ch === "s") {
+          if (k + 1 === a.length) consumedNext = true;
+          break;
+        }
+        if (ch === "d") {
+          if (a[k + 1] === "=") break;
+          continue;
+        }
+        if (!"bcCegptw".includes(ch)) return "reader";
+      }
+      i += consumedNext ? 2 : 1;
     }
     if (i >= args.length) return null;
-    if (lower.includes("--help") || lower.includes("--version") || args.includes("-v")) return null;
-    const targetCmd = normalizeBaseCommand(args[i]!);
-    const targetArgs = args.slice(i + 1);
-    if (isReaderInvocation(targetCmd, targetArgs) || isInlineNodeEval(targetCmd, targetArgs)) {
-      return "reader";
+    if (execMode) {
+      const subSummary: InspectSummary = { sawPoll: false, sawTest: false, hasLoop: false, hasSleep: false };
+      return inspectCommandStage(rawArgs.slice(i), platform, depth + 1, false, subSummary) ? "poll" : "reader";
     }
-    return "poll";
+    if (rawArgs.slice(i).some((tok) => hasOuterShellExpansion(tok, platform))) return "reader";
+    const joined = args.slice(i).join(" ");
+    if (!joined.trim()) return null;
+    return inspectSource(joined, platform, depth + 1) ? "poll" : "reader";
   }
   if (baseCmd === "kubectl") {
     const hasWatch = lower.some(
@@ -288,11 +408,19 @@ function stripStagePrefixes(
   stage: readonly string[],
   platform: Platform,
   summary: InspectSummary,
-): { argv: string[]; skipStage: boolean } {
+): { argv: string[]; skipStage: boolean; failClosed?: boolean; capturedAssignment?: boolean; sawCallOperator?: boolean } {
+  let tokens = stage.slice();
   let i = 0;
-  while (i < stage.length) {
-    const raw = stage[i]!;
+  let capturedAssignment = false;
+  let sawCallOperator = false;
+  while (i < tokens.length) {
+    const raw = tokens[i]!;
     if (raw === "&") {
+      sawCallOperator = true;
+      i++;
+      continue;
+    }
+    if (raw === "!") {
       i++;
       continue;
     }
@@ -301,24 +429,61 @@ function stripStagePrefixes(
       i++;
       continue;
     }
-    // PowerShell $var = ... or $env:VAR = ... assignment statement.
-    if (/^\$(?:env:)?[A-Za-z_]\w*=/i.test(raw) || (/^\$(?:env:)?[A-Za-z_]\w*$/i.test(raw) && stage[i + 1] === "=")) {
-      return { argv: [], skipStage: true };
+    // PowerShell $var = ... / $var += ... / $env:VAR = ... assignment statement (including compound assignments).
+    const psVarInline =
+      /^(?:\[[A-Za-z0-9_.,[\]]+\])?\$(?:(?:env|script|global|local|private):)?[A-Za-z_]\w*(?:[+\-*/%]|\?\?)?=(.*)$/is.exec(
+        raw,
+      );
+    if (psVarInline) {
+      const rhs = psVarInline[1] ? [psVarInline[1], ...tokens.slice(i + 1)] : tokens.slice(i + 1);
+      if (
+        rhs.length === 0 ||
+        rhs.every(isGroupToken) ||
+        (rhs.length === 1 && isPureScalarToken(rhs[0]!, platform))
+      ) {
+        return { argv: [], skipStage: true };
+      }
+      capturedAssignment = true;
+      tokens = rhs;
+      i = 0;
+      continue;
+    }
+    const psOpMatch =
+      /^(?:\[[A-Za-z0-9_.,[\]]+\])?\$(?:(?:env|script|global|local|private):)?[A-Za-z_]\w*$/i.test(raw)
+        ? /^(?:[+\-*/%]|\?\?)?=(.*)$/s.exec(tokens[i + 1] ?? "")
+        : null;
+    if (psOpMatch) {
+      const eqRest = psOpMatch[1]!;
+      const rhs = eqRest ? [eqRest, ...tokens.slice(i + 2)] : tokens.slice(i + 2);
+      if (
+        rhs.length === 0 ||
+        rhs.every(isGroupToken) ||
+        (rhs.length === 1 && isPureScalarToken(rhs[0]!, platform))
+      ) {
+        return { argv: [], skipStage: true };
+      }
+      capturedAssignment = true;
+      tokens = rhs;
+      i = 0;
+      continue;
     }
     if (isGroupToken(raw)) break;
 
-    const head = decodeTokenText(raw, platform).toLowerCase();
+    const decodedHead = decodeTokenText(raw, platform);
+    const head = decodedHead.toLowerCase();
+    const baseHead = normalizeBaseCommand(decodedHead);
+
     if (head === "for" || head === "while" || head === "until") {
       summary.hasLoop = true;
       if (head === "for") return { argv: [], skipStage: true };
       i++;
-      if (stage[i] === "!") i++;
+      if (tokens[i] === "!") i++;
       continue;
     }
     if (head === "if" || head === "elif" || head === "elseif") {
       i++;
-      if (stage[i] === "!") i++;
-      if (stage[i] && isGroupToken(stage[i]!)) return { argv: [], skipStage: true };
+      if (tokens[i] === "!") i++;
+      if (tokens[i] && isGroupToken(tokens[i]!)) return { argv: [], skipStage: true };
       continue;
     }
     if (head === "do" || head === "then" || head === "else") {
@@ -327,48 +492,598 @@ function stripStagePrefixes(
     }
     if (head === "done" || head === "fi") {
       i++;
-      if (i >= stage.length) return { argv: [], skipStage: true };
+      if (i >= tokens.length) return { argv: [], skipStage: true };
       continue;
     }
-    if (head === "time") {
+    if (baseHead === "command") {
       i++;
-      if (stage[i] === "-p") i++;
-      continue;
-    }
-    if (head === "env") {
-      i++;
-      while (i < stage.length) {
-        const opt = stage[i]!;
-        if (opt === "-i" || opt === "-0" || opt.startsWith("--unset=") || /^[A-Za-z_]\w*=/.test(opt)) {
+      while (i < tokens.length) {
+        const opt = decodeTokenText(tokens[i]!, platform);
+        if (opt === "--") {
           i++;
-        } else if (opt === "-u") {
+          break;
+        }
+        if (!opt.startsWith("-") || opt === "-") break;
+        if (/^-[pvV]+$/.test(opt)) {
+          if (/[vV]/.test(opt)) return { argv: [], skipStage: true };
+          i++;
+          continue;
+        }
+        return { argv: [], skipStage: false, failClosed: true };
+      }
+      continue;
+    }
+    if (head === "builtin") {
+      i++;
+      if (i < tokens.length && decodeTokenText(tokens[i]!, platform) === "--") i++;
+      continue;
+    }
+    if (head === "exec") {
+      i++;
+      while (i < tokens.length) {
+        const opt = decodeTokenText(tokens[i]!, platform);
+        if (opt === "--") {
+          i++;
+          break;
+        }
+        if (!opt.startsWith("-") || opt === "-") break;
+        let consumedNext = false;
+        for (let k = 1; k < opt.length; k++) {
+          const ch = opt[k]!;
+          if (ch === "a") {
+            if (k + 1 === opt.length) consumedNext = true;
+            break;
+          }
+          if (ch !== "c" && ch !== "l") {
+            return { argv: [], skipStage: false, failClosed: true };
+          }
+        }
+        i += consumedNext ? 2 : 1;
+      }
+      continue;
+    }
+    if (baseHead === "nohup") {
+      i++;
+      if (i < tokens.length) {
+        const opt = decodeTokenText(tokens[i]!, platform);
+        if (opt === "--help" || opt === "--version") return { argv: [], skipStage: true };
+        if (opt === "--") i++;
+      }
+      continue;
+    }
+    if (baseHead === "nice") {
+      i++;
+      while (i < tokens.length) {
+        const opt = decodeTokenText(tokens[i]!, platform);
+        if (opt === "--") {
+          i++;
+          break;
+        }
+        if (opt === "--help" || opt === "--version") return { argv: [], skipStage: true };
+        if (!opt.startsWith("-") || opt === "-") break;
+        if (opt === "-n" || opt === "--adjustment") {
           i += 2;
+        } else if (opt.startsWith("-n") || opt.startsWith("--adjustment=") || /^-[+-]?\d+$/.test(opt)) {
+          i++;
+        } else {
+          return { argv: [], skipStage: false, failClosed: true };
+        }
+      }
+      continue;
+    }
+    if (baseHead === "stdbuf") {
+      i++;
+      while (i < tokens.length) {
+        const opt = decodeTokenText(tokens[i]!, platform);
+        if (opt === "--") {
+          i++;
+          break;
+        }
+        if (opt === "--help" || opt === "--version") return { argv: [], skipStage: true };
+        if (!opt.startsWith("-") || opt === "-") break;
+        if (
+          opt === "-i" ||
+          opt === "-o" ||
+          opt === "-e" ||
+          opt === "--input" ||
+          opt === "--output" ||
+          opt === "--error"
+        ) {
+          i += 2;
+        } else if (/^-[ioe].+/.test(opt) || /^--(?:input|output|error)=/.test(opt)) {
+          i++;
+        } else {
+          return { argv: [], skipStage: false, failClosed: true };
+        }
+      }
+      continue;
+    }
+    if (baseHead === "time") {
+      i++;
+      while (i < tokens.length) {
+        const opt = decodeTokenText(tokens[i]!, platform);
+        if (opt === "--") {
+          i++;
+          break;
+        }
+        if (
+          opt === "-p" ||
+          opt === "-v" ||
+          opt === "-a" ||
+          opt === "-q" ||
+          opt === "--portability" ||
+          opt === "--verbose" ||
+          opt === "--append" ||
+          opt === "--quiet"
+        ) {
+          i++;
+        } else if (opt === "-f" || opt === "-o" || opt === "--format" || opt === "--output") {
+          i += 2;
+        } else if (opt.startsWith("--format=") || opt.startsWith("--output=")) {
+          i++;
         } else {
           break;
         }
       }
       continue;
     }
-    if (head === "sudo") {
+    if (baseHead === "env") {
       i++;
-      while (i < stage.length) {
-        const opt = stage[i]!;
-        if (opt === "-E" || opt === "-n" || opt === "-H" || opt === "-S" || opt.startsWith("--preserve-env")) {
+      while (i < tokens.length) {
+        const opt = decodeTokenText(tokens[i]!, platform);
+        if (opt === "--") {
           i++;
-        } else if (opt === "-u") {
-          i += 2;
-        } else {
           break;
+        }
+        if (opt === "--help" || opt === "--version") return { argv: [], skipStage: true };
+        if (/^[A-Za-z_]\w*=/.test(opt)) {
+          i++;
+          continue;
+        }
+        if (!opt.startsWith("-")) break;
+        if (
+          opt === "-" ||
+          opt === "--ignore-environment" ||
+          opt === "--null" ||
+          opt === "--debug" ||
+          opt === "--list-signal-handling"
+        ) {
+          i++;
+          continue;
+        }
+        if (opt === "--split-string" || opt.startsWith("--split-string=")) {
+          return { argv: [], skipStage: false, failClosed: true };
+        }
+        if (opt === "--unset" || opt === "--chdir" || opt === "--argv0") {
+          i += 2;
+          continue;
+        }
+        if (
+          opt.startsWith("--unset=") ||
+          opt.startsWith("--chdir=") ||
+          opt.startsWith("--argv0=") ||
+          /^--(?:block|default|ignore)-signal(?:=|$)/.test(opt)
+        ) {
+          i++;
+          continue;
+        }
+        if (opt.startsWith("--")) {
+          return { argv: [], skipStage: false, failClosed: true };
+        }
+        let consumedNext = false;
+        for (let k = 1; k < opt.length; k++) {
+          const ch = opt[k]!;
+          if (ch === "S") return { argv: [], skipStage: false, failClosed: true };
+          if (ch === "u" || ch === "C" || ch === "P" || ch === "a") {
+            if (k + 1 === opt.length) consumedNext = true;
+            break;
+          }
+          if (ch !== "i" && ch !== "0" && ch !== "v") {
+            return { argv: [], skipStage: false, failClosed: true };
+          }
+        }
+        i += consumedNext ? 2 : 1;
+      }
+      continue;
+    }
+    if (baseHead === "timeout") {
+      i++;
+      while (i < tokens.length) {
+        const opt = decodeTokenText(tokens[i]!, platform);
+        if (opt === "--") {
+          i++;
+          break;
+        }
+        if (opt === "--help" || opt === "--version") return { argv: [], skipStage: true };
+        if (!opt.startsWith("-") || opt === "-") break;
+        if (opt === "--foreground" || opt === "--preserve-status" || opt === "--verbose") {
+          i++;
+          continue;
+        }
+        if (opt === "--kill-after" || opt === "--signal") {
+          i += 2;
+          continue;
+        }
+        if (opt.startsWith("--kill-after=") || opt.startsWith("--signal=")) {
+          i++;
+          continue;
+        }
+        if (opt.startsWith("--")) {
+          return { argv: [], skipStage: false, failClosed: true };
+        }
+        let consumedNext = false;
+        for (let k = 1; k < opt.length; k++) {
+          const ch = opt[k]!;
+          if (ch === "k" || ch === "s") {
+            if (k + 1 === opt.length) consumedNext = true;
+            break;
+          }
+          if (ch !== "v" && ch !== "f" && ch !== "p") {
+            return { argv: [], skipStage: false, failClosed: true };
+          }
+        }
+        i += consumedNext ? 2 : 1;
+      }
+      if (i >= tokens.length) return { argv: [], skipStage: true };
+      i++;
+      continue;
+    }
+    if (baseHead === "sudo") {
+      i++;
+      while (i < tokens.length) {
+        const opt = decodeTokenText(tokens[i]!, platform);
+        if (opt === "--") {
+          i++;
+          break;
+        }
+        if (opt === "--help" || opt === "--version" || opt === "-V") return { argv: [], skipStage: true };
+        if (!opt.startsWith("-") || opt === "-") break;
+        if (
+          opt === "-E" ||
+          opt === "-n" ||
+          opt === "-H" ||
+          opt === "-S" ||
+          opt === "-P" ||
+          opt === "-k" ||
+          opt === "-K" ||
+          opt === "-A" ||
+          opt === "-b" ||
+          opt === "-i" ||
+          opt === "-s" ||
+          opt.startsWith("--preserve-env") ||
+          opt === "--non-interactive" ||
+          opt === "--set-home" ||
+          opt === "--stdin" ||
+          opt === "--login" ||
+          opt === "--shell"
+        ) {
+          i++;
+        } else if (
+          opt === "-u" ||
+          opt === "-g" ||
+          opt === "-C" ||
+          opt === "-D" ||
+          opt === "-R" ||
+          opt === "-T" ||
+          opt === "-p" ||
+          opt === "--user" ||
+          opt === "--group" ||
+          opt === "--chdir"
+        ) {
+          i += 2;
+        } else if (opt.startsWith("--user=") || opt.startsWith("--group=") || opt.startsWith("--chdir=")) {
+          i++;
+        } else {
+          return { argv: [], skipStage: false, failClosed: true };
         }
       }
       continue;
     }
     break;
   }
-  return { argv: stage.slice(i), skipStage: false };
+  return {
+    argv: tokens.slice(i),
+    skipStage: false,
+    ...(capturedAssignment ? { capturedAssignment: true } : {}),
+    ...(sawCallOperator ? { sawCallOperator: true } : {}),
+  };
 }
 
-function inspectSource(source: string, platform: Platform, depth: number): InspectSummary | null {
+function hasUnquotedCaret(source: string): boolean {
+  let inQuotes = false;
+  for (let i = 0; i < source.length; i++) {
+    const c = source[i]!;
+    if (c === '"') {
+      inQuotes = !inQuotes;
+    } else if (!inQuotes && c === "^") {
+      return true;
+    }
+  }
+  return false;
+}
+
+function hasUnsupportedCmdSyntax(cmdStr: string, delayedExpansion: boolean, depth: number): boolean {
+  if (depth > MAX_GROUP_DEPTH) return true;
+  if (cmdStr.includes("%") || (delayedExpansion && cmdStr.includes("!")) || hasUnquotedCaret(cmdStr)) {
+    return true;
+  }
+  const tokens = tokenizeForInspection(cmdStr, "win32");
+  if (!tokens) return true;
+  for (const stmt of splitByToken(tokens, STATEMENT_SEPARATORS)) {
+    if (stmt.length === 0) continue;
+    for (const rawStage of splitByToken(stmt, "|")) {
+      const stage = rawStage.filter((tok) => !REDIRECT_DISCARD_RE.test(tok));
+      if (stage.length === 0) continue;
+      for (const tok of stage) {
+        if (isGroupToken(tok) && hasUnsupportedCmdSyntax(tok.slice(1, -1), delayedExpansion, depth + 1)) {
+          return true;
+        }
+      }
+      const headRaw = stage[0]!;
+      const headDecoded = decodeTokenText(headRaw, "win32");
+      if (headRaw.startsWith("@") || headDecoded.startsWith("@")) return true;
+      const headLower = headDecoded.toLowerCase();
+      if (
+        headLower.startsWith("echo.") ||
+        headLower.startsWith("echo:") ||
+        headLower.startsWith("echo/") ||
+        headLower.startsWith("echo;")
+      ) {
+        return true;
+      }
+      const baseHead = normalizeBaseCommand(headDecoded);
+      if (CMD_META_KEYWORDS.has(baseHead)) return true;
+      if (headDecoded.includes("/")) {
+        const slashPrefix = normalizeBaseCommand(headDecoded.split("/")[0]!);
+        if (CMD_META_KEYWORDS.has(slashPrefix) || READER_CMDS.has(slashPrefix)) return true;
+      }
+    }
+  }
+  return false;
+}
+
+function inspectShellLauncher(
+  baseCmd: string,
+  args: readonly string[],
+  rawArgs: readonly string[],
+  platform: Platform,
+  depth: number,
+  isConsumerStage: boolean,
+): "not-launcher" | "ok" | "reject" | { inner: InspectSummary } {
+  if (POSIX_SHELLS.has(baseCmd) || PS_SHELLS.has(baseCmd) || baseCmd === "cmd") {
+    if (isConsumerStage) return "reject";
+  }
+
+  if (POSIX_SHELLS.has(baseCmd)) {
+    const targetPlatform: Platform = platform === "win32" ? "linux" : platform;
+    let j = 0;
+    while (j < args.length) {
+      const a = args[j]!;
+      if (a === "--") return "not-launcher";
+      if (a === "--help" || a === "--version") {
+        return j + 1 === args.length ? "ok" : "reject";
+      }
+      if (a === "-" || a === "-s") return "reject";
+      if (a === "-o" || a === "+o" || a === "--rcfile" || a === "--init-file") {
+        j += 2;
+        continue;
+      }
+      if (
+        a === "--login" ||
+        a === "--norc" ||
+        a === "--noprofile" ||
+        a === "--posix" ||
+        a === "--restricted" ||
+        a === "--verbose" ||
+        a.startsWith("--rcfile=") ||
+        a.startsWith("--init-file=")
+      ) {
+        j++;
+        continue;
+      }
+      if (a.startsWith("--")) return "reject";
+      if (a.startsWith("+") && /^\+[A-Za-z]+$/.test(a)) {
+        j += a.endsWith("o") ? 2 : 1;
+        continue;
+      }
+      if (a.startsWith("-") && a.length > 1) {
+        if (!/^-[A-Za-z]+$/.test(a)) return "reject";
+        if (a.includes("s")) return "reject";
+        if (a.includes("c")) {
+          if (!a.endsWith("c") || a.includes("o") || j + 2 !== args.length) return "reject";
+          if (hasOuterShellExpansion(rawArgs[j + 1]!, platform)) return "reject";
+          const inner = inspectSource(args[j + 1]!, targetPlatform, depth + 1);
+          return inner ? { inner } : "reject";
+        }
+        j += a.endsWith("o") ? 2 : 1;
+        continue;
+      }
+      return "not-launcher";
+    }
+    return "not-launcher";
+  }
+
+  if (PS_SHELLS.has(baseCmd)) {
+    let j = 0;
+    while (j < args.length) {
+      const a = args[j]!;
+      const low = a.toLowerCase();
+      if (low === "-?" || low === "/?" || low === "-h" || low === "/h" || low === "-help" || low === "/help" || low === "--help") {
+        return j + 1 === args.length ? "ok" : "reject";
+      }
+      if (low === "--version") {
+        return j + 1 === args.length ? "ok" : "reject";
+      }
+      if (/^[-/]v(?:e(?:r(?:s(?:i(?:o(?:n)?)?)?)?)?)?$/i.test(low)) {
+        if (j + 1 === args.length) return "ok";
+        if (/^\d+(?:\.\d+)*$/.test(args[j + 1]!)) {
+          j += 2;
+          continue;
+        }
+        return "reject";
+      }
+      if (
+        /^[-/](?:e|ec|enc|encode|encoded|encodedc(?:o(?:m(?:m(?:a(?:n(?:d)?)?)?)?)?)?|encodeda(?:r(?:g(?:u(?:m(?:e(?:n(?:t(?:s)?)?)?)?)?)?)?)?|cwa|commandwithargs)$/i.test(
+          low,
+        )
+      ) {
+        return "reject";
+      }
+      if (/^[-/](?:c|cm|cmd|co(?:m(?:m(?:a(?:n(?:d)?)?)?)?)?)$/i.test(low)) {
+        if (j + 2 !== args.length) return "reject";
+        if (hasOuterShellExpansion(rawArgs[j + 1]!, platform)) return "reject";
+        const cmdStr = args[j + 1]!;
+        if (!cmdStr.trim() || cmdStr.trim() === "-") return "reject";
+        const inner = inspectSource(cmdStr, "win32", depth + 1);
+        return inner ? { inner } : "reject";
+      }
+      if (/^[-/](?:f|fi|fil|file)$/i.test(low)) {
+        return "not-launcher";
+      }
+      if (
+        /^[-/](?:nol|nologo|nop|noprofile|noni|noninteractive|noprofileloadtime|l|login|sta|mta|noe|noexit)$/i.test(
+          low,
+        )
+      ) {
+        j++;
+        continue;
+      }
+      if (
+        /^[-/](?:ep|ex|executionpolicy|o|of|outputformat|inp|if|inputformat|w|windowstyle|config|configurationname|configurationfile|custompipename|settingsfile|wd|workdir|workingdirectory)$/i.test(
+          low,
+        )
+      ) {
+        j += 2;
+        continue;
+      }
+      if (a.startsWith("-") || (platform === "win32" && a.startsWith("/"))) {
+        return "reject";
+      }
+      if (/\.ps1$/i.test(a)) return "not-launcher";
+      if (j + 1 !== args.length || hasOuterShellExpansion(rawArgs[j]!, platform)) return "reject";
+      const inner = inspectSource(a, "win32", depth + 1);
+      return inner ? { inner } : "reject";
+    }
+    return "not-launcher";
+  }
+
+  if (baseCmd === "cmd") {
+    let delayedExpansion = false;
+    let j = 0;
+    while (j < args.length) {
+      const a = args[j]!;
+      if (/^\/\?$/i.test(a)) return j + 1 === args.length ? "ok" : "reject";
+      if (/^\/(?:[auqds]|e:(?:on|off)|f:(?:on|off)|v:(?:on|off)|t:[0-9a-f]{1,2})$/i.test(a)) {
+        if (/^\/v:on$/i.test(a)) delayedExpansion = true;
+        j++;
+        continue;
+      }
+      if (/^\/[ck]/i.test(a)) {
+        if (rawArgs.slice(j).some((tok) => hasOuterShellExpansion(tok, platform))) {
+          return "reject";
+        }
+        const inlineRest = a.slice(2).trim();
+        const restDecoded = args.slice(j + 1);
+        const restRaw = rawArgs.slice(j + 1);
+        let cmdStr: string;
+        if (inlineRest) {
+          cmdStr = restRaw.length > 0 ? `${inlineRest} ${restRaw.join(" ")}` : inlineRest;
+        } else if (restDecoded.length === 0) {
+          return "reject";
+        } else if (restDecoded.length === 1) {
+          cmdStr = restDecoded[0]!;
+        } else {
+          cmdStr = restRaw.join(" ");
+        }
+        if (!cmdStr.trim() || hasUnsupportedCmdSyntax(cmdStr, delayedExpansion, depth + 1)) {
+          return "reject";
+        }
+        const inner = inspectSource(cmdStr, "win32", depth + 1);
+        return inner ? { inner } : "reject";
+      }
+      return "reject";
+    }
+    return "not-launcher";
+  }
+
+  return "not-launcher";
+}
+
+function inspectCommandStage(
+  stage: readonly string[],
+  platform: Platform,
+  depth: number,
+  isConsumerStage: boolean,
+  summary: InspectSummary,
+): boolean {
+  if (depth > MAX_GROUP_DEPTH) return false;
+  const { argv, skipStage, failClosed, capturedAssignment, sawCallOperator } = stripStagePrefixes(
+    stage,
+    platform,
+    summary,
+  );
+  if (failClosed) return false;
+  if (skipStage || argv.length === 0) return true;
+  if (argv.every(isGroupToken)) return true;
+
+  if ((platform !== "win32" || sawCallOperator) && hasOuterShellExpansion(argv[0]!, platform)) {
+    return false;
+  }
+
+  const targetSummary: InspectSummary = capturedAssignment
+    ? { sawPoll: false, sawTest: false, hasLoop: false, hasSleep: false }
+    : summary;
+  const commitSummary = (): true => {
+    if (capturedAssignment && targetSummary.hasSleep) summary.hasSleep = true;
+    return true;
+  };
+
+  const decoded = argv.map((tok) => decodeTokenText(tok, platform));
+  const cmdLower = decoded[0]!.toLowerCase();
+  const baseCmd = normalizeBaseCommand(decoded[0]!);
+  const args = decoded.slice(1);
+  const rawArgs = argv.slice(1);
+
+  if (NAVIGATION_CMDS.has(cmdLower)) return true;
+  if (isInlineNodeEval(baseCmd, args)) return false;
+  if (isReaderInvocation(baseCmd, args)) return false;
+  if (isConsumerStage && PIPE_CONSUMER_CMDS.has(baseCmd)) return false;
+
+  const shellLaunch = inspectShellLauncher(baseCmd, args, rawArgs, platform, depth, isConsumerStage);
+  if (shellLaunch === "reject") return false;
+  if (shellLaunch === "ok") return true;
+  if (typeof shellLaunch === "object") {
+    if (shellLaunch.inner.sawPoll) targetSummary.sawPoll = true;
+    if (shellLaunch.inner.sawTest) targetSummary.sawTest = true;
+    if (shellLaunch.inner.hasLoop) targetSummary.hasLoop = true;
+    if (shellLaunch.inner.hasSleep) targetSummary.hasSleep = true;
+    return commitSummary();
+  }
+
+  if (cmdLower === "sleep" || cmdLower === "start-sleep") {
+    targetSummary.hasSleep = true;
+    return commitSummary();
+  }
+
+  const pollMatch = matchPollCommand(baseCmd, rawArgs, args, platform, depth);
+  if (pollMatch === "reader") return false;
+  if (pollMatch === "poll") {
+    targetSummary.sawPoll = true;
+    return commitSummary();
+  }
+
+  if (isTestCommand(baseCmd, args)) {
+    targetSummary.sawTest = true;
+  }
+  return commitSummary();
+}
+
+function inspectSource(
+  source: string,
+  platform: Platform,
+  depth: number,
+  pipedStdin = false,
+): InspectSummary | null {
   if (depth > MAX_GROUP_DEPTH) return null;
   const tokens = tokenizeForInspection(source, platform);
   if (!tokens) return null;
@@ -389,12 +1104,13 @@ function inspectSource(source: string, platform: Platform, depth: number): Inspe
     for (let stageIndex = 0; stageIndex < pipeStages.length; stageIndex++) {
       const stage = pipeStages[stageIndex]!.filter((tok) => !REDIRECT_DISCARD_RE.test(tok));
       if (stage.length === 0) continue;
+      const isConsumerStage = stageIndex >= 1 || pipedStdin;
 
       // Recursively inspect every {...} and (...) group token in any position before skipping assignments/conditionals.
       let standaloneSubshellSummary: InspectSummary | null = null;
       for (const tok of stage) {
         if (!isGroupToken(tok)) continue;
-        const inner = inspectSource(tok.slice(1, -1), platform, depth + 1);
+        const inner = inspectSource(tok.slice(1, -1), platform, depth + 1, isConsumerStage);
         if (!inner) return null;
         if (inner.hasSleep) summary.hasSleep = true;
         if (stage.length === 1 && tok.startsWith("(")) standaloneSubshellSummary = inner;
@@ -406,35 +1122,7 @@ function inspectSource(source: string, platform: Platform, depth: number): Inspe
         continue;
       }
 
-      const { argv, skipStage } = stripStagePrefixes(stage, platform, summary);
-      if (skipStage || argv.length === 0) continue;
-      if (argv.every(isGroupToken)) continue;
-
-      const decoded = argv.map((tok) => decodeTokenText(tok, platform));
-      const cmdLower = decoded[0]!.toLowerCase();
-      const baseCmd = normalizeBaseCommand(decoded[0]!);
-      const args = decoded.slice(1);
-
-      if (NAVIGATION_CMDS.has(cmdLower)) continue;
-      if (isInlineNodeEval(baseCmd, args)) return null;
-      if (isReaderInvocation(baseCmd, args)) return null;
-      if (stageIndex >= 1 && PIPE_CONSUMER_CMDS.has(baseCmd)) return null;
-
-      if (cmdLower === "sleep" || cmdLower === "start-sleep") {
-        summary.hasSleep = true;
-        continue;
-      }
-
-      const pollMatch = matchPollCommand(baseCmd, args);
-      if (pollMatch === "reader") return null;
-      if (pollMatch === "poll") {
-        summary.sawPoll = true;
-        continue;
-      }
-
-      if (isTestCommand(baseCmd, args)) {
-        summary.sawTest = true;
-      }
+      if (!inspectCommandStage(stage, platform, depth, isConsumerStage, summary)) return null;
     }
   }
 

@@ -37,9 +37,17 @@ function scanTokens(source: string, platform: Platform, mode: "strict" | "inspec
         if (win && source[i + 1] === c) i++;
         else quote = "";
       } else if (quote === '"') {
-        if (win ? c === tick : c === "\\") i++;
-        else if (inspect) {
-          supported(!(c === "$" && source[i + 1] === "(") && (win || c !== tick));
+        if (inspect && !win && c === "\\" && source[i + 1] === "\r") {
+          supported(false);
+        } else if (inspect && !win && c === "\\" && source[i + 1] === "\n") {
+          i++;
+        } else if (win ? c === tick : c === "\\") {
+          i++;
+        } else if (inspect) {
+          supported(
+            !(c === "$" && (source[i + 1] === "(" || (!win && /^(?:\\\n)+\(/.test(source.slice(i + 1))))) &&
+              (win || c !== tick),
+          );
         }
       }
       continue;
@@ -71,6 +79,15 @@ function scanTokens(source: string, platform: Platform, mode: "strict" | "inspec
       if (!stack.length) supported(start < 0);
       else supported(i === 0 || /[\s{(|;,&]/.test(source[i - 1]));
       i += source[i + 1] === "\r" ? 2 : 1;
+      continue;
+    }
+    if (inspect && !win && c === "\\" && source[i + 1] === "\r") {
+      supported(false);
+    }
+    if (inspect && !win && c === "\\" && source[i + 1] === "\n") {
+      if (!stack.length) supported(start < 0);
+      else supported(i === 0 || /[\s{(|;&]/.test(source[i - 1]!));
+      i++;
       continue;
     }
     if (

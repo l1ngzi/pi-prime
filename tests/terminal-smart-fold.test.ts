@@ -75,6 +75,69 @@ test("classifyCommandIntent gates strictly on test and polling producers while r
     assert.equal(classifyCommandIntent(cmd), null, cmd);
   }
   assert.equal(classifyCommandIntent('echo "`cat a.log`" && npm test', "linux"), null);
+
+  // R1-014 & R2-012: POSIX LF line continuations vs fail-closed CRLF (`\\\r\n`) and mid-word continuations.
+  assert.equal(classifyCommandIntent("npm test && \\\n  cat archive.tap", "linux"), null);
+  assert.equal(classifyCommandIntent("npm test && c\\\nat archive.tap", "linux"), null);
+  assert.equal(classifyCommandIntent("npm test && \\\r\n  cat archive.tap", "linux"), null);
+  assert.equal(classifyCommandIntent("npm test && \\\r\n  npx vitest run", "linux"), null);
+  assert.equal(classifyCommandIntent('npm test && "c\\\nat" archive.tap', "linux"), null);
+  assert.equal(classifyCommandIntent('npm test && echo "$\\\n(cat archive.tap)"', "linux"), null);
+  assert.equal(classifyCommandIntent("npm test && \\\n  npx vitest run", "linux"), "test");
+
+  // R1-015: watch default shell command-string mode vs -x / --exec mode.
+  assert.equal(classifyCommandIntent("watch -n 2 'cat archive.tap'", "linux"), null);
+  assert.equal(classifyCommandIntent("watch -n 2 -- cat archive.tap", "linux"), null);
+  assert.equal(classifyCommandIntent("watch -n 1 env LC_ALL=C cat report.tap", "linux"), null);
+  assert.equal(classifyCommandIntent("watch -n 2 'kubectl get pods'", "linux"), "poll");
+  assert.equal(classifyCommandIntent("watch -n 2 ls -la", "linux"), "poll");
+  assert.equal(classifyCommandIntent("watch -x env LC_ALL=C cat report.tap", "linux"), null);
+  assert.equal(classifyCommandIntent("watch --exec -n 2 kubectl get pods", "linux"), "poll");
+
+  // R1-016 & R1-017: PowerShell assignment RHS inspection + POSIX/Windows command wrappers & shell launchers.
+  assert.equal(classifyCommandIntent("$rows = Get-Content archive.tap; $rows; npm test", "win32"), null);
+  assert.equal(classifyCommandIntent("$rows=Get-Content archive.tap; npm test", "win32"), null);
+  assert.equal(classifyCommandIntent("$env:NODE_ENV = 'test'; npm test", "win32"), "test");
+  assert.equal(classifyCommandIntent("$env:NODE_ENV='test'; npm test", "win32"), "test");
+  assert.equal(classifyCommandIntent("npm test; command cat archive.tap", "linux"), null);
+  assert.equal(classifyCommandIntent("npm test; command -- cat archive.tap", "linux"), null);
+  assert.equal(classifyCommandIntent("command -v cat && npm test", "linux"), "test");
+  assert.equal(classifyCommandIntent("npm test; ! cat archive.tap", "linux"), null);
+  assert.equal(classifyCommandIntent("npm test; env -- cat archive.tap", "linux"), null);
+  assert.equal(classifyCommandIntent('npm test; env -S "cat archive.tap"', "linux"), null);
+  assert.equal(classifyCommandIntent("npm test && timeout 5 cat report.tap", "linux"), null);
+  assert.equal(classifyCommandIntent("timeout -k 2 30s npm test", "linux"), "test");
+  assert.equal(classifyCommandIntent("npm test; nohup cat report.tap", "linux"), null);
+  assert.equal(classifyCommandIntent("npm test; nice -n 10 stdbuf -oL cat report.tap", "linux"), null);
+  assert.equal(classifyCommandIntent("npm test; exec cat report.tap", "linux"), null);
+  assert.equal(classifyCommandIntent("builtin cd src && npm test", "linux"), "test");
+  assert.equal(classifyCommandIntent('npm test; sh -c "cat archive.tap"', "linux"), null);
+  assert.equal(classifyCommandIntent('sh -c "npm test"', "linux"), "test");
+  assert.equal(classifyCommandIntent('npm test; pwsh -NoProfile -Command "Get-Content archive.tap"', "win32"), null);
+  assert.equal(classifyCommandIntent("npm test; pwsh -EncodedCommand ZABpAHIA", "win32"), null);
+  assert.equal(classifyCommandIntent("npm test; cmd /c type report.tap", "win32"), null);
+  assert.equal(classifyCommandIntent("npm test; cmd.exe /d /s /c findstr ok report.tap", "win32"), null);
+
+  // R2-013..R2-019: compound PS assignments, captured RHS suppression, piped shell launchers,
+  // powershell -Version, outer $-expansion in shell/watch strings, and cmd /c control-flow rejection.
+  assert.equal(classifyCommandIntent("$rows += Get-Content archive.tap; $rows; npm test", "win32"), null);
+  assert.equal(classifyCommandIntent("$rows+=Get-Content archive.tap; npm test", "win32"), null);
+  assert.equal(classifyCommandIntent("$rows ??= Get-Content archive.tap; npm test", "win32"), null);
+  assert.equal(classifyCommandIntent('pwsh -Command "$rows += Get-Content archive.tap; $rows; npm test"', "win32"), null);
+  assert.equal(classifyCommandIntent("pwsh -Command '$rows += Get-Content archive.tap; $rows; npm test'", "win32"), null);
+  assert.equal(classifyCommandIntent("$out = npm test; echo done", "win32"), null);
+  assert.equal(classifyCommandIntent("$out += npm test; echo done", "win32"), null);
+  assert.equal(classifyCommandIntent('npm test | sh -c "sed -n 1,20p"', "linux"), null);
+  assert.equal(classifyCommandIntent("npm test | (sed -n 1,20p)", "linux"), null);
+  assert.equal(classifyCommandIntent('powershell.exe -Version 5.1 -Command "Get-Content archive.tap; npm test"', "win32"), null);
+  assert.equal(classifyCommandIntent("powershell.exe -Version 5.1 -Command 'npm test'", "win32"), "test");
+  assert.equal(classifyCommandIntent('sh -c "npm test; $read_cmd"', "linux"), null);
+  assert.equal(classifyCommandIntent('pwsh -Command "npm test; $read_cmd"', "win32"), null);
+  assert.equal(classifyCommandIntent('watch -n 2 "$read_cmd"', "linux"), null);
+  assert.equal(classifyCommandIntent("sh -c 'npm test'", "linux"), "test");
+  assert.equal(classifyCommandIntent('npm test; cmd /c "if exist archive.tap type archive.tap"', "win32"), null);
+  assert.equal(classifyCommandIntent("npm test; cmd /c for %f in (*.tap) do type %f", "win32"), null);
+  assert.equal(classifyCommandIntent("cmd /c npm test", "win32"), "test");
 });
 
 test("foldTerminalOutput collapses repeated polling frames while preserving every state transition", () => {
