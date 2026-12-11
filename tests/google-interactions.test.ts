@@ -3333,3 +3333,129 @@ test("completion and GET snapshots recover unmatched trailing model_output steps
 	assert.equal(skippedMiddleWithTrailing.result.stopReason, "stop");
 	assert.deepEqual(skippedMiddleWithTrailing.result.content, [text("Block A"), text("Block C"), text("Block D")]);
 });
+
+test("hydration never downgrades complete tool args, resolves bipartite anonymous tool matches, and preserves text order around tools", async () => {
+	const searchTool: Tool = {
+		name: "search",
+		description: "Search",
+		parameters: {
+			type: "object",
+			properties: { q: { type: "string" }, format: { type: "string" } },
+			required: ["q", "format"],
+		},
+	};
+	const searchCtx = normalizeContext({ messages: [user("hello")], tools: [searchTool] });
+
+	// 1. Complete args on SSE step.start (no arguments_delta) are never downgraded by an incomplete snapshot object.
+	const noDowngradeStart = wire((r, n) => n === 1
+		? sse(
+			{ ...created("bg-no-downgrade-start"), event_id: "e0" },
+			start(0, call("c1", "search", { q: "pi", format: "json" })), stop(0),
+			start(1, { type: "thought", summary: [text("thinking")] }), stop(1),
+			{ event_type: "interaction.completed", interaction: { id: "bg-no-downgrade-start", status: "requires_action" } },
+		)
+		: Response.json({
+			id: "bg-no-downgrade-start", status: "requires_action",
+			steps: [
+				input("hello"),
+				call("c1", "search", { q: "pi" }),
+				{ type: "thought", summary: [text("thinking")], signature: "c2ln" },
+			],
+		}));
+	const noDowngradeRun = await collect(stream(model, searchCtx, { apiKey: "offline", sessionId: "r1-002-start", fetch: noDowngradeStart.fetch }));
+	assert.equal(noDowngradeRun.result.stopReason, "toolUse", noDowngradeRun.result.errorMessage);
+	assert.deepEqual(noDowngradeRun.result.content, [
+		{ type: "toolCall", id: "c1", name: "search", arguments: { q: "pi", format: "json" } },
+		{ type: "thinking", thinking: "thinking", thinkingSignature: "c2ln" },
+	]);
+	assert.deepEqual(noDowngradeRun.events.filter(e => e.type === "toolcall_end").map(e => e.toolCall.arguments), [
+		{ q: "pi", format: "json" },
+	]);
+
+	// 2. Previously hydrated complete args are never downgraded by a subsequent lagging snapshot carrying incomplete args.
+	const noDowngradeHydrated = wire((r, n) => n === 1
+		? sse(
+			{ ...created("bg-no-downgrade-hyd"), event_id: "e0" },
+			start(0, call("c1", "search")),
+			delta(0, { type: "arguments_delta", arguments: '{"q":"pi"}' }, { event_id: "e1" }), stop(0),
+			start(1, { type: "thought", summary: [text("thinking")] }), stop(1),
+			completed("bg-no-downgrade-hyd", [
+				call("c1", "search", { q: "pi", format: "json" }),
+				{ type: "thought", summary: [text("thinking")] },
+			], "requires_action"),
+		)
+		: Response.json({
+			id: "bg-no-downgrade-hyd", status: "requires_action",
+			steps: [
+				input("hello"),
+				call("c1", "search", { q: "pi" }),
+				{ type: "thought", summary: [text("thinking")], signature: "c2ln" },
+			],
+		}));
+	const noDowngradeHydRun = await collect(stream(model, searchCtx, { apiKey: "offline", sessionId: "r1-003-hyd", fetch: noDowngradeHydrated.fetch }));
+	assert.equal(noDowngradeHydRun.result.stopReason, "toolUse", noDowngradeHydRun.result.errorMessage);
+	assert.deepEqual(noDowngradeHydRun.result.content, [
+		{ type: "toolCall", id: "c1", name: "search", arguments: { q: "pi", format: "json" } },
+		{ type: "thinking", thinking: "thinking", thinkingSignature: "c2ln" },
+	]);
+
+	// 3. Ambiguous subset-compatible anonymous call at index 0 never steals the only valid snapshot step for sibling at index 1.
+	const bipartiteAnon = wire((r, n) => n === 1
+		? sse(
+			{ ...created("bg-bipartite"), event_id: "e0" },
+			start(0, { type: "function_call", name: "search", arguments: {} }),
+			delta(0, { type: "arguments_delta", arguments: '{"q":"pi"}' }, { event_id: "e1" }), stop(0),
+			start(1, { type: "function_call", name: "search", arguments: {} }),
+			delta(1, { type: "arguments_delta", arguments: '{"q":"pi","format":"json"}' }, { event_id: "e2" }), stop(1),
+			{ event_type: "interaction.completed", interaction: { id: "bg-bipartite", status: "requires_action" } },
+		)
+		: Response.json({
+			id: "bg-bipartite", status: "requires_action",
+			steps: [
+				input("hello"),
+				call("server-json", "search", { q: "pi", format: "json" }),
+				call("server-yaml", "search", { q: "pi", format: "yaml" }),
+			],
+		}));
+	const bipartiteRun = await collect(stream(model, searchCtx, { apiKey: "offline", sessionId: "r1-004-bipartite", fetch: bipartiteAnon.fetch }));
+	assert.equal(bipartiteRun.result.stopReason, "toolUse", bipartiteRun.result.errorMessage);
+	assert.deepEqual(bipartiteRun.result.content, [
+		{ type: "toolCall", id: "server-yaml", name: "search", arguments: { q: "pi", format: "yaml" } },
+		{ type: "toolCall", id: "server-json", name: "search", arguments: { q: "pi", format: "json" } },
+	]);
+	assert.equal(bipartiteAnon.requests.filter(r => r.method === "GET").length, 1);
+
+	// 4. Unmatched snapshot text occurring before an already-emitted tool call is never appended after the tool call.
+	const preToolMidText = await collect(stream(model, searchCtx, {
+		apiKey: "offline",
+		fetch: async () => sse(
+			start(0, output("Block A")), stop(0),
+			start(2, call("c1", "search", { q: "pi", format: "json" })), stop(2),
+			completed("pre-tool-mid", [
+				output("Block A"),
+				output("Block B"),
+				call("c1", "search", { q: "pi", format: "json" }),
+			], "requires_action"),
+		),
+	}));
+	assert.equal(preToolMidText.result.stopReason, "toolUse");
+	assert.deepEqual(preToolMidText.result.content, [
+		text("Block A"),
+		{ type: "toolCall", id: "c1", name: "search", arguments: { q: "pi", format: "json" } },
+	]);
+
+	const preToolLeadText = await collect(stream(model, searchCtx, {
+		apiKey: "offline",
+		fetch: async () => sse(
+			start(1, call("c1", "search", { q: "pi", format: "json" })), stop(1),
+			completed("pre-tool-lead", [
+				output("Block A"),
+				call("c1", "search", { q: "pi", format: "json" }),
+			], "requires_action"),
+		),
+	}));
+	assert.equal(preToolLeadText.result.stopReason, "toolUse");
+	assert.deepEqual(preToolLeadText.result.content, [
+		{ type: "toolCall", id: "c1", name: "search", arguments: { q: "pi", format: "json" } },
+	]);
+});

@@ -223,14 +223,59 @@ function isInlineNodeEval(baseCmd: string, args: readonly string[]): boolean {
   return false;
 }
 
+const GIT_GLOBAL_VALUE_FLAGS = new Set([
+  "-C",
+  "-c",
+  "--git-dir",
+  "--work-tree",
+  "--namespace",
+  "--super-prefix",
+  "--config-env",
+  "--attr-source",
+]);
+
+const GH_VALUE_FLAGS = new Set(["-R", "--repo", "--hostname"]);
+
 function isReaderInvocation(baseCmd: string, args: readonly string[]): boolean {
   if (READER_CMDS.has(baseCmd)) return true;
   if (baseCmd === "git") {
-    const sub = args.find((a) => !a.startsWith("-"))?.toLowerCase();
+    let i = 0;
+    while (i < args.length) {
+      const a = args[i]!;
+      if (a === "--") {
+        i++;
+        break;
+      }
+      if (GIT_GLOBAL_VALUE_FLAGS.has(a)) {
+        if (a === "-c" && /^alias\./i.test(args[i + 1] ?? "")) return true;
+        i += 2;
+        continue;
+      }
+      if (/^-calias\./i.test(a)) return true;
+      if (a.startsWith("-")) {
+        i++;
+        continue;
+      }
+      break;
+    }
+    const sub = args[i]?.toLowerCase();
     return sub === "show" || sub === "diff" || sub === "log";
   }
   if (baseCmd === "gh") {
-    const subs = args.filter((a) => !a.startsWith("-")).map((a) => a.toLowerCase());
+    const subs: string[] = [];
+    for (let i = 0; i < args.length; i++) {
+      const a = args[i]!;
+      if (a === "--") {
+        for (let k = i + 1; k < args.length; k++) subs.push(args[k]!.toLowerCase());
+        break;
+      }
+      if (GH_VALUE_FLAGS.has(a)) {
+        i++;
+        continue;
+      }
+      if (a.startsWith("-")) continue;
+      subs.push(a.toLowerCase());
+    }
     return (subs[0] === "run" || subs[0] === "pr") && subs[1] === "view";
   }
   return false;
@@ -804,7 +849,14 @@ function hasUnquotedCaret(source: string): boolean {
 
 function hasUnsupportedCmdSyntax(cmdStr: string, delayedExpansion: boolean, depth: number): boolean {
   if (depth > MAX_GROUP_DEPTH) return true;
-  if (cmdStr.includes("%") || (delayedExpansion && cmdStr.includes("!")) || hasUnquotedCaret(cmdStr)) {
+  if (
+    cmdStr.includes("%") ||
+    cmdStr.includes("#") ||
+    cmdStr.includes("'") ||
+    cmdStr.includes("`") ||
+    (delayedExpansion && cmdStr.includes("!")) ||
+    hasUnquotedCaret(cmdStr)
+  ) {
     return true;
   }
   const tokens = tokenizeForInspection(cmdStr, "win32");

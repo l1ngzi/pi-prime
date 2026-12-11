@@ -1917,6 +1917,17 @@ test("PowerShell pipeline, fd, find, rg --files, du, and head/tail syntax enumer
   ]) {
     assert.equal(plan(badFd, "linux"), null, badFd);
   }
+  // POSIX double-quoted line continuation (\\\n) fails closed rather than leaking literal backslash+newline.
+  assert.equal(plan('find . -name "a\\\nb"', "linux"), null);
+
+  // fd --search-path=~/sub keeps literal ~/sub (Bash/PowerShell do not tilde-expand after =), while space-separated ~/sub expands.
+  const fdEqTilde = plan("fd --search-path=~/sub", "linux");
+  assert.ok(fdEqTilde && fdEqTilde.source.op === "tree");
+  assert.equal(fdEqTilde.targets[0]?.display, "~/sub");
+  const fdSpaceTilde = plan("fd --search-path ~/sub", "linux");
+  assert.ok(fdSpaceTilde && fdSpaceTilde.source.op === "tree");
+  assert.notEqual(fdSpaceTilde.targets[0]?.display, "~/sub");
+
   // PowerShell treats unquoted leading @word as splatting; fail closed on win32 while accepting quoted or =@ forms.
   assert.equal(plan("fd --changed-within @1700000000", "win32"), null);
   assert.ok(plan("fd --changed-within '@1700000000'", "win32"));

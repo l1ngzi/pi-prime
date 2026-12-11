@@ -96,7 +96,7 @@ export default function read(pi: ExtensionAPI): void {
 		description: builtin.description + " Text is decoded as UTF-8; invalid bytes are shown as � with a notice.",
 		promptGuidelines: [
 			...(builtin.promptGuidelines ?? []),
-			"Scope each file read to what the task requires. For a known location, narrow check, or localized change in a large file (such as a search hit, error line, log, or long test suite), read a focused offset/limit range covering the enclosing function or block so unrelated code stays out of context. When understanding a file's overall flow, refactoring structure, or editing multiple areas of a module, read the file whole without offset/limit so imports, types, and interacting code are visible together in one call. Batch independent reads across files in the same turn when they do not depend on each other.",
+			"Scope each file read to what the task requires. For a known location, narrow check, or localized change in a large file (such as a search hit, error line, log, or long test suite), read a focused offset/limit range covering the enclosing function or block so unrelated code stays out of context. When understanding a file's overall flow, refactoring structure, or editing multiple areas of a module, read without offset/limit (continuing from the reported offset if truncated) so imports, types, and interacting code are visible together. Batch independent reads across files in the same turn when they do not depend on each other.",
 		],
 		parameters: Type.Object({
 			...builtin.parameters.properties,

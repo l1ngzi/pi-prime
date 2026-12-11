@@ -2039,4 +2039,70 @@ test("codemode cleans up waiter and activeCollectors when initial onUpdate throw
   assert.match(textOf(resultC), /DONE_c-step-1\+DONE_c-step-2/);
   assert.equal(lateThrowCalls, 2, "mid-stream throwing observer callback must be silenced after throwing once");
   assert.ok(siblingUpdates >= 3, `expected sibling observer to keep receiving updates, got ${siblingUpdates}`);
+
+  // 4. Job D: detached observer whose async onUpdate returns a rejected Promise mid-stream
+  // must not trigger an unhandledRejection, must disable itself, and must not affect sibling waiters.
+  const unhandled: unknown[] = [];
+  const onUnhandled = (reason: unknown) => { unhandled.push(reason); };
+  process.on("unhandledRejection", onUnhandled);
+  try {
+    const dStep1 = ensureGate("d-step-1");
+    const dStep2 = ensureGate("d-step-2");
+    const dStep3 = ensureGate("d-step-3");
+    const startedD = await tool.execute("start-d", {
+      code: '// @options: {"yield_time_ms": 0}\nconst a = await tools.step({ tag: "d-step-1" });\nconst b = await tools.step({ tag: "d-step-2" });\nconst c = await tools.step({ tag: "d-step-3" });\nreturn [a, b, c].join("+");',
+    }, undefined, undefined, ctx as never);
+    const jobIdD = /job_id=(cm_\d+)/.exec(textOf(startedD))?.[1];
+    assert.ok(jobIdD, textOf(startedD));
+    await dStep1.started;
+
+    let asyncRejectCalls = 0;
+    let healthyDUpdates = 0;
+    let resolveDInitial!: () => void;
+    let resolveDSecond!: () => void;
+    let resolveDHealthy!: () => void;
+    const dInitialSeen = new Promise<void>(r => { resolveDInitial = r; });
+    const dSecondSeen = new Promise<void>(r => { resolveDSecond = r; });
+    const dHealthySeen = new Promise<void>(r => { resolveDHealthy = r; });
+    const dAbort = new AbortController();
+
+    const asyncRejectWait = tool.execute("async-reject-wait-d", {
+      code: `// @options: {"job_id": ${JSON.stringify(jobIdD)}, "yield_time_ms": 5000}\n// wait`,
+    }, dAbort.signal, async () => {
+      asyncRejectCalls++;
+      if (asyncRejectCalls === 1) {
+        resolveDInitial();
+        return;
+      }
+      resolveDSecond();
+      throw new Error("async view rejected mid-stream");
+    }, ctx as never);
+    const healthyCollectD = tool.execute("healthy-collect-d", {
+      code: `// @options: {"job_id": ${JSON.stringify(jobIdD)}, "yield_time_ms": 5000}\n// wait`,
+    }, undefined, () => {
+      healthyDUpdates++;
+      if (healthyDUpdates === 1) resolveDHealthy();
+    }, ctx as never);
+
+    await Promise.all([dInitialSeen, dHealthySeen]);
+    dStep1.release();
+    await Promise.all([dSecondSeen, dStep2.started]);
+    // Yield a microtask turn so the async rejection handler clears waiter.onUpdate before dStep2 completes.
+    await new Promise(r => setTimeout(r, 20));
+    dStep2.release();
+    await dStep3.started;
+    dAbort.abort(new Error("close async observer wait"));
+    const cancelledWaitD = await asyncRejectWait;
+    assert.equal(cancelledWaitD.isError, undefined, textOf(cancelledWaitD));
+    dStep3.release();
+    const resultD = await healthyCollectD;
+    assert.equal(resultD.isError, undefined, textOf(resultD));
+    assert.match(textOf(resultD), /DONE_d-step-1\+DONE_d-step-2\+DONE_d-step-3/);
+    assert.equal(asyncRejectCalls, 2, "mid-stream rejecting async observer must be silenced after rejecting once");
+    assert.ok(healthyDUpdates >= 4, `expected healthy sibling observer to keep receiving updates, got ${healthyDUpdates}`);
+    await new Promise(r => setTimeout(r, 20));
+    assert.deepEqual(unhandled, [], "rejected async onUpdate must not leak an unhandledRejection");
+  } finally {
+    process.off("unhandledRejection", onUnhandled);
+  }
 });

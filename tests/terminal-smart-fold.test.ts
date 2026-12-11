@@ -143,6 +143,18 @@ test("classifyCommandIntent gates strictly on test and polling producers while r
   assert.equal(classifyCommandIntent('npm test; cmd /c "if exist archive.tap type archive.tap"', "win32"), null);
   assert.equal(classifyCommandIntent("npm test; cmd /c for %f in (*.tap) do type %f", "win32"), null);
   assert.equal(classifyCommandIntent("cmd /c npm test", "win32"), "test");
+
+  // cmd /c rejects PowerShell-only lexical characters (# comments, single quotes, backticks) that cmd.exe treats literally,
+  // and git/gh reader detection parses global value-taking flags before reading the subcommand.
+  assert.equal(classifyCommandIntent('npm test; cmd /c "echo #smoke & type archive.tap"', "win32"), null);
+  assert.equal(classifyCommandIntent('npm test; cmd /c "echo \'hello & type archive.tap\'"', "win32"), null);
+  assert.equal(classifyCommandIntent("npm test; cmd /c 'echo `& type archive.tap'", "win32"), null);
+  assert.equal(classifyCommandIntent('sh -c "npm test; git -C repo show HEAD:archive.tap"', "linux"), null);
+  assert.equal(classifyCommandIntent("npm test; git -C repo show HEAD:archive.tap", "linux"), null);
+  assert.equal(classifyCommandIntent("npm test; git --git-dir .git -c core.pager=cat diff", "linux"), null);
+  assert.equal(classifyCommandIntent("npm test; git -c alias.s=show s", "linux"), null);
+  assert.equal(classifyCommandIntent("npm test; gh -R owner/repo pr view 1", "linux"), null);
+  assert.equal(classifyCommandIntent("npm test; git -C repo status", "linux"), "test");
 });
 
 test("foldTerminalOutput collapses repeated polling frames while preserving every state transition", () => {

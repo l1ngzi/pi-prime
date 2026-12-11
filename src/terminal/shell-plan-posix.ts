@@ -535,9 +535,6 @@ export function parseFd(
           i++;
           return word(args[i]!, p, isPath);
         }
-        if (isPath && !/^['"]/.test(raw)) {
-          return word(raw.slice(raw.indexOf("=") + 1), p, true);
-        }
         return eqVal;
       };
       const noVal = () => supported(eqVal === undefined);

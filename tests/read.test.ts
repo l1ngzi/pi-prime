@@ -22,7 +22,7 @@ test("the registered read tool guides focused, broad, and independent reads", ()
 	}
 	const scope = guidelines.find(guideline => guideline.startsWith("Scope each file read")) ?? "";
 	assert.match(scope, /read a focused offset\/limit range/);
-	assert.match(scope, /read the file whole without offset\/limit/);
+	assert.match(scope, /read without offset\/limit \(continuing from the reported offset if truncated\)/);
 	assert.match(scope, /Batch independent reads across files in the same turn/);
 });
 

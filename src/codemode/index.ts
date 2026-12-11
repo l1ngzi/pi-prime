@@ -456,8 +456,15 @@ export default function codemode(pi: ExtensionAPI): void {
 						waiter.onUpdate?.(partial);
 						continue;
 					}
+					const cb = waiter.onUpdate;
+					if (!cb) continue;
 					try {
-						waiter.onUpdate?.(partial);
+						const maybePromise: unknown = cb(partial);
+						if (maybePromise && typeof (maybePromise as PromiseLike<unknown>).then === "function") {
+							Promise.resolve(maybePromise).catch(() => {
+								if (waiter.onUpdate === cb) waiter.onUpdate = undefined;
+							});
+						}
 					} catch {
 						waiter.onUpdate = undefined;
 					}

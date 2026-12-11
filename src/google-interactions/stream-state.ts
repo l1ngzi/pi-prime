@@ -7,7 +7,8 @@ import { fallbackReason, formatWireError, InteractionError, rejectsContinuation 
 import { sseFrames, StreamDropped } from "./http.ts";
 import {
 	argumentText, checkSnapshotReadiness, hasCompleteToolArgs, hasVisibleAssistantOutput,
-	isEmptyArgumentObject, planTextMatches, planThoughtMatches, planToolMatches, shouldReplaceToolArgs,
+	isEmptyArgumentObject, planTextMatches, planThoughtMatches, planToolMatches,
+	shouldHydrateToolArgs, shouldReplaceToolArgs,
 	type OpenBlock, type OpenToolBlock,
 } from "./reconcile.ts";
 import {
@@ -353,8 +354,10 @@ export class InteractionStream {
 		state.block.name ||= step.name ?? "";
 		const nextArgs = argumentText(step.arguments);
 		if (nextArgs !== undefined) {
-			state.initial = nextArgs;
-			state.hydrated = true;
+			if (shouldHydrateToolArgs(state, nextArgs, this.requiredToolParams)) {
+				state.initial = nextArgs;
+				state.hydrated = true;
+			}
 		} else if (isEmptyArgumentObject(step.arguments)) {
 			const streamed = state.args.text.trim();
 			if (streamed && "{}".startsWith(streamed) && Boolean(state.args.finish().argumentsError)) {
@@ -392,9 +395,15 @@ export class InteractionStream {
 			const matched = textMatches.byBlock.get(state);
 			return matched !== undefined && stepText(matched.content) === state.block.text;
 		});
-		let maxMatchedTextStepIndex = -1;
+		let maxMatchedContentStepIndex = -1;
+		for (const stepIndex of thoughtMatches.byStep.keys()) {
+			maxMatchedContentStepIndex = Math.max(maxMatchedContentStepIndex, stepIndex);
+		}
 		for (const stepIndex of textMatches.byStep.keys()) {
-			maxMatchedTextStepIndex = Math.max(maxMatchedTextStepIndex, stepIndex);
+			maxMatchedContentStepIndex = Math.max(maxMatchedContentStepIndex, stepIndex);
+		}
+		for (const stepIndex of toolMatches.byStep.keys()) {
+			maxMatchedContentStepIndex = Math.max(maxMatchedContentStepIndex, stepIndex);
 		}
 		let nextFreeIndex = Math.max(-1, ...this.blocks.keys()) + 1;
 		const allocateSlot = (preferred: number) => {
@@ -427,7 +436,7 @@ export class InteractionStream {
 					}
 					return;
 				}
-				if (allNonEmptyTextMatched && index > maxMatchedTextStepIndex) {
+				if (allNonEmptyTextMatched && index > maxMatchedContentStepIndex) {
 					const opened = this.open(allocateSlot(index), step);
 					if (opened?.kind === "text" && opened.block.text) summary.recoveredText++;
 				}

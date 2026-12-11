@@ -38,14 +38,44 @@ export function argumentText(value: unknown): string | undefined {
 	return isRecord(value) && Object.keys(value).length ? JSON.stringify(value) : undefined;
 }
 
+function missingRequiredParamCount(
+	args: Record<string, unknown>,
+	requiredToolParams: ReadonlyMap<string, string[]>,
+	toolName: string,
+): number {
+	const required = requiredToolParams.get(toolName);
+	if (!required?.length) return 0;
+	return required.filter(key => !Object.hasOwn(args, key) || args[key] === undefined).length;
+}
+
 function hasMissingRequiredParams(
 	args: Record<string, unknown>,
 	requiredToolParams: ReadonlyMap<string, string[]>,
 	toolName: string,
 ): boolean {
-	const required = requiredToolParams.get(toolName);
-	if (!required?.length) return false;
-	return required.some(key => !Object.hasOwn(args, key) || args[key] === undefined);
+	return missingRequiredParamCount(args, requiredToolParams, toolName) > 0;
+}
+
+export function shouldHydrateToolArgs(
+	state: OpenToolBlock,
+	nextArgs: string,
+	requiredToolParams: ReadonlyMap<string, string[]>,
+): boolean {
+	const parsedNext = parseArgumentRecord(nextArgs);
+	const parsedCurrent = state.initial ? parseArgumentRecord(state.initial) : undefined;
+	const streamedFinished = state.args.text.trim() ? state.args.finish() : undefined;
+	const parsedStreamed = streamedFinished && !streamedFinished.argumentsError ? streamedFinished.arguments : undefined;
+	if (!parsedNext) {
+		return !parsedCurrent && !parsedStreamed;
+	}
+	const nextMissing = missingRequiredParamCount(parsedNext, requiredToolParams, state.block.name);
+	if (parsedCurrent && nextMissing > missingRequiredParamCount(parsedCurrent, requiredToolParams, state.block.name)) {
+		return false;
+	}
+	if (parsedStreamed && nextMissing > missingRequiredParamCount(parsedStreamed, requiredToolParams, state.block.name)) {
+		return false;
+	}
+	return true;
 }
 
 export function hasCompleteToolArgs(
@@ -97,9 +127,8 @@ export function shouldReplaceToolArgs(
 	}
 	const parsedInitial = parseArgumentRecord(state.initial);
 	if (!parsedInitial || Object.keys(parsedInitial).length === 0) return false;
-	const required = requiredToolParams.get(state.block.name) ?? [];
-	const missingBefore = required.filter(key => !Object.hasOwn(finished.arguments, key) || finished.arguments[key] === undefined).length;
-	const missingAfter = required.filter(key => !Object.hasOwn(parsedInitial, key) || parsedInitial[key] === undefined).length;
+	const missingBefore = missingRequiredParamCount(finished.arguments, requiredToolParams, state.block.name);
+	const missingAfter = missingRequiredParamCount(parsedInitial, requiredToolParams, state.block.name);
 	return missingAfter < missingBefore;
 }
 
@@ -302,17 +331,51 @@ export function planToolMatches(
 			}
 		}
 	}
-	// Pass 2b: exact index for remaining compatible anonymous placeholders.
-	for (const [index, step] of entries) {
-		if (byStep.has(index)) continue;
-		const indexed = blocks.get(index);
-		if (indexed?.kind === "tool" && !byBlock.has(indexed) && !indexed.wireId && compatibleAnon(indexed, step)) bind(index, step, indexed);
-	}
-	// Pass 2c: same-order fallback when equal counts remain and every pair is compatible.
-	const remAnon = tools.filter(tool => !byBlock.has(tool) && !tool.wireId);
+	// Pass 2b: maximum bipartite matching for remaining compatible anonymous placeholders
+	// so an exact-index match never starves a sibling whose only compatible step sits there.
+	const remAnon = tools.filter(tool => !byBlock.has(tool) && !tool.wireId).sort((a, b) => a.index - b.index);
 	const remSteps = entries.filter(([index]) => !byStep.has(index));
-	if (remAnon.length > 0 && remAnon.length === remSteps.length && remAnon.every((tool, i) => compatibleAnon(tool, remSteps[i]![1]))) {
-		remAnon.forEach((tool, i) => bind(remSteps[i]![0], remSteps[i]![1], tool));
+	if (remAnon.length > 0 && remSteps.length > 0) {
+		const adj = remAnon.map(tool => {
+			const edges: number[] = [];
+			for (let s = 0; s < remSteps.length; s++) {
+				if (compatibleAnon(tool, remSteps[s]![1])) edges.push(s);
+			}
+			return edges;
+		});
+		const matchTool = new Int32Array(remAnon.length).fill(-1);
+		const matchStep = new Int32Array(remSteps.length).fill(-1);
+		if (remAnon.length !== remSteps.length) {
+			for (let s = 0; s < remSteps.length; s++) {
+				const indexed = blocks.get(remSteps[s]![0]);
+				if (indexed?.kind !== "tool") continue;
+				const t = remAnon.indexOf(indexed);
+				if (t >= 0 && matchTool[t] === -1 && adj[t]!.includes(s)) {
+					matchTool[t] = s;
+					matchStep[s] = t;
+				}
+			}
+		}
+		const tryAugment = (t: number, visited: Uint8Array): boolean => {
+			for (const s of adj[t]!) {
+				if (visited[s]) continue;
+				visited[s] = 1;
+				const prev = matchStep[s]!;
+				if (prev === -1 || tryAugment(prev, visited)) {
+					matchTool[t] = s;
+					matchStep[s] = t;
+					return true;
+				}
+			}
+			return false;
+		};
+		for (let t = 0; t < remAnon.length; t++) {
+			if (matchTool[t] === -1) tryAugment(t, new Uint8Array(remSteps.length));
+		}
+		for (let t = 0; t < remAnon.length; t++) {
+			const s = matchTool[t]!;
+			if (s >= 0) bind(remSteps[s]![0], remSteps[s]![1], remAnon[t]!);
+		}
 	}
 	return { byStep, byBlock };
 }

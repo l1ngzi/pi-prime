@@ -223,7 +223,7 @@ export function word(raw: string, platform: Platform, path = false): string {
         value += raw[++i];
         continue;
       }
-      if (!win && c === "\\" && (!quote || /["\\$]/.test(raw[i + 1] ?? " "))) {
+      if (!win && c === "\\" && (!quote || /["\\$\n]/.test(raw[i + 1] ?? " "))) {
         supported(i + 1 < raw.length && raw[i + 1] !== "\n");
         value += raw[++i];
         continue;
