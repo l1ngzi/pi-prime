@@ -105,7 +105,7 @@ Measured on public GitHub Actions runners (`windows-latest`, `ubuntu-latest`, `m
 ## Install & Configuration
 
 - **Requirements**: `@earendil-works/pi-coding-agent` `>=1.9.1` (`^1.9.1`) · Node.js `>=22.19.0` · PowerShell 7 (`pwsh`) on Windows or `bash` on Linux/macOS *(Rust/Cargo optional — prebuilt binaries ship for all 6 platforms with `SHA256SUMS.txt` verification)*.
-- **Try once without editing settings**: `pi -e npm:pi-prime` · **Pin a release tag**: `pi install git:github.com/l1ngzi/pi-prime@v0.1.23`.
+- **Try once without editing settings**: `pi -e npm:pi-prime` · **Pin a release tag**: `pi install git:github.com/l1ngzi/pi-prime@v0.1.24`.
 - **Silence replaced built-in notice**: Disable `codemode` and `tool-search` under **Built-in** in `pi config` (or add `"-builtin:codemode", "-builtin:tool-search"` to `extensions` in `~/.pi/agent/settings.json`).
 
 <details>

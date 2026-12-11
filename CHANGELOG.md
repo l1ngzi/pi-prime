@@ -1,5 +1,19 @@
 # Changelog
 
+## [0.1.24] - 2026-12-12
+
+- **Full-repo Rust & TypeScript pruning and readability refactor (`src/`, `src/terminal/native/src/`, `tsconfig.json`)**:
+  - Removed dead legacy native `fs` bridge operations (`ls`, `find`, `grep`, `Pattern`), the unused `--du` CLI mode, unused `WorkspaceManager` paths, and the unused `winapi` `jobapi` feature.
+  - Deduplicated Windows directory walking (`fs/tree/win_pool.rs`), bounded UTF-8 log retention (`BoundedUtf8Log`), path formatting, `ControlFlow` early exits, and service RPC helpers; enabled `"noUnusedLocals": true` in `tsconfig.json`, pruned unused imports and pre-Pi-1.9.1 shims, extracted focused submodules (`utils.ts`, `codemode/loadout.ts`, `google-interactions/reconcile.ts`, `terminal/mft-service.ts`, `terminal/shell-plan-posix.ts`, `terminal/shell-pwsh-render.ts`), unified `smart-fold` command classification onto `shell-lexer::tokenizeForInspection`, and expanded dense control flow and test fixtures for readability.
+- **Task-scoped `read` guidance (`src/read.ts`)**:
+  - Added `promptGuidelines` guiding models to use focused `offset`/`limit` ranges for known locations in large files, read without `offset`/`limit` (continuing from the reported offset if truncated) when refactoring or understanding overall module flow, and batch independent file reads in the same turn.
+- **Concurrency, hydration, shell-inspection, and UX hardening**:
+  - **Native Windows FS (`win_pool.rs`, `walk_windows_*.rs`, `win_service`, `platform/windows.rs`)**: hardened `WinWalkPool` cancellation, drain, and early-stop completion; restored `win_service` `stats` RPC compatibility; zeroed Windows directory `logical_size` and `allocated_size` in Win32 `entry_info` and `NtQueryDirectoryFile` so Win32 fallback matches NTFS `$MFT` on non-resident directories.
+  - **Google Interactions (`stream-state.ts`, `reconcile.ts`)**: upgraded streamed tool arguments missing required parameters during hydration while preventing lagging incomplete snapshots from downgrading already-complete arguments; switched anonymous tool matching in `planToolMatches` to maximum bipartite matching so greedy index matches never starve sibling calls; tracked `maxMatchedContentStepIndex` across matched thoughts, text, and tool calls so unmatched earlier paragraphs are never appended out of order.
+  - **Codemode (`codemode/index.ts`)**: cleaned up waiters and `activeCollectors` when an initial `onUpdate` throws synchronously on background wait, and isolated both synchronous throws and rejected async Promises from detached waiters' `onUpdate` callbacks.
+  - **Terminal lexer & smart-fold (`shell-lexer.ts`, `shell-plan-posix.ts`, `smart-fold.ts`)**: hardened POSIX line-continuation handling (including failing closed on double-quoted `\\\n`), preserved literal `~/...` in `fd --search-path=~/...` (matching Bash and PowerShell), rejected PowerShell-only lexical characters (`#`, `'`, `` ` ``) and control flow inside `cmd /c`, parsed `git` and `gh` value-taking global flags before checking reader subcommands, and tightened PowerShell assignment/launcher classification.
+  - **Model selector & npm README (`model-selector.ts`, `README.md`, `docs/README.zh-CN.md`)**: warned and degraded read-only on invalid `pi-prime-models.json` instead of blocking `/model`, and moved the Chinese README to `docs/README.zh-CN.md` so npm deterministically publishes the English `README.md`.
+
 ## [0.1.23] - 2026-12-11
 
 - **Producer-gated smart folding for polling and test-runner terminal outputs (`src/terminal/smart-fold.ts`, `src/terminal/runtime.ts`, `src/terminal/index.ts`)**:
