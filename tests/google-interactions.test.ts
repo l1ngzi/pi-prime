@@ -1000,9 +1000,15 @@ test("drops inside an event or after a terminal status, and throwing hooks, sett
 	assert.equal(snap.stopReason, "stop", snap.errorMessage);
 	assert.deepEqual(snap.content, [text("from snapshot")]);
 	assert.equal(recoveredSnap.requests.filter(r => r.method === "GET").length, 1);
-	const lostSnap = wire((r, n) => n === 1
-		? dropped({ ...created("snap"), event_id: "e0" }, statusDone)
-		: isCancel(r) ? Response.json({}) : googleError(404, "Interaction not found"));
+	const lostSnap = wire((r, n) => {
+		if (n === 1) {
+			return dropped({ ...created("snap"), event_id: "e0" }, statusDone);
+		}
+		if (isCancel(r)) {
+			return Response.json({});
+		}
+		return googleError(404, "Interaction not found");
+	});
 	const incomplete = await stream(model, hello, { apiKey: "offline", sessionId: "snap-lost", fetch: lostSnap.fetch, maxRetryDelayMs: 1 }).result();
 	await sleep(5);
 	assert.equal(incomplete.stopReason, "error");
@@ -1076,9 +1082,15 @@ test("overlapping failed turns keep the continuation, while cleanup and server r
 
 test("replays of already applied cursors are skipped and never refill the budget; incomplete tool requests are re-read", async () => {
 	// Every re-attach replays the same old events: nothing new, so the budget runs out and nothing repeats.
-	const replay = wire((r, n) => n === 1
-		? dropped({ ...created("old"), event_id: "e0" }, start(0, output("")), delta(0, { type: "text", text: "a" }, { event_id: "e1" }))
-		: isCancel(r) ? Response.json({}) : dropped(delta(0, { type: "text", text: "a" }, { event_id: "e0" }), delta(0, { type: "text", text: "a" }, { event_id: "e1" })));
+	const replay = wire((r, n) => {
+		if (n === 1) {
+			return dropped({ ...created("old"), event_id: "e0" }, start(0, output("")), delta(0, { type: "text", text: "a" }, { event_id: "e1" }));
+		}
+		if (isCancel(r)) {
+			return Response.json({});
+		}
+		return dropped(delta(0, { type: "text", text: "a" }, { event_id: "e0" }), delta(0, { type: "text", text: "a" }, { event_id: "e1" }));
+	});
 	const events: string[] = [];
 	const stale = stream(model, hello, { apiKey: "offline", sessionId: "old", fetch: replay.fetch, maxRetryDelayMs: 1,
 		onProviderStreamEvent: event => { events.push((event as { event_id?: string }).event_id ?? "-"); } });
@@ -1173,9 +1185,18 @@ test("continuation hand-back respects other sessions' cleanup, newer loans and n
 	const chain = wire(async (r, n) => {
 		const id = r.body?.previous_interaction_id;
 		if (n === 1) return reply("one");
-		if (id === "one") { readyA.resolve(); await holdA.promise; return busy(); }
+		if (id === "one") {
+			readyA.resolve();
+			await holdA.promise;
+			return busy();
+		}
 		if (id === "m") {
-			if (chain.requests.filter(q => q.body?.previous_interaction_id === "m").length === 1) { readyC.resolve(); await holdC.promise; return busy(); }
+			const firstRequestForM = chain.requests.filter(request => request.body?.previous_interaction_id === "m").length === 1;
+			if (firstRequestForM) {
+				readyC.resolve();
+				await holdC.promise;
+				return busy();
+			}
 			return reply("d");
 		}
 		return reply("m");
@@ -1410,11 +1431,16 @@ test("hydration recovers truncated args, empty text blocks, shifted anonymous ca
 	}
 
 	// 2. Empty model_output placeholder (start+stop with "") hydrates into the same text block once; lagging input-only GET retries or fails closed.
-	const emptyBlock = wire((r, n) => n === 1
-		? sse({ ...created("bg-empty-blk"), event_id: "e0" }, start(0, output("")), stop(0),
-			{ event_type: "interaction.completed", interaction: { id: "bg-empty-blk", status: "completed" } })
-		: n === 2 ? Response.json({ id: "bg-empty-blk", status: "completed", steps: [input("hello")] })
-		: Response.json({ id: "bg-empty-blk", status: "completed", steps: [input("hello"), output("ready")] }));
+	const emptyBlock = wire((r, n) => {
+		if (n === 1) {
+			return sse({ ...created("bg-empty-blk"), event_id: "e0" }, start(0, output("")), stop(0),
+				{ event_type: "interaction.completed", interaction: { id: "bg-empty-blk", status: "completed" } });
+		}
+		if (n === 2) {
+			return Response.json({ id: "bg-empty-blk", status: "completed", steps: [input("hello")] });
+		}
+		return Response.json({ id: "bg-empty-blk", status: "completed", steps: [input("hello"), output("ready")] });
+	});
 	const emptyBlkRun = await collect(stream(model, hello, { apiKey: "offline", sessionId: "empty-blk", fetch: emptyBlock.fetch, maxRetryDelayMs: 1 }));
 	assert.equal(emptyBlkRun.result.stopReason, "stop", emptyBlkRun.result.errorMessage);
 	assert.deepEqual(emptyBlkRun.result.content, [text("ready")]);
@@ -1423,11 +1449,19 @@ test("hydration recovers truncated args, empty text blocks, shifted anonymous ca
 
 	// Exhausted input-only GET fails closed and preserves previous_interaction_id.
 	clearGoogleInteractionState();
-	const stuckEmpty = wire((r, n) => n === 1 ? reply("seed-empty")
-		: n === 2 ? sse({ ...created("turn-empty"), event_id: "e0" },
-			{ event_type: "interaction.completed", interaction: { id: "turn-empty", status: "completed" } })
-		: r.method === "GET" ? Response.json({ id: "turn-empty", status: "completed", steps: [input("two")] })
-		: reply("retry-ok"));
+	const stuckEmpty = wire((r, n) => {
+		if (n === 1) {
+			return reply("seed-empty");
+		}
+		if (n === 2) {
+			return sse({ ...created("turn-empty"), event_id: "e0" },
+				{ event_type: "interaction.completed", interaction: { id: "turn-empty", status: "completed" } });
+		}
+		if (r.method === "GET") {
+			return Response.json({ id: "turn-empty", status: "completed", steps: [input("two")] });
+		}
+		return reply("retry-ok");
+	});
 	const emptyOpts = { apiKey: "offline", sessionId: "stuck-empty", fetch: stuckEmpty.fetch, maxRetryDelayMs: 1 };
 	const seedEmpty = await stream(model, hello, emptyOpts).result();
 	const nextEmpty = context(user("hello"), seedEmpty, user("two"));
@@ -1450,13 +1484,18 @@ test("hydration recovers truncated args, empty text blocks, shifted anonymous ca
 	]);
 
 	// 4. Partial input echo on GET never replays a historical function_call; retries until full history + new output appear.
-	const partialEcho = wire((r, n) => n === 1
-		? sse({ ...created("bg-echo"), event_id: "e0" },
-			{ event_type: "interaction.completed", interaction: { id: "bg-echo", status: "requires_action" } })
-		: n === 2 ? Response.json({ id: "bg-echo", status: "requires_action", steps: [input("first"), call("old-lookup", "read", { id: "old" })] })
-		: Response.json({ id: "bg-echo", status: "requires_action", steps: [input("first"), call("old-lookup", "read", { id: "old" }),
+	const partialEcho = wire((r, n) => {
+		if (n === 1) {
+			return sse({ ...created("bg-echo"), event_id: "e0" },
+				{ event_type: "interaction.completed", interaction: { id: "bg-echo", status: "requires_action" } });
+		}
+		if (n === 2) {
+			return Response.json({ id: "bg-echo", status: "requires_action", steps: [input("first"), call("old-lookup", "read", { id: "old" })] });
+		}
+		return Response.json({ id: "bg-echo", status: "requires_action", steps: [input("first"), call("old-lookup", "read", { id: "old" }),
 			{ type: "function_result", call_id: "old-lookup", name: "read", result: [text("old")] }, input("now"),
-			call("new-lookup", "read", { id: "fresh" })] }));
+			call("new-lookup", "read", { id: "fresh" })] });
+	});
 	const echoHistory = context(user("first"), assistant([toolCall("old-lookup")]), receipt("old-lookup", [text("old")]), user("now"));
 	const echoRun = await collect(stream(model, echoHistory, { apiKey: "offline", sessionId: "partial-echo", fetch: partialEcho.fetch, maxRetryDelayMs: 1 }));
 	assert.equal(echoRun.result.stopReason, "toolUse", echoRun.result.errorMessage);
@@ -1465,12 +1504,19 @@ test("hydration recovers truncated args, empty text blocks, shifted anonymous ca
 
 	// 5. GET returning call ID without arguments (or {} for tool with required params) retries until arguments populate.
 	const reqTool: Tool = { name: "lookup", description: "Lookup", parameters: { type: "object", properties: { item: { type: "string" } }, required: ["item"] } };
-	const omittedArgs = wire((r, n) => n === 1
-		? sse({ ...created("bg-noargs"), event_id: "e0" }, start(0, call("c1", "lookup")), stop(0),
-			{ event_type: "interaction.completed", interaction: { id: "bg-noargs", status: "requires_action" } })
-		: n === 2 ? Response.json({ id: "bg-noargs", status: "requires_action", steps: [input("hello"), { type: "function_call", id: "c1", name: "lookup" }] })
-		: n === 3 ? Response.json({ id: "bg-noargs", status: "requires_action", steps: [input("hello"), call("c1", "lookup", {})] })
-		: Response.json({ id: "bg-noargs", status: "requires_action", steps: [input("hello"), call("c1", "lookup", { item: "found" })] }));
+	const omittedArgs = wire((r, n) => {
+		if (n === 1) {
+			return sse({ ...created("bg-noargs"), event_id: "e0" }, start(0, call("c1", "lookup")), stop(0),
+				{ event_type: "interaction.completed", interaction: { id: "bg-noargs", status: "requires_action" } });
+		}
+		if (n === 2) {
+			return Response.json({ id: "bg-noargs", status: "requires_action", steps: [input("hello"), { type: "function_call", id: "c1", name: "lookup" }] });
+		}
+		if (n === 3) {
+			return Response.json({ id: "bg-noargs", status: "requires_action", steps: [input("hello"), call("c1", "lookup", {})] });
+		}
+		return Response.json({ id: "bg-noargs", status: "requires_action", steps: [input("hello"), call("c1", "lookup", { item: "found" })] });
+	});
 	const omittedRes = await stream(model, normalizeContext({ messages: [user("hello")], tools: [reqTool] }),
 		{ apiKey: "offline", sessionId: "omitted-args", fetch: omittedArgs.fetch, maxRetryDelayMs: 1 }).result();
 	assert.equal(omittedRes.stopReason, "toolUse", omittedRes.errorMessage);
@@ -1562,11 +1608,18 @@ test("hydration handles string {} starts, missing GET ids/sigs, multi-text block
 	assert.equal(strEmptyStart.requests.filter(r => r.method === "GET").length, 1);
 
 	// 2. Zero SSE blocks + GET missing call.id or Gemini 3 thought.signature retries until complete.
-	const missingMeta = wire((r, n) => n === 1
-		? sse({ ...created("bg-meta"), event_id: "e0" }, { event_type: "interaction.completed", interaction: { id: "bg-meta", status: "requires_action" } })
-		: n === 2 ? Response.json({ id: "bg-meta", status: "requires_action", steps: [input("hello"), { type: "function_call", name: "lookup", arguments: { item: "x" } }] })
-		: n === 3 ? Response.json({ id: "bg-meta", status: "requires_action", steps: [input("hello"), { type: "thought", summary: [text("t")] }, call("real-c1", "lookup", { item: "x" })] })
-		: Response.json({ id: "bg-meta", status: "requires_action", steps: [input("hello"), { type: "thought", summary: [text("t")], signature: "c2ln" }, call("real-c1", "lookup", { item: "x" })] }));
+	const missingMeta = wire((r, n) => {
+		if (n === 1) {
+			return sse({ ...created("bg-meta"), event_id: "e0" }, { event_type: "interaction.completed", interaction: { id: "bg-meta", status: "requires_action" } });
+		}
+		if (n === 2) {
+			return Response.json({ id: "bg-meta", status: "requires_action", steps: [input("hello"), { type: "function_call", name: "lookup", arguments: { item: "x" } }] });
+		}
+		if (n === 3) {
+			return Response.json({ id: "bg-meta", status: "requires_action", steps: [input("hello"), { type: "thought", summary: [text("t")] }, call("real-c1", "lookup", { item: "x" })] });
+		}
+		return Response.json({ id: "bg-meta", status: "requires_action", steps: [input("hello"), { type: "thought", summary: [text("t")], signature: "c2ln" }, call("real-c1", "lookup", { item: "x" })] });
+	});
 	const metaRes = await stream(model, reqCtx, { apiKey: "offline", sessionId: "r2-meta", fetch: missingMeta.fetch, maxRetryDelayMs: 1 }).result();
 	assert.equal(metaRes.stopReason, "toolUse", metaRes.errorMessage);
 	assert.deepEqual(metaRes.content, [
@@ -3205,17 +3258,23 @@ test("completion and GET snapshots recover unmatched trailing model_output steps
 	);
 
 	// 2. Interleaved blocks during GET hydration ([A, toolCall, B]) preserve existing contentIndices for A (0) and toolCall (1) and recover B at 2.
-	const getInterleaved = wire((r, n) => n === 1
-		? sse(
-			{ ...created("bg-interleaved"), event_id: "e0" },
-			start(0, output("Intro")), stop(0),
-			start(1, call("c1", "read")), stop(1),
-			{ event_type: "interaction.completed", interaction: { id: "bg-interleaved", status: "requires_action" } },
-		)
-		: r.method === "GET" ? Response.json({
-			id: "bg-interleaved", status: "requires_action",
-			steps: [input("hello"), output("Intro"), call("c1", "read", { id: "42" }), output("Outro")],
-		}) : reply());
+	const getInterleaved = wire((r, n) => {
+		if (n === 1) {
+			return sse(
+				{ ...created("bg-interleaved"), event_id: "e0" },
+				start(0, output("Intro")), stop(0),
+				start(1, call("c1", "read")), stop(1),
+				{ event_type: "interaction.completed", interaction: { id: "bg-interleaved", status: "requires_action" } },
+			);
+		}
+		if (r.method === "GET") {
+			return Response.json({
+				id: "bg-interleaved", status: "requires_action",
+				steps: [input("hello"), output("Intro"), call("c1", "read", { id: "42" }), output("Outro")],
+			});
+		}
+		return reply();
+	});
 	const interleavedRun = await collect(stream(model, hello, { apiKey: "offline", sessionId: "r1-006-get", fetch: getInterleaved.fetch }));
 	assert.equal(interleavedRun.result.stopReason, "toolUse", interleavedRun.result.errorMessage);
 	assert.deepEqual(interleavedRun.result.content, [

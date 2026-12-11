@@ -279,10 +279,14 @@ test("terminal session snapshots clear running hints for exited and evicted sess
     let id = 0;
     const ctx = { tools, sessionManager: { getBranch: () => [], getSessionId: () => "test-session" },
       async executeTool(name: string) {
-        const structuredContent = name === "exec_command" ? JSON.parse(out({ session_id: ++id })) : {
-          ...(action === "close" ? { closed_session_id: 4 } : {}),
-          sessions: [{ session_id: 2, status: "exited" }, { session_id: 3, status: "running" }],
-        };
+        let structuredContent: unknown;
+        if (name === "exec_command") {
+          id++;
+          structuredContent = JSON.parse(out({ session_id: id }));
+        } else {
+          const sessions = [{ session_id: 2, status: "exited" }, { session_id: 3, status: "running" }];
+          structuredContent = action === "close" ? { closed_session_id: 4, sessions } : { sessions };
+        }
         return { toolCall: { id: name + id }, result: { content: [], structuredContent }, isError: false };
       },
     };

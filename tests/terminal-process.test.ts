@@ -203,13 +203,21 @@ test("real Windows SSH client: password, persistent PTY, Ctrl+C and incremental 
         stream.write("\r\nREMOTE_READY> ");
         stream.on("data", (bytes: Buffer) => {
           for (const char of bytes.toString("utf8")) {
-            if (char === "\u0003") { line = ""; stream.write("\r\nINTERRUPTED> "); }
-            else if (char === "\r" || char === "\n") {
-              if (!line) continue;
-              if (line === "exit") { stream.exit(0); stream.end(); }
-              else stream.write(`\r\nREMOTE_OUT=${line}\r\nREMOTE> `);
+            if (char === "\u0003") {
               line = "";
-            } else line += char;
+              stream.write("\r\nINTERRUPTED> ");
+            } else if (char === "\r" || char === "\n") {
+              if (!line) continue;
+              if (line === "exit") {
+                stream.exit(0);
+                stream.end();
+              } else {
+                stream.write(`\r\nREMOTE_OUT=${line}\r\nREMOTE> `);
+              }
+              line = "";
+            } else {
+              line += char;
+            }
           }
         });
       });

@@ -100,10 +100,18 @@ test("native tools with optional codemode and GPT codemode-only survive switches
       assert.doesNotMatch(session.systemPrompt, /session_recall/);
       const first = turns++ === 0;
       const input = { path: join(directory, "marker.txt"), content: marker };
+      let content: AssistantMessage["content"];
+      if (!first) {
+        content = [{ type: "text", text: "done" }];
+      } else if (scripted) {
+        const code = `text(await tools.write(${JSON.stringify(input)}));
+text(await Promise.allSettled([tools.read({path: ${JSON.stringify(input.path)}}), tools.read({path: ${JSON.stringify(fixture)}})]));`;
+        content = [{ type: "toolCall", id: marker, name: "codemode", arguments: { code } }];
+      } else {
+        content = [{ type: "toolCall", id: marker, name: "write", arguments: input }];
+      }
       const message: AssistantMessage = { role: "assistant", api: current.api, provider: current.provider, model: current.id,
-        content: first ? [{ type: "toolCall", id: marker, name: scripted ? "codemode" : "write",
-          arguments: scripted ? { code: `text(await tools.write(${JSON.stringify(input)}));
-text(await Promise.allSettled([tools.read({path: ${JSON.stringify(input.path)}}), tools.read({path: ${JSON.stringify(fixture)}})]));` } : input }] : [{ type: "text", text: "done" }],
+        content,
         stopReason: first ? "toolUse" : "stop", timestamp: Date.now(),
         usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0,
           cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },

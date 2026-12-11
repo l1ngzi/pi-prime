@@ -734,10 +734,17 @@ test("tighten once, keep complete handoffs and combine usage including failed re
 		const f = setup({ reply: (call, i) => {
 			if (i === 1) return assistant(draft(first, [condition]), { usage: billed });
 			const budget = Number(call.system.match(/within (\d+) characters/)![1]);
-			expected = rewrite === "shorter" ? "A complete rewrite." : rewrite === "minor overrun" ? "x".repeat(budget + 40) : first;
-			return rewrite === "failed"
-				? assistant("", { stopReason: "error", errorMessage: "503 temporarily unavailable", usage: billed })
-				: assistant(rewrite === "longer" ? first + " even longer" : expected, { usage: billed });
+			expected = first;
+			if (rewrite === "shorter") {
+				expected = "A complete rewrite.";
+			} else if (rewrite === "minor overrun") {
+				expected = "x".repeat(budget + 40);
+			}
+			if (rewrite === "failed") {
+				return assistant("", { stopReason: "error", errorMessage: "503 temporarily unavailable", usage: billed });
+			}
+			const summary = rewrite === "longer" ? first + " even longer" : expected;
+			return assistant(summary, { usage: billed });
 		} });
 		const c = await f.success();
 		assert.equal(f.calls.length, 2);

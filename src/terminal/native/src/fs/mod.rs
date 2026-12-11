@@ -482,9 +482,10 @@ mod tests {
                 .lines()
                 .filter_map(|line| {
                     let msg: Value = serde_json::from_str(line).ok()?;
-                    (msg["target"]["name"] == "pi-prime-terminal")
-                        .then(|| msg["executable"].as_str().map(PathBuf::from))
-                        .flatten()
+                    if msg["target"]["name"] != "pi-prime-terminal" {
+                        return None;
+                    }
+                    msg["executable"].as_str().map(PathBuf::from)
                 })
                 .next()
                 .expect("Cargo did not return the helper executable")
