@@ -102,10 +102,11 @@ impl Rules {
     pub(super) fn add(&mut self, dir: &Path, file: &Path) {
         let mut builder = GitignoreBuilder::new(dir);
         #[cfg(windows)]
-        let exact = file
-            .is_absolute()
-            .then(|| platform::exact_path(file))
-            .flatten();
+        let exact = if file.is_absolute() {
+            platform::exact_path(file)
+        } else {
+            None
+        };
         #[cfg(windows)]
         builder.add(exact.as_deref().unwrap_or(file)); // Valid patterns still apply if another line is invalid.
         #[cfg(not(windows))]

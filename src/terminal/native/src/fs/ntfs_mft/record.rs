@@ -181,7 +181,9 @@ pub(super) fn mapping_pairs(mut data: &[u8]) -> Result<Vec<Mapping>> {
         let location = if d == 0 {
             None
         } else {
-            let mut delta = [if tail[n + d - 1] & 128 != 0 { 255 } else { 0 }; 8];
+            let negative_delta = tail[n + d - 1] & 0x80 != 0;
+            let sign_fill = if negative_delta { u8::MAX } else { 0 };
+            let mut delta = [sign_fill; 8];
             delta[..d].copy_from_slice(&tail[n..n + d]);
             lcn = lcn
                 .checked_add(i64::from_le_bytes(delta))

@@ -102,9 +102,11 @@ impl Query {
             || !excluded.is_empty()
             || path_regex.is_some()
             || predicate.as_ref().is_some_and(Expr::needs_path);
-        let spill = (opts.mode == "entries")
-            .then(|| opts.spill.as_ref().map(|s| SpillFormatter::new(root, s)))
-            .flatten();
+        let spill = if opts.mode == "entries" {
+            opts.spill.as_ref().map(|s| SpillFormatter::new(root, s))
+        } else {
+            None
+        };
         let early_stop_target = early_stop_limit_for(opts, "none");
         let traversal_early_stop_target = early_stop_limit_for(opts, "traversal");
         let unordered_fast_early_stop = early_stop_target.is_some();
@@ -969,10 +971,9 @@ impl Query {
         let end = ranked
             .len()
             .min(o.skip.saturating_add(o.limit.unwrap_or(usize::MAX)));
-        let start = o
-            .skip
-            .min(end)
-            .max(end.saturating_sub(o.tail.unwrap_or(usize::MAX)));
+        let after_skip = o.skip.min(end);
+        let tail_start = end.saturating_sub(o.tail.unwrap_or(usize::MAX));
+        let start = after_skip.max(tail_start);
         if let (Some(spill_opts), Some(formatter)) = (o.spill.as_ref(), self.spill.as_ref()) {
             let mut sink = SpillSink::new(spill_opts);
             let mut line = Vec::with_capacity(256);

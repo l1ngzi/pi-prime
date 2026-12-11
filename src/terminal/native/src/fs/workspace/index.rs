@@ -125,9 +125,13 @@ impl WorkspaceIndex {
             // Register the new watcher before replacing the old subscription.
             let id_before = platform::entry_info(&ws.root).ok().and_then(|e| e.file_id);
             let attached = ws.attach().is_ok();
-            let id_after = attached
-                .then(|| platform::entry_info(&ws.root).ok().and_then(|e| e.file_id))
-                .flatten();
+            let id_after = if attached {
+                platform::entry_info(&ws.root)
+                    .ok()
+                    .and_then(|info| info.file_id)
+            } else {
+                None
+            };
             let verified_root_id = if id_before.is_some() && id_before == id_after {
                 id_after
             } else {

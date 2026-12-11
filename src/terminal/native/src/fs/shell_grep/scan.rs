@@ -34,28 +34,38 @@ fn detect_encoding_and_binary(
         raw.truncate(len);
         return Ok(Some((TextEncoding::Raw, None, 0)));
     }
-    if o.decode_bom
-        && ((raw.starts_with(b"\xff\xfe") && !(raw.len() >= 4 && raw[2] == 0 && raw[3] == 0))
-            || raw.starts_with(b"\xfe\xff"))
-        && (raw.len() == 2 || (raw.len() >= 4 && (!eof || raw.len().is_multiple_of(2))))
-    {
-        let be = raw[0] == 0xfe;
-        let mut probe_high = None;
-        decoded.clear();
-        if let Some(consumed) = decode_utf16_lossy(&raw[2..], be, &mut probe_high, decoded, eof) {
-            let encoding = if be {
-                TextEncoding::Utf16Be
-            } else {
-                TextEncoding::Utf16Le
-            };
-            let leftover = raw.len() - (2 + consumed);
-            if leftover > 0 {
-                raw.copy_within(2 + consumed.., 0);
+    let utf16_be = if !o.decode_bom {
+        None
+    } else if raw.starts_with(b"\xff\xfe") {
+        let has_utf32le_bom = raw.len() >= 4 && raw[2] == 0 && raw[3] == 0;
+        if has_utf32le_bom { None } else { Some(false) }
+    } else if raw.starts_with(b"\xfe\xff") {
+        Some(true)
+    } else {
+        None
+    };
+    if let Some(be) = utf16_be {
+        let len = raw.len();
+        let can_decode = len == 2 || (len >= 4 && (!eof || len.is_multiple_of(2)));
+        if can_decode {
+            let mut probe_high = None;
+            decoded.clear();
+            if let Some(consumed) = decode_utf16_lossy(&raw[2..], be, &mut probe_high, decoded, eof)
+            {
+                let encoding = if be {
+                    TextEncoding::Utf16Be
+                } else {
+                    TextEncoding::Utf16Le
+                };
+                let leftover = len - (2 + consumed);
+                if leftover > 0 {
+                    raw.copy_within(2 + consumed.., 0);
+                }
+                raw.truncate(leftover);
+                return Ok(Some((encoding, probe_high, leftover)));
             }
-            raw.truncate(leftover);
-            return Ok(Some((encoding, probe_high, leftover)));
+            decoded.clear();
         }
-        decoded.clear();
     }
     if is_binary_prefix(raw, o)? {
         return Ok(None);
@@ -281,11 +291,15 @@ pub(super) fn scan(
             }
         }
 
-        if o.mode == "count"
-            || o.mode == "files_with_matches" && state.out.count > 0
-            || o.mode == "files_without_match" && state.out.count == 0
-        {
-            state.out.push(label, 0, b"", state.out.count > 0, o)?;
+        let has_matches = state.out.count > 0;
+        let emit_summary = match o.mode.as_str() {
+            "count" => true,
+            "files_with_matches" => has_matches,
+            "files_without_match" => !has_matches,
+            _ => false,
+        };
+        if emit_summary {
+            state.out.push(label, 0, b"", has_matches, o)?;
         }
         Ok(state.out)
     })
