@@ -85,7 +85,7 @@ type MftAutoInstallState = {
   coalescedInstall?: Promise<ServiceStatus>;
 };
 
-export interface MftServiceControllerDeps {
+interface MftServiceControllerDeps {
   windows?: boolean;
   env?: NodeJS.ProcessEnv;
   isInteractiveTui?: (ctx: ServiceNoticeContext) => boolean;

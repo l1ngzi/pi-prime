@@ -5,8 +5,8 @@ import {
 import { isRecord } from "../utils.ts";
 import { canonicalJson, geminiMajorVersion, stepText, type ChatModel, type Snapshot } from "./types.ts";
 
-export type OpenThinkingBlock = { index: number; closed?: boolean; kind: "thinking"; block: ThinkingContent };
-export type OpenTextBlock = { index: number; closed?: boolean; kind: "text"; block: TextContent };
+type OpenThinkingBlock = { index: number; closed?: boolean; kind: "thinking"; block: ThinkingContent };
+type OpenTextBlock = { index: number; closed?: boolean; kind: "text"; block: TextContent };
 export type OpenToolBlock = {
 	index: number;
 	closed?: boolean;

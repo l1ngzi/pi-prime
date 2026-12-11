@@ -10,7 +10,7 @@ import {
 	type NestedCall, type Receipt,
 } from "./receipt.ts";
 
-export type SlotAdmissionOutcome = "admitted" | "busy" | "timeout" | "aborted" | "reset";
+type SlotAdmissionOutcome = "admitted" | "busy" | "timeout" | "aborted" | "reset";
 
 export function maxCodemodeWorkers(): number {
 	const value = Number(process.env.PI_CODEMODE_MAX_WORKERS);
