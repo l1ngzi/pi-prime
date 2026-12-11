@@ -380,12 +380,6 @@ struct Request {
 enum Operation {
     Ping,
     Stats,
-    #[serde(alias = "shell_du", alias = "shell_du_attrs")]
-    Du {
-        path: PathBuf,
-        #[serde(flatten)]
-        options: DuOptions,
-    },
     #[serde(rename = "shell_du_v2")]
     DuV2 {
         path: PathBuf,
@@ -398,18 +392,6 @@ enum Operation {
         #[serde(flatten)]
         options: DuOptions,
     },
-    #[serde(rename = "query_tree")]
-    QueryTreeLegacy {
-        path: PathBuf,
-        #[serde(flatten)]
-        options: TreeQueryOptions,
-    },
-    #[serde(rename = "query_tree_attrs")]
-    QueryTree {
-        path: PathBuf,
-        #[serde(flatten)]
-        options: TreeQueryOptions,
-    },
     #[serde(rename = "query_tree_v2")]
     QueryTreeV2 {
         path: PathBuf,
@@ -421,12 +403,6 @@ enum Operation {
         trigger_warm: bool,
         #[serde(flatten)]
         options: TreeQueryOptions,
-    },
-    LsDir {
-        path: PathBuf,
-    },
-    WalkDir {
-        path: PathBuf,
     },
     #[serde(rename = "walk_dir_v2")]
     WalkDirV2 {
@@ -859,23 +835,6 @@ fn handle(
                 });
                 answer(&mut writer, id, result)?;
             }
-            Operation::Du { path, options } => {
-                // Legacy v1 clients expect strict per-directory ACL checks and synchronous loads.
-                let result = client
-                    .caller_auth()
-                    .and_then(|auth| {
-                        manager.query(&path, cancel, |g| {
-                            g.du(&path, &options, &auth, true, cancel)
-                        })
-                    })
-                    .map(|r| {
-                        r.map(|mut du| {
-                            du.backend = "mft_service".into();
-                            du
-                        })
-                    });
-                answer(&mut writer, id, result)?;
-            }
             Operation::DuV2 {
                 path,
                 strict_acl,
@@ -902,66 +861,6 @@ fn handle(
                         })
                     });
                 answer(&mut writer, id, result)?;
-            }
-            Operation::QueryTreeLegacy { path, mut options } => {
-                // Pre-0.1.8 clients expect `skip_win_hidden` to hide both HIDDEN and SYSTEM.
-                if options.skip_win_hidden {
-                    options.skip_win_system = true;
-                }
-                if options.spill.is_some() {
-                    answer(
-                        &mut writer,
-                        id,
-                        Err::<Option<TreeQueryResult>, _>(anyhow::anyhow!(
-                            "Spill output is not permitted on the read-only service"
-                        )),
-                    )?;
-                    client.busy.store(false, Ordering::Relaxed);
-                    continue;
-                }
-                let result = client.caller_auth().and_then(|auth| {
-                    manager.query(&path, cancel, |g| {
-                        g.query_tree(&path, &options, &auth, true, cancel)
-                    })
-                });
-                answer(
-                    &mut writer,
-                    id,
-                    result.map(|r| {
-                        r.map(|mut r| {
-                            r.backend = "mft_service".into();
-                            r
-                        })
-                    }),
-                )?;
-            }
-            Operation::QueryTree { path, options } => {
-                if options.spill.is_some() {
-                    answer(
-                        &mut writer,
-                        id,
-                        Err::<Option<TreeQueryResult>, _>(anyhow::anyhow!(
-                            "Spill output is not permitted on the read-only service"
-                        )),
-                    )?;
-                    client.busy.store(false, Ordering::Relaxed);
-                    continue;
-                }
-                let result = client.caller_auth().and_then(|auth| {
-                    manager.query(&path, cancel, |g| {
-                        g.query_tree(&path, &options, &auth, true, cancel)
-                    })
-                });
-                answer(
-                    &mut writer,
-                    id,
-                    result.map(|r| {
-                        r.map(|mut r| {
-                            r.backend = "mft_service".into();
-                            r
-                        })
-                    }),
-                )?;
             }
             Operation::QueryTreeV2 {
                 path,
@@ -1002,20 +901,6 @@ fn handle(
                     }),
                 )?;
             }
-            Operation::LsDir { path } => answer(
-                &mut writer,
-                id,
-                client
-                    .caller_auth()
-                    .and_then(|auth| manager.query(&path, cancel, |g| g.ls_dir(&path, &auth))),
-            )?,
-            Operation::WalkDir { path } => answer(
-                &mut writer,
-                id,
-                client.caller_auth().and_then(|auth| {
-                    manager.query(&path, cancel, |g| g.walk_tree(&path, &auth, true, cancel))
-                }),
-            )?,
             Operation::WalkDirV2 {
                 path,
                 strict_acl,
@@ -1328,7 +1213,6 @@ enum RemoteOutcome<T> {
     Miss,
     /// Service was unreachable or failed during transport.
     Unavailable,
-    LegacyUnsupported,
     AuthDenied,
     AccessDenied,
 }
@@ -1365,9 +1249,6 @@ fn remote_outcome<T: DeserializeOwned>(
                         return Ok(match qe.code.as_deref() {
                             Some("auth_denied") => RemoteOutcome::AuthDenied,
                             Some("access_denied") => RemoteOutcome::AccessDenied,
-                            _ if qe.message == "Invalid metadata request" => {
-                                RemoteOutcome::LegacyUnsupported
-                            }
                             _ => RemoteOutcome::Unavailable,
                         });
                     }
@@ -1432,19 +1313,7 @@ pub(super) fn query_tree(
         RemoteOutcome::AccessDenied => return Err(access_denied().into()),
         // Service already processed warm_only miss (including any background warm-up) or auth denial.
         RemoteOutcome::AuthDenied | RemoteOutcome::Miss => return Ok(None),
-        RemoteOutcome::LegacyUnsupported if !warm_only => {
-            // Backward compatibility with an older v0.1.10 service on HDDs.
-            let mut legacy = serde_json::to_value(opts)?;
-            legacy["op"] = json!("query_tree_attrs");
-            legacy["path"] = json!(path_str);
-            match remote_outcome(legacy, true, cancel)? {
-                RemoteOutcome::Value(result) => return Ok(Some(result)),
-                RemoteOutcome::AccessDenied => return Err(access_denied().into()),
-                RemoteOutcome::AuthDenied | RemoteOutcome::Miss => return Ok(None),
-                _ => {}
-            }
-        }
-        RemoteOutcome::LegacyUnsupported | RemoteOutcome::Unavailable => {}
+        RemoteOutcome::Unavailable => {}
     }
     if elevated() {
         let auth = CallerAuth::CurrentProcess;
@@ -1487,23 +1356,7 @@ pub(super) fn du(
         RemoteOutcome::AuthDenied | RemoteOutcome::AccessDenied | RemoteOutcome::Miss => {
             return Ok(None);
         }
-        RemoteOutcome::LegacyUnsupported if !warm_only => {
-            let mut legacy = serde_json::to_value(opts)?;
-            legacy["op"] = json!(if opts.skip_hidden || opts.skip_root_hidden == Some(true) {
-                "shell_du_attrs"
-            } else {
-                "shell_du"
-            });
-            legacy["path"] = json!(path_str);
-            match remote_outcome(legacy, true, cancel)? {
-                RemoteOutcome::Value(result) => return Ok(Some(result)),
-                RemoteOutcome::AuthDenied | RemoteOutcome::AccessDenied | RemoteOutcome::Miss => {
-                    return Ok(None);
-                }
-                _ => {}
-            }
-        }
-        RemoteOutcome::LegacyUnsupported | RemoteOutcome::Unavailable => {}
+        RemoteOutcome::Unavailable => {}
     }
     if elevated() {
         let auth = CallerAuth::CurrentProcess;
@@ -1552,14 +1405,7 @@ pub(super) fn walk(
         RemoteOutcome::AuthDenied | RemoteOutcome::AccessDenied | RemoteOutcome::Miss => {
             return Ok(None);
         }
-        RemoteOutcome::LegacyUnsupported if !warm_only => {
-            if let RemoteOutcome::Value(entries) =
-                remote_outcome(json!({"op":"walk_dir","path":path_str}), true, cancel)?
-            {
-                return Ok(Some((entries, "mft_service")));
-            }
-        }
-        RemoteOutcome::LegacyUnsupported | RemoteOutcome::Unavailable => {}
+        RemoteOutcome::Unavailable => {}
     }
     if elevated() {
         let auth = CallerAuth::CurrentProcess;
@@ -2050,7 +1896,7 @@ pub(super) fn status() -> Value {
     };
     let strict_acl = live_strict_acl.or(configured_strict_acl);
     json!({"supported":true,"installed":installed,"running":running.is_some(),"reachable":version.is_some(),
-        "service_state":service_state,"pipe_error":pipe_error,"supports_ensure":true,"managed":managed,
+        "service_state":service_state,"pipe_error":pipe_error,"managed":managed,
         "strict_acl":strict_acl,"configured_strict_acl":configured_strict_acl,"live_strict_acl":live_strict_acl,
         "version":version,"binary_version":VERSION,"elevated":elevated(),"pipe":PIPE_NAME})
 }
@@ -3007,7 +2853,7 @@ pub(crate) fn run(mode: &str, args: &[OsString]) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::super::{ntfs_mft::tests::fixture_manager, platform::DirEntryInfo};
+    use super::super::ntfs_mft::tests::fixture_manager;
     use super::*;
     use std::sync::Barrier;
     #[test]
@@ -3043,63 +2889,51 @@ mod tests {
                 cancel: None,
             };
             assert_eq!(client.ping(end).unwrap(), VERSION);
-            for op in ["du", "shell_du_v2"] {
-                let du = client
-                    .request::<Du>(
-                        json!({"op":op,"path":r"Q:\Lab","max_depth":0,"strict_acl":false,"warm_only":true}),
-                        budget,
-                    )
-                    .unwrap()
-                    .result
-                    .unwrap();
-                assert_eq!(du.backend, "mft_service");
-                assert_eq!(du.totals.file_count, 5);
-                assert!(du.entries.is_empty());
-            }
-            for op in ["query_tree", "query_tree_v2"] {
-                for mode in ["entries", "count", "measure", "group_ext"] {
-                    let result = client
-                        .request::<TreeQueryResult>(
-                            json!({"op":op,"path":r"Q:\Lab","mode":mode,"strict_acl":false,"warm_only":true,
-                        "sort_by":"size","descending":true,"limit":1}),
-                            budget,
-                        )
-                        .unwrap()
-                        .result
-                        .unwrap();
-                    assert_eq!(result.backend, "mft_service");
-                    assert!(result.total_matched > 1);
-                    assert_eq!(result.entries.len(), usize::from(mode == "entries"));
-                }
-            }
-            let ls = client
-                .request::<Vec<DirEntryInfo>>(json!({"op":"ls_dir","path":r"Q:\Lab"}), budget)
+            let du = client
+                .request::<Du>(
+                    json!({"op":"shell_du_v2","path":r"Q:\Lab","max_depth":0,"strict_acl":false,"warm_only":true}),
+                    budget,
+                )
                 .unwrap()
                 .result
                 .unwrap();
-            assert!(
-                ls.iter()
-                    .any(|e| e.name == "large" && e.allocated_size == 1024)
-            );
-            for op in ["walk_dir", "walk_dir_v2"] {
-                let walk = client
-                    .request::<Vec<MftTreeEntry>>(
-                        json!({"op":op,"path":r"Q:\Lab","strict_acl":false}),
+            assert_eq!(du.backend, "mft_service");
+            assert_eq!(du.totals.file_count, 5);
+            assert!(du.entries.is_empty());
+            for mode in ["entries", "count", "measure", "group_ext"] {
+                let result = client
+                    .request::<TreeQueryResult>(
+                        json!({"op":"query_tree_v2","path":r"Q:\Lab","mode":mode,"strict_acl":false,"warm_only":true,
+                    "sort_by":"size","descending":true,"limit":1}),
                         budget,
                     )
                     .unwrap()
                     .result
                     .unwrap();
-                assert_eq!(walk.len(), 8);
-                assert!(
-                    walk.iter()
-                        .any(|row| row.parent != 0 && row.info.name == "alias")
-                );
+                assert_eq!(result.backend, "mft_service");
+                assert!(result.total_matched > 1);
+                assert_eq!(result.entries.len(), usize::from(mode == "entries"));
             }
+            let walk = client
+                .request::<Vec<MftTreeEntry>>(
+                    json!({"op":"walk_dir_v2","path":r"Q:\Lab","strict_acl":false}),
+                    budget,
+                )
+                .unwrap()
+                .result
+                .unwrap();
+            assert_eq!(walk.len(), 8);
+            assert!(
+                walk.iter()
+                    .any(|row| row.parent != 0 && row.info.name == "alias")
+            );
             for p in [r"\\server\share", r"Q:\Lab\junction"] {
                 assert!(
                     client
-                        .request::<Vec<MftTreeEntry>>(json!({"op":"walk_dir","path":p}), budget)
+                        .request::<Vec<MftTreeEntry>>(
+                            json!({"op":"walk_dir_v2","path":p,"strict_acl":false}),
+                            budget
+                        )
                         .unwrap()
                         .result
                         .is_none()

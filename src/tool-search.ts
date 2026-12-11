@@ -37,11 +37,9 @@ export default function toolSearch(pi: ExtensionAPI): void {
 					if (!loadout.callable.some(tool => isDiscoverable({ exposure: loadout.getExposure(tool.name) }) && isDeclarableInputSchema(tool.parameters))) {
 						return { hiddenDeclarations: [tool.name] };
 					}
-					const codemodeTool = loadout.declared.find(tool => tool.name === "codemode");
-					return { descriptions: { [tool.name]: description + (codemodeTool
-						? /\bapi\s*\(/.test(codemodeTool.description)
-							? " For calls inside codemode, use api(...), searchTools(query), or describeTool(name)."
-							: " For calls inside codemode, use searchTools(query) and describeTool(name)."
+					const hasCodemode = loadout.declared.some(tool => tool.name === "codemode");
+					return { descriptions: { [tool.name]: description + (hasCodemode
+						? " For calls inside codemode, use api(...), searchTools(query), or describeTool(name)."
 						: "") } };
 				},
 				async execute(...args) {
@@ -71,8 +69,6 @@ export default function toolSearch(pi: ExtensionAPI): void {
 					const visible = selected.filter(name => available.has(name) || route(name) === "scripted");
 					const loaded: string[] = [];
 					const lines: string[] = [];
-					const codemodeInfo = registered.get("codemode");
-					const scriptLookup = codemodeInfo && /\bapi\s*\(/.test(codemodeInfo.description) ? "api(name) / describeTool(name)" : "describeTool(name)";
 					for (let i = 0; i < visible.length;) {
 						const name = visible[i++], entry = route(name);
 						if (entry === "load") {
@@ -82,7 +78,7 @@ export default function toolSearch(pi: ExtensionAPI): void {
 							const group = [name];
 							while (i < visible.length && route(visible[i]) === entry) group.push(visible[i++]);
 							lines.push(entry === "direct" ? `Already available for direct calls: ${group.join(", ")}.`
-								: `Available inside codemode: ${group.join(", ")}. Call tools.<name>(args) directly, or use ${scriptLookup} if unlisted.`);
+								: `Available inside codemode: ${group.join(", ")}. Call tools.<name>(args) directly, or use api(name) / describeTool(name) if unlisted.`);
 						}
 					}
 					const unavailable = explicit ? names.filter(name => registered.has(name) && !route(name)) : [];

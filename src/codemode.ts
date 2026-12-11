@@ -359,13 +359,8 @@ function alignTruncation(text: string): string {
 	});
 }
 
-function scriptDescription(description: string, supportsApi = /\bapi\s*\(/.test(description)): string {
-	const docsPath = /(?:Read |When a script does not work as described: )(.+codemode\.md)(?: first)?\./.exec(description)?.[1];
-	const nestedAt = description.indexOf("\n\nNested tools:");
-	const nested = nestedAt < 0 ? "" : description.slice(nestedAt);
-	const discoveryLine = supportsApi
-		? "- `await api(...)` inspects callable APIs (a namespace, tool names, or `{ query, namespace? }` to search); `ALL_TOOLS`, `await searchTools(query, { limit?, namespace? })`, `await describeTool(name)`, and `await describeNamespace(name)` also discover callable tools. Call them with `tools`. `describeTool(name)` throws if the tool is unavailable."
-		: "- `ALL_TOOLS`, `await searchTools(query, { limit?, namespace? })`, `await describeTool(name)`, and `await describeNamespace(name)` discover callable tools. Call them with `tools`. `describeTool(name)` throws if the tool is unavailable.";
+function scriptDescription(description: string): string {
+	const docsPath = /When a script does not work as described: (.+codemode\.md)\./.exec(description)?.[1];
 	const lines = [
 		"Run JavaScript in QuickJS with top-level await and return. Use tools for files, shell and network access. For Node APIs such as Buffer and process, run Node in the terminal.",
 		"- `await tools.<name>(args)` returns text or the declared structured result. Calls without structured error results throw on failure. Check returned status before dependent work; for a shell command, exit_code=0 means success and session_id allows another wait.",
@@ -375,10 +370,10 @@ function scriptDescription(description: string, supportsApi = /\bapi\s*\(/.test(
 		"Globals:",
 		"- `text(value)`, `image(imageBlockOrDataUrlOrBase64)`, `console.log(...)`, and `return` show results. Pass Errors and Promise.allSettled results directly to preserve error fields. Use `exit()` to end the script.",
 		"- `store(key, value)` and `load(key)` share JSON on this branch. Store changes are saved only when the script succeeds.",
-		discoveryLine,
+		"- `await api(...)` inspects callable APIs (a namespace, tool names, or `{ query, namespace? }` to search); `ALL_TOOLS`, `await searchTools(query, { limit?, namespace? })`, `await describeTool(name)`, and `await describeNamespace(name)` also discover callable tools. Call them with `tools`. `describeTool(name)` throws if the tool is unavailable.",
 		`- \`models\`: classifiers and image generation.${docsPath ? ` Models API reference: ${docsPath}.` : ""}`,
 	];
-	return lines.join("\n") + nested;
+	return lines.join("\n");
 }
 
 const MAX_TIMEOUT_MS = 2_147_483_647;
@@ -886,9 +881,6 @@ export default function codemode(pi: ExtensionAPI): void {
 	});
 	const mode = configureToolMode(pi);
 
-	const safeGetSettings = (): ReturnType<ExtensionAPI["getSettings"]> =>
-		typeof pi.getSettings === "function" ? pi.getSettings() : ({} as ReturnType<ExtensionAPI["getSettings"]>);
-
 	const renderHiddenDirectSection = (loadout: ToolLoadout, hidden: readonly string[]): string | undefined => {
 		if (!hidden.length) return undefined;
 		const hiddenSet = new Set(hidden);
@@ -938,9 +930,8 @@ export default function codemode(pi: ExtensionAPI): void {
 			get mode() { return mode.mode; },
 		})({
 			...pi,
-			// Prevent per-execution listener accumulation on Pi 1.9.0+ (which hooks before_agent_start).
+			// Prevent per-execution listener accumulation (Pi's codemode hooks before_agent_start).
 			on: (() => () => {}) as ExtensionAPI["on"],
-			getSettings: safeGetSettings,
 			appendEntry(customType: string, data?: unknown) {
 				if (!job.cancelRequested && job.epoch === sessionEpoch) job.pendingStoreEntries.push({ customType, data });
 			},
@@ -1135,7 +1126,6 @@ export default function codemode(pi: ExtensionAPI): void {
 		get mode() { return mode.mode; },
 	})({
 		...pi,
-		getSettings: safeGetSettings,
 		on: ((event: string, handler: (...args: unknown[]) => unknown) => {
 			if (event === "before_agent_start") {
 				return (pi.on as (event: string, handler: (...args: unknown[]) => unknown) => unknown)(event, (...args: unknown[]) => {
@@ -1160,23 +1150,21 @@ export default function codemode(pi: ExtensionAPI): void {
 		}) as ExtensionAPI["on"],
 		registerTool(definition) {
 			const tool = definition as ToolDefinition;
-			const supportsApi = /\bapi\s*\(/.test(tool.description);
 			pi.registerTool({
 				...tool,
 				...defaultToolOptions(),
-				description: scriptDescription(tool.description, supportsApi),
+				description: scriptDescription(tool.description),
 				prepareLoadout(loadout) {
 					const prepared = tool.prepareLoadout?.(loadout);
 					const description = prepared?.descriptions?.[tool.name] ?? tool.description;
-					const docs = scriptDescription(description, supportsApi);
-					const hasInlineNested = description.includes("\n\nNested tools:");
+					const docs = scriptDescription(description);
 					const hidden = prepared?.hiddenDeclarations ?? [];
-					// On Pi 1.9.0+, before_agent_start writes direct tool declarations into sections.codemode when
+					// before_agent_start writes direct tool declarations into sections.codemode when
 					// mode is "only". If a mid-run model switch flips "on" -> "only", prepareLoadout runs before
 					// before_agent_start, or hidden direct tools/schemas change mid-run, attach only the missing
 					// or updated declarations here so the model never loses hidden tool docs without duplicating them.
 					const declaredByName = new Map(loadout.declared.map(item => [item.name, item]));
-					const missingHidden = mode.mode === "only" && !hasInlineNested
+					const missingHidden = mode.mode === "only"
 						? hidden.filter(name => {
 							const item = declaredByName.get(name);
 							if (!item) return false;
@@ -1188,19 +1176,17 @@ export default function codemode(pi: ExtensionAPI): void {
 					const missingSet = new Set(missingHidden);
 					const hasWrittenHidden = hidden.some(name => !missingSet.has(name) && sectionWrittenTools.has(name));
 					const callableNames = new Set(loadout.callable.map(item => item.name));
-					const removedWritten = mode.mode === "only" && !hasInlineNested
+					const removedWritten = mode.mode === "only"
 						? [...sectionWrittenTools.keys()].filter(name => !callableNames.has(name))
 						: [];
 					const removedNote = removedWritten.length > 0 ? ` No longer callable this turn: ${removedWritten.join(", ")}.` : "";
-					const discoverHint = supportsApi
-						? "Discover other callable APIs with `api(...)` or `searchTools(query)`."
-						: "Find more callable tools with searchTools(query).";
+					const discoverHint = "Discover other callable APIs with `api(...)` or `searchTools(query)`.";
 					// A mid-run model switch rebuilds descriptions but reuses the system prompt rules,
 					// so routing that depends on the tool surface lives here and the rule below fits both.
 					const routing = mode.mode === "only"
 						? (fallbackSection && hasWrittenHidden
 							? `Use codemode for routine calls to the tools in the \`codemode\` section and listed below, batching independent calls in one script. ${discoverHint}`
-							: (fallbackSection || hasInlineNested)
+							: fallbackSection
 								? `Use codemode for routine calls to the tools listed below, batching independent calls in one script. ${discoverHint}`
 								: `Use codemode for routine calls to the tools in the \`codemode\` section, batching independent calls in one script. ${discoverHint}`) + removedNote
 						: "Call other tools directly for straightforward calls and independent parallel work. Use codemode for dependent chains, filtering, and aggregation.";

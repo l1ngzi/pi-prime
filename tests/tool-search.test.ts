@@ -346,16 +346,7 @@ test("non-declarable MCP tool schemas (including $defs/definitions/patternProper
 	} as never);
 	assert.deepEqual(hiddenRes?.hiddenDeclarations, ["tool_search"]);
 
-	// prepareLoadout only advertises api(...) when codemode itself advertises api(...).
-	const legacyLoadout = registered.prepareLoadout!({
-		declared: [registered, { name: "codemode", description: "Run JS using searchTools(query) and describeTool(name).", parameters: {} }],
-		callable: [normal],
-		registered: [registered, normal],
-		getExposure: () => "deferred",
-		getNamespace: () => undefined,
-		getPromptGuidelines: () => [],
-	} as never);
-	assert.doesNotMatch(legacyLoadout?.descriptions?.tool_search ?? "", /\bapi\(\.\.\.\)/);
+	// prepareLoadout advertises api(...) whenever codemode is declared.
 	const modernLoadout = registered.prepareLoadout!({
 		declared: [registered, { name: "codemode", description: "Run JS using await api(...) or searchTools(query).", parameters: {} }],
 		callable: [normal],

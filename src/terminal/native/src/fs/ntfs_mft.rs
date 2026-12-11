@@ -632,6 +632,7 @@ impl VolumeIndex {
             .collect::<Option<Vec<_>>>()?;
         self.resolve_path(&parts)
     }
+    #[cfg(test)]
     pub fn ls_dir(&self, path: &Path, auth: &CallerAuth) -> Result<Option<Vec<DirEntryInfo>>> {
         let Some(id) = self.path_id(path) else {
             return Ok(None);
@@ -2660,14 +2661,6 @@ impl NtfsVolumeManager {
             nodes += g.count;
         }
         serde_json::json!({"backend":"mft","loaded_volumes":volumes,"total_mft_nodes":nodes,"usn_sync_count":self.syncs.load(Ordering::Relaxed)})
-    }
-    pub fn query<T>(
-        &self,
-        path: &Path,
-        cancel: &AtomicBool,
-        query: impl FnOnce(&VolumeIndex) -> Result<Option<T>>,
-    ) -> Result<Option<T>> {
-        self.query_with(path, QueryPolicy::default(), cancel, None, query)
     }
     pub fn query_with<T>(
         &self,
