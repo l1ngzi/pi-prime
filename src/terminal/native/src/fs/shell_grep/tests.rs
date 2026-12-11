@@ -284,16 +284,28 @@ fn fused_walk_reuses_warm_subrepo_index_under_non_git_parent() {
         std::thread::yield_now();
     }
     // Now search the non-git parent: repo_a hits warm trigram index, plain walks cold!
-    let parent = shell_grep(&manager, &t.0, "unique_marker_xyz", &o, &run).unwrap();
-    assert!(parent.indexed);
-    assert_eq!(
-        parent
-            .rows
-            .iter()
-            .map(|r| r.path.as_str())
-            .collect::<Vec<_>>(),
-        ["plain/other.rs", "repo_a/src/hit.rs"]
-    );
+    // macOS FSEvents can deliver creation events from fixture setup right after initial warm,
+    // briefly putting repo_a into refresh/reconcile; retry until the warm subrepo settles.
+    let end = std::time::Instant::now() + std::time::Duration::from_secs(8);
+    loop {
+        let parent = shell_grep(&manager, &t.0, "unique_marker_xyz", &o, &run).unwrap();
+        assert_eq!(
+            parent
+                .rows
+                .iter()
+                .map(|r| r.path.as_str())
+                .collect::<Vec<_>>(),
+            ["plain/other.rs", "repo_a/src/hit.rs"]
+        );
+        if parent.indexed {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < end,
+            "parent search never reused warm repo_a index"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
 }
 
 #[test]
