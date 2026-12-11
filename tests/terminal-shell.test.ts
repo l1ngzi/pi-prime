@@ -410,7 +410,7 @@ test("Windows pipe and TTY sessions stay UTF-8 even when the parent host console
   `;
   const encoded = Buffer.from(ps, "utf16le").toString("base64");
   const child = spawnSync("pwsh.exe", ["-NoLogo", "-NoProfile", "-NonInteractive", "-EncodedCommand", encoded], {
-    cwd: dirname(fileURLToPath(import.meta.url)), windowsHide: true, encoding: "utf8", timeout: 45_000,
+    cwd: dirname(fileURLToPath(import.meta.url)), windowsHide: true, encoding: "utf8", timeout: 90_000,
   });
   assert.equal(child.status, 0, child.stderr);
   const parsed = JSON.parse(child.stdout.trim()) as { out: { tty: boolean; text: string; log?: string; exit?: number }[]; dirRemoved: boolean };

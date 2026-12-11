@@ -370,6 +370,7 @@ export class TerminalRuntime {
     let lastHeartbeat = performance.now();
     let updatePending = false;
     let logAvailable = false;
+    const pollFailures: string[] = [];
     const nextUpdateDeadline = () => (!update || yieldMs <= 0
       ? Infinity
       : updatePending ? lastOutputUpdate + 100 : Math.max(lastOutputUpdate, lastHeartbeat) + LIVE_HEARTBEAT_MS);
@@ -398,16 +399,25 @@ export class TerminalRuntime {
     };
     const finalize = async ({ exitCode, cancelled, outputClosed = false }: { exitCode?: number; cancelled?: boolean; outputClosed?: boolean } = {}): Promise<TerminalOutput> => {
       let folded: FoldedDisplay | null = null;
-      const intent = !session.tty && !cancelled && output.maxBytes > 0 && logAvailable
+      const intent = !session.tty && !cancelled && output.maxBytes > 0 && logAvailable && !session.logTruncated
         ? classifyCommandIntent(session.cmd)
         : null;
       if (intent) {
         let source: string | null = null;
         if (!output.truncated) {
           source = output.text;
-        } else if (session.deliveredBytes === 0 && !session.logTruncated && outputClosed) {
-          source = await readBoundedLog(session.logPath, MAX_FOLD_LOG_BYTES);
-          if (this.sessions.get(session.id) !== session) return this.completedResult(session.id, started);
+        } else if (session.deliveredBytes === 0 && outputClosed) {
+          // Pin the log before awaiting disk I/O so a concurrent close() cannot unlink it mid-read.
+          const prevKeepLog = session.keepLog;
+          session.keepLog = true;
+          this.retainedLogs.add(session.logPath);
+          const rawLog = await readBoundedLog(session.logPath, MAX_FOLD_LOG_BYTES);
+          if (rawLog !== null) {
+            source = pollFailures.length ? `${rawLog}\n${pollFailures.join("\n")}` : rawLog;
+          } else if (!prevKeepLog && !output.truncated && this.sessions.get(session.id) === session) {
+            session.keepLog = false;
+            this.retainedLogs.delete(session.logPath);
+          }
         }
         if (source) {
           folded = foldTerminalOutput(source, intent, output.maxBytes, output.originalBytes);
@@ -455,7 +465,10 @@ export class TerminalRuntime {
           output.append(Buffer.from(session.decoder.decode(tail.subarray(start), { stream: true })));
         } else output.append(Buffer.from(session.decoder.decode(tail, { stream: true })));
         session.exitCode = poll.exit_code ?? session.exitCode;
-        if (poll.failure) output.append(Buffer.from(`\n${poll.failure}`));
+        if (poll.failure) {
+          pollFailures.push(poll.failure);
+          output.append(Buffer.from(`\n${poll.failure}`));
+        }
         if (signal?.aborted) return await finalize({ cancelled: true });
         if (session.exitCode !== null) {
           session.exitDeadline ??= performance.now() + 50;

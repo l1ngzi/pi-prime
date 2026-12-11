@@ -31,6 +31,8 @@ pub(super) struct Reply<T> {
     version: Option<String>,
     pub(super) protocol_version: Option<u32>,
     #[serde(default)]
+    pub(super) ops_version: Option<u32>,
+    #[serde(default)]
     strict_acl: Option<bool>,
 }
 pub(super) struct MftClient {
@@ -144,7 +146,7 @@ impl MftClient {
             },
         )?;
         ensure!(
-            matches!(r.protocol_version, Some(1 | 2)),
+            r.protocol_version == Some(1),
             "Unsupported metadata protocol"
         );
         let version = r.version.context("Missing service version")?;

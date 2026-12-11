@@ -30,6 +30,7 @@ test("classifyCommandIntent gates strictly on test and polling producers while r
     "Start-Sleep -Seconds 5; gh pr checks 2 --watch --interval 15",
     "gh run watch 12345",
     "kubectl get pods -w",
+    "watch uptime",
     "watch -n 2 kubectl get pods",
     "for ($i = 0; $i -lt 10; $i++) { gh pr checks 2; Start-Sleep -Seconds 5 }",
     "while true; do status; sleep 2; done",
@@ -47,6 +48,9 @@ test("classifyCommandIntent gates strictly on test and polling producers while r
     "node -e 'console.log(\"npm test\")'",
     "cargo test -- --help",
     "cargo test | rg FAILED",
+    "cat old.log || npm test",
+    "npm test && cat previous.tap",
+    "Get-Content archive.log; cargo test",
   ]) {
     assert.equal(classifyCommandIntent(cmd), null, cmd);
   }
@@ -87,6 +91,26 @@ test("foldTerminalOutput collapses repeated polling frames while preserving ever
   assert.match(foldedTick.text, /0m10s/);
   assert.match(foldedTick.text, /8 similar status updates folded/);
   assert.match(foldedTick.text, /0m28s/);
+
+  // R1-006/R2-002: Latency/metric spikes in ms (e.g., p99=950ms) are NEVER normalized away as unchanged polls.
+  const metricFrames = [
+    ...Array.from({ length: 7 }, (_, i) => `Every 2.0s: probe-cluster-health\nservice-api-gateway-west  ok  p99=12ms  0m${10 + i * 2}s`),
+    "Every 2.0s: probe-cluster-health\nservice-api-gateway-west  ok  p99=950ms  0m24s",
+    ...Array.from({ length: 7 }, (_, i) => `Every 2.0s: probe-cluster-health\nservice-api-gateway-west  ok  p99=12ms  0m${26 + i * 2}s`),
+  ].join("\n\n");
+  const foldedMetrics = foldTerminalOutput(metricFrames, "poll", 32_000);
+  assert.ok(foldedMetrics);
+  assert.match(foldedMetrics.text, /p99=950ms/, "transient latency spike must be preserved verbatim");
+
+  // R1-021: Large contiguous blank-line runs never trigger spread argument RangeError.
+  const hugeBlanks = [
+    ...Array.from({ length: 6 }, () => mkFrame("pending", "0", "pending", "0")),
+    "\n".repeat(150_000),
+    mkFrame("pass", "1m05s", "pass", "1m05s"),
+  ].join("\n");
+  const foldedBlanks = foldTerminalOutput(hugeBlanks, "poll", 32_000);
+  assert.ok(foldedBlanks);
+  assert.ok(Buffer.byteLength(foldedBlanks.text, "utf8") <= 32_000);
 });
 
 test("foldTerminalOutput folds large test suites across runners while preserving middle failures, skipped/ignored items, and strict byte budgets", () => {
@@ -229,6 +253,56 @@ test("foldTerminalOutput folds large test suites across runners while preserving
   // 8. Small test runs (<8 tests) are never folded.
   const smallRun = Array.from({ length: 5 }, (_, i) => `✔ small test ${i} (1ms)`).join("\n");
   assert.equal(foldTerminalOutput(smallRun, "test", 32_000), null);
+
+  // 9. R1-003: TAP failure YAML blocks containing embedded `ok N - ...` lines are NEVER miscounted as passes.
+  const tapEmbeddedOk = [
+    "not ok 1 - snapshot diff mismatch",
+    "  ---",
+    "  actual: |",
+    ...Array.from({ length: 12 }, (_, i) => `    ok ${i + 1} - embedded actual line ${i + 1}`),
+    "  expected: |",
+    "    nothing",
+    "  ...",
+    "# tests 1",
+    "# pass 0",
+    "# fail 1",
+  ].join("\n");
+  assert.equal(foldTerminalOutput(tapEmbeddedOk, "test", 32_000), null);
+
+  // 10. R1-004/R2-014: A huge ordinary log line right before a failure line must not starve the failing test line.
+  const preFailGiant = [
+    ...passLines.slice(0, 20),
+    `ordinary noisy log right before failure: ${"z".repeat(1_800)}`,
+    "not ok 17 - missing settings",
+    "  error: 'missing settings.json'",
+    "# tests 21",
+    "# pass 20",
+    "# fail 1",
+  ].join("\n");
+  const foldedPreFail = foldTerminalOutput(preFailGiant, "test", 1_024);
+  assert.ok(foldedPreFail);
+  assert.ok(Buffer.byteLength(foldedPreFail.text, "utf8") <= 1_024);
+  assert.match(foldedPreFail.text, /not ok 17 - missing settings/);
+
+  // 11. R1-010: Rust `thread '...' panicked at` and unindented cause survive tight budget,
+  // and truly truncated diagnostics report `some failure diagnostics truncated` honestly.
+  const rustPanicTight = [
+    ...Array.from({ length: 40 }, () => `noise prefix ${"a".repeat(150)}`),
+    ...Array.from({ length: 25 }, (_, i) => `test fs::pass_${i} ... ok`),
+    "---- fs::panic_case stdout ----",
+    "thread 'fs::panic_case' panicked at src/fs.rs:99:5:",
+    "explicit unindented panic cause sentinel",
+    "test result: FAILED. 25 passed; 1 failed",
+  ].join("\n");
+  const foldedRustPanic = foldTerminalOutput(rustPanicTight, "test", 2_048);
+  assert.ok(foldedRustPanic);
+  assert.match(foldedRustPanic.text, /thread 'fs::panic_case' panicked at src\/fs\.rs:99:5:/);
+  assert.match(foldedRustPanic.text, /explicit unindented panic cause sentinel/);
+  assert.match(foldedRustPanic.summary, /preserved failure diagnostics/);
+
+  const hugeDiagTrunc = foldTerminalOutput(megaFail, "test", 1_024);
+  assert.ok(hugeDiagTrunc);
+  assert.match(hugeDiagTrunc.summary, /some failure diagnostics truncated/);
 });
 
 test("exec_command folds live node --test runs (>32KB) for the model while keeping structuredContent and full log intact", async t => {
@@ -329,8 +403,8 @@ test("multi-batch write_stdin does not replay prior batches when later output tr
   await writeFile(batchFile, [
     'import test from "node:test";',
     'import assert from "node:assert/strict";',
-    'test("BATCH_A_SENTINEL_MARKER_ONLY_IN_FIRST_POLL", () => { assert.ok(true); });',
-    'test("pause before batch B", async () => { await new Promise(r => setTimeout(r, 900)); });',
+    'console.log("BATCH_A_NONFOLDABLE_SENTINEL");',
+    'test("pause before batch B", async () => { await new Promise(r => setTimeout(r, 1500)); });',
     'for (let i = 1; i <= 120; i++) {',
     '  test(`batch B synthetic passing line number ${i} with extra padding text for truncation`, () => { assert.ok(true); });',
     '}',
@@ -338,20 +412,19 @@ test("multi-batch write_stdin does not replay prior batches when later output tr
 
   const first = await run("exec_command", {
     cmd: "node --test --test-reporter=spec two-batch.test.mjs",
-    yield_time_ms: 450,
+    yield_time_ms: 400,
     max_output_tokens: 800,
   });
   const firstStructured = first.structuredContent as { session_id?: number; exit_code?: number };
-  if (firstStructured.session_id !== undefined) {
-    const second = await run("write_stdin", {
-      session_id: firstStructured.session_id,
-      yield_time_ms: 30_000,
-      max_output_tokens: 800,
-    });
-    const secondText = (second.content[0] as { text: string }).text;
-    assert.doesNotMatch(secondText, /BATCH_A_SENTINEL_MARKER_ONLY_IN_FIRST_POLL/, "second batch must not replay batch A from disk");
-    assert.equal((second.structuredContent as { exit_code?: number }).exit_code, 0);
-  }
+  assert.ok(firstStructured.session_id !== undefined, "first poll must yield while batch B is still pending");
+  const second = await run("write_stdin", {
+    session_id: firstStructured.session_id,
+    yield_time_ms: 30_000,
+    max_output_tokens: 800,
+  });
+  const secondText = (second.content[0] as { text: string }).text;
+  assert.doesNotMatch(secondText, /BATCH_A_NONFOLDABLE_SENTINEL/, "second batch must not replay batch A from disk");
+  assert.equal((second.structuredContent as { exit_code?: number }).exit_code, 0);
 });
 
 test("exec_command folds live polling loop status frames while keeping transitions and raw log intact", async t => {

@@ -27,22 +27,20 @@ function readWindowHint(start: number, end: number, totalLines: number): string 
 	return `use read with offset=${offset}, limit=${limit}`;
 }
 
-function countNewlines(text: string, from: number, to: number): number {
-	let count = 0;
-	for (let pos = text.indexOf("\n", from); pos >= 0 && pos < to; pos = text.indexOf("\n", pos + 1)) count++;
-	return count;
-}
-
 function duplicateLineHint(normalized: string, needle: string, firstStart: number): string {
 	const lines: number[] = [];
 	let total = 0;
-	let prevPos = 0;
 	let line = 1;
+	let nextNl = normalized.indexOf("\n", 0);
 	for (let pos = firstStart; pos >= 0; pos = normalized.indexOf(needle, pos + 1)) {
-		line += countNewlines(normalized, prevPos, pos);
-		prevPos = pos;
 		total++;
-		if (lines.length < MAX_DUPLICATE_LINES) lines.push(line);
+		if (lines.length < MAX_DUPLICATE_LINES) {
+			while (nextNl >= 0 && nextNl < pos) {
+				line++;
+				nextNl = normalized.indexOf("\n", nextNl + 1);
+			}
+			lines.push(line);
+		}
 	}
 	const list = lines.join(", ");
 	return total > MAX_DUPLICATE_LINES
@@ -54,10 +52,11 @@ function lineSimilarity(aNorm: string, aToks: readonly string[], bNorm: string, 
 	if (aNorm === bNorm) return 1;
 	if (!aNorm || !bNorm) return 0;
 	if (aToks.length && bToks.length) {
+		const aSet = new Set(aToks);
 		const bSet = new Set(bToks);
 		let overlap = 0;
-		for (const tok of aToks) if (bSet.has(tok)) overlap++;
-		return (2 * overlap) / (aToks.length + bToks.length);
+		for (const tok of aSet) if (bSet.has(tok)) overlap++;
+		return (2 * overlap) / (aSet.size + bSet.size);
 	}
 	const shorter = aNorm.length <= bNorm.length ? aNorm : bNorm;
 	const longer = aNorm.length <= bNorm.length ? bNorm : aNorm;
@@ -68,20 +67,21 @@ function locateClosestMatch(normalized: string, needle: string, anchored = false
 	if (normalized.length > MAX_LOCATE_BYTES) return "";
 	const fileLines = normalized.split("\n");
 	const totalFileLines = normalized.endsWith("\n") ? fileLines.length - 1 : fileLines.length;
-	const needleLines = needle.split("\n");
+	const trimmedNeedle = needle.endsWith("\n") ? needle.slice(0, -1) : needle;
+	const needleLines = trimmedNeedle.split("\n");
 	if (!totalFileLines || totalFileLines > MAX_LOCATE_FILE_LINES || !needleLines.length || needleLines.length > MAX_LOCATE_NEEDLE_LINES) return "";
 
 	const needleNorm = needleLines.map(normWS);
 	const firstNonEmpty = needleNorm.findIndex(line => line.length > 0);
 	if (firstNonEmpty < 0) return "";
-	const fileNorm = fileLines.map(normWS);
+	const fileNorm = fileLines.slice(0, totalFileLines).map(normWS);
 
 	// Tier 1: exact whitespace-normalized line sequence (strictly bounded comparisons).
-	if (needleLines.length <= fileLines.length) {
+	if (needleLines.length <= totalFileLines) {
 		const exactRanges: [number, number][] = [];
 		const anchor = needleNorm[firstNonEmpty]!;
 		let comparisons = 0;
-		for (let r = 0; r <= fileLines.length - needleLines.length && comparisons < MAX_TIER1_COMPARISONS; r++) {
+		for (let r = 0; r <= totalFileLines - needleLines.length && comparisons < MAX_TIER1_COMPARISONS; r++) {
 			comparisons++;
 			if (fileNorm[r + firstNonEmpty] !== anchor) continue;
 			let ok = true;
@@ -96,7 +96,7 @@ function locateClosestMatch(normalized: string, needle: string, anchored = false
 		}
 		if (exactRanges.length === 1) {
 			const [s, e] = exactRanges[0]!;
-			const exactAtRange = fileLines.slice(s - 1, e).join("\n") === needle;
+			const exactAtRange = fileLines.slice(s - 1, e).join("\n") === trimmedNeedle;
 			const reason = anchored && exactAtRange ? "BOM anchors match to line 1" : "whitespace differs";
 			return ` Closest match at ${formatLineRange(s, e)} (${reason}; ${readWindowHint(s, e, totalFileLines)}).`;
 		}

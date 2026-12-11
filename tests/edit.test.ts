@@ -379,4 +379,28 @@ test("edit failure diagnostics pinpoint exact duplicate lines and closest read w
 		/line 25000/,
 	);
 	assert.ok(performance.now() - started < 500, "closest-match locator should stay tightly bounded on 25k-line files");
+
+	// R1-001/R1-005/R2-001: Single-line file with 20,000 duplicate tokens stays O(N) without quadratic newline scans.
+	const oneLineCsv = Array.from({ length: 20_000 }, () => "item=val").join(",");
+	const single = await fixture(t, oneLineCsv);
+	const dupStart = performance.now();
+	await assert.rejects(single.run([{ oldText: "item=val", newText: "item=new" }]), /matches at lines 1, 1, 1, 1, 1, \.\.\.; 20000 total/);
+	assert.ok(performance.now() - dupStart < 250, "duplicateLineHint should be linear on single-line files");
+
+	// R1-008/R1-022: Trailing LF on oldText never reports an end line past EOF.
+	const eofFixture = await fixture(t, "line1\n  finalLine()\n");
+	await assert.rejects(
+		eofFixture.run([{ oldText: "\tfinalLine()\n", newText: "\tnext()\n" }]),
+		/Closest match at line 2 \(whitespace differs; use read with offset=1, limit=2\)\./,
+	);
+
+	// R1-007: Duplicate tokens inside oldText never push similarity above 1 to outrank a real near-match.
+	const simFixture = await fixture(t, [
+		"const foo = 1;",
+		"const targetRecord = mergeValues(alpha, beta, gamma);",
+	].join("\n"));
+	await assert.rejects(
+		simFixture.run([{ oldText: "const targetRecord = mergeValues(alpha, beta, foo, foo, foo, foo);", newText: "x" }]),
+		/Closest match around line 2/,
+	);
 });
