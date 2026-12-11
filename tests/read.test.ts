@@ -15,6 +15,17 @@ let tool!: ToolDefinition;
 const api = { getSettings: () => ({}), registerTool: definition => { tool = definition as ToolDefinition; } } as ExtensionAPI;
 await read(api);
 
+test("the registered read tool guides focused, broad, and independent reads", () => {
+	const guidelines = tool.promptGuidelines ?? [];
+	for (const guideline of createReadToolDefinition(process.cwd()).promptGuidelines ?? []) {
+		assert.ok(guidelines.includes(guideline));
+	}
+	const scope = guidelines.find(guideline => guideline.startsWith("Scope each file read")) ?? "";
+	assert.match(scope, /read a focused offset\/limit range/);
+	assert.match(scope, /read the file whole without offset\/limit/);
+	assert.match(scope, /Batch independent reads across files in the same turn/);
+});
+
 async function execute(args: ReadToolInput, ctx: ExtensionToolContext, signal?: AbortSignal) {
 	return tool.execute("read-test", args, signal, undefined, ctx);
 }
