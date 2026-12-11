@@ -1815,3 +1815,224 @@ test("Pi 1.9.0 codemode sections, api() lookup, mid-run fallback, and zero liste
   assert.equal(listeners.get("before_agent_start")?.length, beforeStartCount,
     "codemode executions must never leak before_agent_start listeners");
 });
+
+test("codemode cleans up waiter and activeCollectors when initial onUpdate throws synchronously on background wait", { timeout: 25_000 }, async t => {
+  const prevMaxWorkers = process.env.PI_CODEMODE_MAX_WORKERS;
+  process.env.PI_CODEMODE_MAX_WORKERS = "4";
+  t.after(() => {
+    if (prevMaxWorkers === undefined) delete process.env.PI_CODEMODE_MAX_WORKERS;
+    else process.env.PI_CODEMODE_MAX_WORKERS = prevMaxWorkers;
+  });
+
+  const handlers = new Map<string, Function[]>();
+  let tool!: ToolDefinition;
+  const api = {
+    on(name: string, fn: Function) { if (!handlers.has(name)) handlers.set(name, []); handlers.get(name)!.push(fn); return () => {}; },
+    registerTool(d: ToolDefinition) { tool = d; },
+    registerToolRenderer() {},
+    registerCommand() {},
+    getSettings: () => ({}),
+    getAllTools: () => [],
+    getActiveTools: () => ["codemode"],
+    setActiveTools() {},
+  } as unknown as ExtensionAPI;
+  codemode(api);
+  const emit = async (name: string, event: unknown) => { for (const fn of handlers.get(name) ?? []) await fn(event, { model: { id: "gpt-offline" } }); };
+  const textOf = (r: AgentToolResult<unknown>) => r.content.filter(c => c.type === "text").map(c => c.text).join("\n");
+
+  const gates = new Map<string, { promise: Promise<void>; release: () => void; started: Promise<void>; markStarted: () => void }>();
+  const ensureGate = (tag: string) => {
+    let g = gates.get(tag);
+    if (!g) {
+      let release!: () => void;
+      let markStarted!: () => void;
+      g = {
+        promise: new Promise<void>(r => { release = r; }),
+        release,
+        started: new Promise<void>(r => { markStarted = r; }),
+        markStarted,
+      };
+      gates.set(tag, g);
+    }
+    return g;
+  };
+  const stepDef: ToolDefinition = {
+    name: "step", label: "step", description: "step",
+    parameters: Type.Object({ tag: Type.String() }),
+    async execute(_id, { tag }, signal) {
+      const g = ensureGate(tag);
+      g.markStarted();
+      await new Promise<void>(resolve => {
+        g.promise.then(resolve);
+        signal?.addEventListener("abort", () => resolve(), { once: true });
+      });
+      return { content: [{ type: "text", text: `DONE_${tag}` }], details: undefined };
+    },
+  };
+  const ctx = {
+    tools: [stepDef],
+    sessionManager: { getBranch: () => [], getSessionId: () => "r1-005-onupdate-throw" },
+    async executeTool(_name: string, args: unknown, opts?: { signal?: AbortSignal }) {
+      const result = await stepDef.execute("s", args as never, opts?.signal, undefined, undefined as never);
+      return { toolCall: { id: "s" }, result, isError: false };
+    },
+  };
+  t.after(async () => {
+    for (const g of gates.values()) g.release();
+    await emit("session_shutdown", { reason: "quit" });
+  });
+
+  // 1. Job A: initial onUpdate throws -> rejects with callback error, never re-invokes callback on later progress,
+  // and activeCollectors returns to 0 so settled job is normally evictable once >32 newer jobs complete.
+  const aStep1 = ensureGate("a-step-1");
+  const aStep2 = ensureGate("a-step-2");
+  const startedA = await tool.execute("start-a", {
+    code: '// @options: {"yield_time_ms": 0}\nconst x = await tools.step({ tag: "a-step-1" });\nconst y = await tools.step({ tag: "a-step-2" });\nreturn x + "+" + y;',
+  }, undefined, undefined, ctx as never);
+  const jobIdA = /job_id=(cm_\d+)/.exec(textOf(startedA))?.[1];
+  assert.ok(jobIdA, textOf(startedA));
+  await aStep1.started;
+
+  let throwCallsA = 0;
+  await assert.rejects(
+    tool.execute("throwing-wait-a", {
+      code: `// @options: {"job_id": ${JSON.stringify(jobIdA)}, "yield_time_ms": 5000}\n// wait`,
+    }, undefined, () => {
+      throwCallsA++;
+      throw new Error("closed UI view A");
+    }, ctx as never),
+    /closed UI view A/,
+  );
+  assert.equal(throwCallsA, 1);
+
+  // Advance Job A through step 2 (emitting liveUpdate progress broadcasts) and let it settle without collecting yet.
+  aStep1.release();
+  await aStep2.started;
+  assert.equal(throwCallsA, 1, "failed waiter must be removed so subsequent progress updates never call throwing onUpdate again");
+  aStep2.release();
+  await new Promise(r => setTimeout(r, 120));
+  assert.equal(throwCallsA, 1, "completion must not invoke removed waiter's throwing onUpdate");
+
+  // Push > MAX_RETAINED_JOBS (32) settled background jobs to verify Job A is not pinned by leaked waiters/activeCollectors.
+  const fillerIds: string[] = [];
+  for (let i = 0; i < 34; i++) {
+    let txt = "";
+    const dl = performance.now() + 5_000;
+    while (performance.now() < dl) {
+      const filler = await tool.execute(`evict-probe-${i}`, {
+        code: `// @options: {"yield_time_ms": 0}\nreturn ${i};`,
+      }, undefined, undefined, ctx as never);
+      txt = textOf(filler);
+      if (/Script running in background/.test(txt)) {
+        const fid = /job_id=(cm_\d+)/.exec(txt)?.[1];
+        if (fid) fillerIds.push(fid);
+        break;
+      }
+      await new Promise(r => setTimeout(r, 20));
+    }
+    assert.match(txt, /Script running in background/);
+  }
+  await new Promise(r => setTimeout(r, 200));
+  const afterEvictA = await tool.execute("check-evicted-a", {
+    code: `// @options: {"job_id": ${JSON.stringify(jobIdA)}}\n// wait`,
+  }, undefined, undefined, ctx as never);
+  assert.match(textOf(afterEvictA), /evicted before collection/,
+    "settled job must be evictable (waiters.length === 0 and activeCollectors === 0) after initial onUpdate throw");
+  for (const fid of fillerIds) {
+    await tool.execute(`drain-${fid}`, { code: `// @options: {"job_id": ${JSON.stringify(fid)}}\n// wait` }, undefined, undefined, ctx as never);
+  }
+
+  // 2. Job B: initial onUpdate throws -> job continues cleanly, later progress updates only healthy waiter, and normal collection succeeds.
+  const bStep1 = ensureGate("b-step-1");
+  const bStep2 = ensureGate("b-step-2");
+  const startedB = await tool.execute("start-b", {
+    code: '// @options: {"yield_time_ms": 0}\nconst x = await tools.step({ tag: "b-step-1" });\nconst y = await tools.step({ tag: "b-step-2" });\nreturn x + "+" + y;',
+  }, undefined, undefined, ctx as never);
+  const jobIdB = /job_id=(cm_\d+)/.exec(textOf(startedB))?.[1];
+  assert.ok(jobIdB, textOf(startedB));
+  await bStep1.started;
+
+  let throwCallsB = 0;
+  await assert.rejects(
+    tool.execute("throwing-wait-b", {
+      code: `// @options: {"job_id": ${JSON.stringify(jobIdB)}, "yield_time_ms": 5000}\n// wait`,
+    }, undefined, () => {
+      throwCallsB++;
+      throw new Error("closed UI view B");
+    }, ctx as never),
+    /closed UI view B/,
+  );
+  assert.equal(throwCallsB, 1);
+
+  let healthyUpdates = 0;
+  let resolveHealthyInitial!: () => void;
+  const healthyInitialSeen = new Promise<void>(r => { resolveHealthyInitial = r; });
+  const collectB = tool.execute("healthy-collect-b", {
+    code: `// @options: {"job_id": ${JSON.stringify(jobIdB)}, "yield_time_ms": 5000}\n// wait`,
+  }, undefined, () => {
+    healthyUpdates++;
+    if (healthyUpdates === 1) resolveHealthyInitial();
+  }, ctx as never);
+  await healthyInitialSeen;
+  bStep1.release();
+  await bStep2.started;
+  bStep2.release();
+  const resultB = await collectB;
+  assert.equal(resultB.isError, undefined, textOf(resultB));
+  assert.match(textOf(resultB), /DONE_b-step-1\+DONE_b-step-2/);
+  assert.equal(throwCallsB, 1, "throwing callback must never be invoked again while healthy collector receives updates");
+  assert.ok(healthyUpdates >= 2, `expected initial + live updates for healthy collector, got ${healthyUpdates}`);
+
+  // 3. Job C: detached observer whose onUpdate succeeds initially and throws on a later live progress update
+  // must not crash the detached background script's nested tool call or starve sibling waiters.
+  const cStep1 = ensureGate("c-step-1");
+  const cStep2 = ensureGate("c-step-2");
+  const startedC = await tool.execute("start-c", {
+    code: '// @options: {"yield_time_ms": 0}\nconst x = await tools.step({ tag: "c-step-1" });\nconst y = await tools.step({ tag: "c-step-2" });\nreturn x + "+" + y;',
+  }, undefined, undefined, ctx as never);
+  const jobIdC = /job_id=(cm_\d+)/.exec(textOf(startedC))?.[1];
+  assert.ok(jobIdC, textOf(startedC));
+  await cStep1.started;
+
+  let lateThrowCalls = 0;
+  let siblingUpdates = 0;
+  let resolveFirstUpdate!: () => void;
+  let resolveSecondUpdateThrew!: () => void;
+  let resolveSiblingInitial!: () => void;
+  const firstUpdateSeen = new Promise<void>(r => { resolveFirstUpdate = r; });
+  const secondUpdateThrew = new Promise<void>(r => { resolveSecondUpdateThrew = r; });
+  const siblingInitialSeen = new Promise<void>(r => { resolveSiblingInitial = r; });
+  const lateAbort = new AbortController();
+
+  const lateThrowingWait = tool.execute("late-throw-wait-c", {
+    code: `// @options: {"job_id": ${JSON.stringify(jobIdC)}, "yield_time_ms": 5000}\n// wait`,
+  }, lateAbort.signal, () => {
+    lateThrowCalls++;
+    if (lateThrowCalls === 1) {
+      resolveFirstUpdate();
+      return;
+    }
+    resolveSecondUpdateThrew();
+    throw new Error("view closed mid-stream");
+  }, ctx as never);
+  const siblingCollect = tool.execute("sibling-collect-c", {
+    code: `// @options: {"job_id": ${JSON.stringify(jobIdC)}, "yield_time_ms": 5000}\n// wait`,
+  }, undefined, () => {
+    siblingUpdates++;
+    if (siblingUpdates === 1) resolveSiblingInitial();
+  }, ctx as never);
+
+  await Promise.all([firstUpdateSeen, siblingInitialSeen]);
+  cStep1.release();
+  await Promise.all([secondUpdateThrew, cStep2.started]);
+  lateAbort.abort(new Error("close observer wait"));
+  const cancelledWaitC = await lateThrowingWait;
+  assert.equal(cancelledWaitC.isError, undefined, textOf(cancelledWaitC));
+  assert.match(textOf(cancelledWaitC), /Wait cancelled; script still running in background/);
+  cStep2.release();
+  const resultC = await siblingCollect;
+  assert.equal(resultC.isError, undefined, textOf(resultC));
+  assert.match(textOf(resultC), /DONE_c-step-1\+DONE_c-step-2/);
+  assert.equal(lateThrowCalls, 2, "mid-stream throwing observer callback must be silenced after throwing once");
+  assert.ok(siblingUpdates >= 3, `expected sibling observer to keep receiving updates, got ${siblingUpdates}`);
+});

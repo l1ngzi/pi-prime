@@ -300,9 +300,9 @@ export default function codemode(pi: ExtensionAPI): void {
 			}
 			job.cancelRequested = true;
 			job.pendingStoreEntries.length = 0;
-			job.controller.abort(new Error(`Background script ${job.id} cancelled`));
 			job.activeCollectors++;
 			try {
+				job.controller.abort(new Error(`Background script ${job.id} cancelled`));
 				const settled = await waitForJob(job, CANCEL_SETTLE_GRACE_MS, signal).catch(() => ({ kind: "timeout" as const }));
 				if (settled.kind === "reset" || job.epoch !== sessionEpoch) {
 					return {
@@ -326,8 +326,8 @@ export default function codemode(pi: ExtensionAPI): void {
 		const waiter: JobWaiter = { callId: id, onUpdate, ctx };
 		job.waiters.push(waiter);
 		job.activeCollectors++;
-		onUpdate?.({ content: [], details: cloneJobDetails(job) });
 		try {
+			onUpdate?.({ content: [], details: cloneJobDetails(job) });
 			const waited = await waitForJob(job, parsed.yieldTimeMs, signal);
 			if (waited.kind === "reset" || job.epoch !== sessionEpoch) {
 				return {
@@ -448,10 +448,20 @@ export default function codemode(pi: ExtensionAPI): void {
 			};
 			nested = ctx?.tools ? discoveryContext(ctx, receipt, job, recordOrphanUsage) : undefined;
 			liveUpdate = (partial) => {
-				if (partial.details && typeof partial.details === "object" && "calls" in partial.details) {
+				if (partial.details && typeof partial.details === "object" && "calls" in partial.details && Array.isArray((partial.details as CodemodeToolDetails).calls)) {
 					job.lastDetails = partial.details as CodemodeToolDetails;
 				}
-				for (const waiter of [...job.waiters]) waiter.onUpdate?.(partial);
+				for (const waiter of [...job.waiters]) {
+					if (!job.detached) {
+						waiter.onUpdate?.(partial);
+						continue;
+					}
+					try {
+						waiter.onUpdate?.(partial);
+					} catch {
+						waiter.onUpdate = undefined;
+					}
+				}
 			};
 			onForegroundAbort = () => {
 				if (!job.detached) {
