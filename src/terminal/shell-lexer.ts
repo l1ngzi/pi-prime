@@ -283,27 +283,49 @@ export function resolvePsParam(raw: string, spec: PsParamSpec): string {
   }
   return hits.size === 1 ? "-" + hits.values().next().value : raw;
 }
+export function createSeenTracker(): (key: string) => void {
+  const seen = new Set<string>();
+  return (key: string) => {
+    supported(!seen.has(key));
+    seen.add(key);
+  };
+}
+
 export function psSwitchValue(value: string | undefined): boolean {
   if (value === undefined || /^\$true$/i.test(value)) return true;
   if (/^\$false$/i.test(value)) return false;
   supported(false);
 }
-function splitUnquotedCommas(token: string, platform: Platform): string[] {
+function splitUnquotedCommas(
+  token: string,
+  platform: Platform,
+  options?: { topLevelBraces?: boolean },
+): string[] {
   const win = platform === "win32";
+  const topLevelBraces = Boolean(options?.topLevelBraces);
   if (win) supported(!/[\u2018\u2019\u201A\u201B\u201C\u201D\u201E\u201F]/.test(token));
-  let q = "",
-    start = 0;
+  let q = "";
+  let depth = 0;
+  let start = 0;
   const segs: string[] = [];
   for (let i = 0; i < token.length; i++) {
-    const c = token[i];
+    const c = token[i]!;
     if (q) {
       if (c === q) {
         if (win && token[i + 1] === q) i++;
         else q = "";
-      } else if (q === '"' && (win ? c === tick : c === "\\")) i++;
-    } else if (c === "'" || c === '"') q = c;
-    else if ((win && c === tick) || (!win && c === "\\")) i++;
-    else if (c === ",") {
+      } else if (q === '"' && (win ? c === tick : c === "\\")) {
+        i++;
+      }
+    } else if (c === "'" || c === '"') {
+      q = c;
+    } else if ((win && c === tick) || (!win && c === "\\")) {
+      i++;
+    } else if (topLevelBraces && c === "{") {
+      depth++;
+    } else if (topLevelBraces && c === "}") {
+      depth--;
+    } else if (depth === 0 && c === ",") {
       segs.push(token.slice(start, i));
       start = i + 1;
     }
@@ -311,8 +333,12 @@ function splitUnquotedCommas(token: string, platform: Platform): string[] {
   segs.push(token.slice(start));
   return segs;
 }
-function endsWithUnquotedComma(token: string, platform: Platform): boolean {
-  const segs = splitUnquotedCommas(token, platform);
+function endsWithUnquotedComma(
+  token: string,
+  platform: Platform,
+  options?: { topLevelBraces?: boolean },
+): boolean {
+  const segs = splitUnquotedCommas(token, platform, options);
   return segs.length > 1 && segs.at(-1) === "";
 }
 export function collectCommaTokens(
@@ -320,16 +346,17 @@ export function collectCommaTokens(
   start: number,
   platform: Platform,
   first?: string,
+  options?: { topLevelBraces?: boolean },
 ): { tokens: string[]; end: number } {
-  const tokens = [first !== undefined ? first : raw[start]];
+  const tokens = [first !== undefined ? first : raw[start]!];
   supported(tokens[0] !== undefined);
   let i = start;
   while (
-    endsWithUnquotedComma(tokens.at(-1)!, platform) ||
-    (i + 1 < raw.length && raw[i + 1].startsWith(","))
+    endsWithUnquotedComma(tokens.at(-1)!, platform, options) ||
+    (i + 1 < raw.length && raw[i + 1]!.startsWith(","))
   ) {
-    supported(i + 1 < raw.length && !raw[i + 1].startsWith("-"));
-    tokens.push(raw[++i]);
+    supported(i + 1 < raw.length && !raw[i + 1]!.startsWith("-"));
+    tokens.push(raw[++i]!);
   }
   return { tokens, end: i };
 }
@@ -353,13 +380,17 @@ export function hasShellGlob(token: string): boolean {
   }
   return false;
 }
-export function commaWords(raw: string[], platform: Platform, path = false): string[] {
+export function commaItems(
+  raw: string[],
+  platform: Platform,
+  options?: { topLevelBraces?: boolean },
+): string[] {
   const items: string[] = [];
   let needItem = false;
   for (const token of raw) {
-    const segs = splitUnquotedCommas(token, platform);
+    const segs = splitUnquotedCommas(token, platform, options);
     for (let j = 0; j < segs.length; j++) {
-      const seg = segs[j];
+      const seg = segs[j]!;
       if (j === 0) {
         if (seg === "") {
           // Token starts with a comma; valid only immediately after a completed item.
@@ -368,23 +399,23 @@ export function commaWords(raw: string[], platform: Platform, path = false): str
           continue;
         }
         supported(items.length === 0 || needItem);
-        items.push(word(seg, platform, path));
+        items.push(seg);
         needItem = false;
+      } else if (seg === "") {
+        // Trailing comma at end of token (or standalone "," token) -> next token supplies next item.
+        supported(j === segs.length - 1 && (!needItem || segs.length === 2));
+        needItem = true;
       } else {
-        // After a comma inside the same token.
-        if (seg === "") {
-          // Trailing comma at end of token (or standalone "," token) -> next token supplies next item.
-          supported(j === segs.length - 1 && (!needItem || segs.length === 2));
-          needItem = true;
-        } else {
-          items.push(word(seg, platform, path));
-          needItem = false;
-        }
+        items.push(seg);
+        needItem = false;
       }
     }
   }
   supported(!needItem && items.length > 0);
   return items;
+}
+export function commaWords(raw: string[], platform: Platform, path = false): string[] {
+  return commaItems(raw, platform).map((seg) => word(seg, platform, path));
 }
 
 export function unwrap(

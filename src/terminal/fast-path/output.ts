@@ -1,6 +1,7 @@
 import { supported } from "../shell-lexer.ts";
 import type { ShellPlan } from "../shell-plan.ts";
-import { doubleField, field, filterProcess, isDirInfo, project, renderObjects, scalar, type Row } from "../shell-render.ts";
+import { filterProcess, renderObjects } from "../shell-pwsh-render.ts";
+import { doubleField, field, isDirInfo, project, scalar, type Row } from "../shell-render.ts";
 import type { Stage } from "../shell-stages.ts";
 import {
   compareSortVal,

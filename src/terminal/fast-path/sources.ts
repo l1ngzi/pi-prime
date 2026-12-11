@@ -4,7 +4,8 @@ import type { MeasureStats, ShellCulture, ShellGrepOptions } from "../fs-types.t
 import { supported } from "../shell-lexer.ts";
 import { glob } from "../shell-predicates.ts";
 import type { ShellPlan, Source, Target } from "../shell-plan.ts";
-import { field, filterProcess, isDirInfo, project, scalar, valueText, type Row } from "../shell-render.ts";
+import { filterProcess } from "../shell-pwsh-render.ts";
+import { field, isDirInfo, project, scalar, valueText, type Row } from "../shell-render.ts";
 import type { Column, Stage } from "../shell-stages.ts";
 import {
   collate,

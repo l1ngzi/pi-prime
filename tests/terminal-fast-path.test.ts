@@ -9,18 +9,17 @@ import { basename, delimiter, dirname, join, resolve } from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { planFastPath, tryExecuteFastPath } from "../src/terminal/fast-path.ts";
+import { FsBridgeError, FsRuntime } from "../src/terminal/fs-runtime.ts";
 import {
   compareSemver,
   ensureMftService,
-  FsBridgeError,
-  FsRuntime,
   isInteractiveTui,
   isServiceActive,
   probeServiceStatus,
   readTerminalConfig,
   terminalConfigPath,
   type ServiceStatus,
-} from "../src/terminal/fs-runtime.ts";
+} from "../src/terminal/mft-service.ts";
 import { addDotNetMonths, findExpression } from "../src/terminal/shell-predicates.ts";
 import {
   field,
@@ -1209,7 +1208,7 @@ test("betterTerminal guards RPC/multi-session quit, buffers reload notices, and 
   });
 
   const { createJiti } = await import("jiti");
-  const realFsRuntime = await import("../src/terminal/fs-runtime.ts");
+  const realMftService = await import("../src/terminal/mft-service.ts");
   const events: string[] = [];
   let releaseProbe!: () => void;
   let probePending = new Promise<void>((resolve) => {
@@ -1255,33 +1254,32 @@ test("betterTerminal guards RPC/multi-session quit, buffers reload notices, and 
     events.push("uninstall");
     installed = false;
   };
-  const mockFsRuntime = {
-    ...realFsRuntime,
-    isInteractiveTui: (ctx: Parameters<typeof realFsRuntime.isInteractiveTui>[0]) =>
-      realFsRuntime.isInteractiveTui(ctx, true),
-    probeServiceStatus: mockProbe,
-    installMftService: mockInstall,
-    ensureMftServiceBinary: mockInstall,
-    uninstallMftService: mockUninstall,
-    ensureMftService: (
-      ctx: Parameters<typeof realFsRuntime.ensureMftService>[0],
-      deps?: Parameters<typeof realFsRuntime.ensureMftService>[1],
-    ) =>
-      realFsRuntime.ensureMftService(ctx, {
-        ...deps,
+  const mockMftService = {
+    ...realMftService,
+    createMftServiceController: () =>
+      realMftService.createMftServiceController({
         env: {},
-        isTty: true,
-        configPath: () => join(tmpdir(), `pi-prime-nonexistent-${process.pid}.json`),
-        probe: mockProbe,
-        install: mockInstall,
+        isInteractiveTui: (ctx) => realMftService.isInteractiveTui(ctx, true),
+        probeServiceStatus: mockProbe,
+        installMftService: mockInstall,
+        uninstallMftService: mockUninstall,
+        ensureMftService: (ctx, deps) =>
+          realMftService.ensureMftService(ctx, {
+            ...deps,
+            env: {},
+            isTty: true,
+            configPath: () => join(tmpdir(), `pi-prime-nonexistent-${process.pid}.json`),
+            probe: mockProbe,
+            install: mockInstall,
+          }),
       }),
   };
   const jiti = createJiti(import.meta.url, {
     tryNative: false,
     moduleCache: false,
     virtualModules: {
-      "./fs-runtime.ts": mockFsRuntime,
-      [fileURLToPath(new URL("../src/terminal/fs-runtime.ts", import.meta.url))]: mockFsRuntime,
+      "./mft-service.ts": mockMftService,
+      [fileURLToPath(new URL("../src/terminal/mft-service.ts", import.meta.url))]: mockMftService,
     },
   });
   const register = await jiti.import<typeof betterTerminal>(
@@ -2367,7 +2365,7 @@ test("ensureMftService restarts same-version service when configured_strict_acl 
 
 test("filterProcess terminates child process when an output pipe emits an error", async (t) => {
   const { ChildProcess } = await import("node:child_process");
-  const { filterProcess } = await import("../src/terminal/shell-render.ts");
+  const { filterProcess } = await import("../src/terminal/shell-pwsh-render.ts");
   let spawnedChild: InstanceType<typeof ChildProcess> | undefined;
   const proto = ChildProcess.prototype as unknown as { spawn(this: InstanceType<typeof ChildProcess>, ...args: unknown[]): unknown };
   const origSpawn = proto.spawn;

@@ -3,9 +3,9 @@ import { randomUUID } from "node:crypto";
 import { lstat, realpath, stat, unlink, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { MAX_OUTPUT_BYTES, OutputBuffer, utf8FloorBoundary } from "./output.ts";
-import type { TerminalOutput } from "./runtime.ts";
+import { wallSeconds, type TerminalOutput } from "./runtime.ts";
 import { supported } from "./shell-lexer.ts";
-import { planFastPath } from "./shell-plan.ts";
+import { planFastPath, type ShellPlan } from "./shell-plan.ts";
 import type { Row } from "./shell-render.ts";
 import { customIgnores, expandsInBash, MAX_LOG_BYTES, windows, type Context } from "./fast-path/eval.ts";
 import { outputRows } from "./fast-path/output.ts";
@@ -16,6 +16,13 @@ export { planFastPath } from "./shell-plan.ts";
 
 const missMessages = new Map<string, string>();
 const wcWidthCache: { promise?: Promise<number> } = {};
+
+function usesStageExitCode(plan: ShellPlan): boolean {
+  return (
+    plan.stages.length > 0 &&
+    !(windows && plan.lastExit && !plan.stages.some((s) => s.op === "wc" || s.op === "linegrep"))
+  );
+}
 
 function noMatchMessage(style: "where" | "dir", cwd: string, signal?: AbortSignal): Promise<string> {
   const cached = missMessages.get(style);
@@ -87,11 +94,7 @@ export async function tryExecuteFastPath(
           if (spill.log_written) await unlink(logPath).catch(() => {});
           ctx.signal.throwIfAborted();
         }
-        if (
-          plan.stages.length &&
-          !(windows && plan.lastExit && !plan.stages.some((s) => s.op === "wc" || s.op === "linegrep"))
-        )
-          code = 0;
+        if (usesStageExitCode(plan)) code = 0;
         const output = new OutputBuffer(maxOutputBytes);
         output.originalBytes = spill.total_bytes;
         const head = Buffer.from(spill.head_b64, "base64");
@@ -103,7 +106,7 @@ export async function tryExecuteFastPath(
         return {
           output: output.text,
           exit_code: code,
-          wall_time_seconds: Math.round((performance.now() - start) / 100) / 10,
+          wall_time_seconds: wallSeconds(start),
           original_token_count: Math.ceil(spill.total_bytes / 4),
           ...(spill.log_written
             ? { truncated: true, full_output_path: logPath, ...(spill.log_truncated ? { log_truncated: true } : {}) }
@@ -120,11 +123,7 @@ export async function tryExecuteFastPath(
     let diagnostic = "";
     if ((plan.source.style === "where" || plan.source.style === "dir") && code === 1 && !plan.silent)
       diagnostic = await noMatchMessage(plan.source.style, plan.cwd, ctx.signal);
-    if (
-      plan.stages.length &&
-      !(windows && plan.lastExit && !plan.stages.some((s) => s.op === "wc" || s.op === "linegrep"))
-    )
-      code = result.code;
+    if (usesStageExitCode(plan)) code = result.code;
     ctx.signal?.throwIfAborted();
     const bytes = Buffer.from(diagnostic + result.text);
     const output = new OutputBuffer(maxOutputBytes);
@@ -141,7 +140,7 @@ export async function tryExecuteFastPath(
     return {
       output: output.text,
       exit_code: code,
-      wall_time_seconds: Math.round((performance.now() - start) / 100) / 10,
+      wall_time_seconds: wallSeconds(start),
       original_token_count: Math.ceil(bytes.length / 4),
       ...(full_output_path
         ? { truncated: true, full_output_path, ...(partial ? { log_truncated: true } : {}) }

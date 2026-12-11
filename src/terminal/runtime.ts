@@ -23,7 +23,9 @@ function isExecutable(path: string): boolean {
   try {
     accessSync(path, WINDOWS ? constants.F_OK : constants.X_OK);
     return statSync(path).isFile();
-  } catch { return false; }
+  } catch {
+    return false;
+  }
 }
 
 export function resolveBinaryPath(): string {
@@ -42,6 +44,20 @@ const DEFAULT_COLLECT_MS = 30_000;
 const LIVE_HEARTBEAT_MS = 500;
 const MAX_SESSIONS = 64;
 const LOCK_WAIT_TIMEOUT = Symbol("lockWaitTimeout");
+
+export function wallSeconds(started: number): number {
+  return Math.round((performance.now() - started) / 100) / 10;
+}
+
+function emptyRunningOutput(sessionId: number, started: number, interruptSent = false): TerminalOutput {
+  return {
+    wall_time_seconds: wallSeconds(started),
+    output: "",
+    session_id: sessionId,
+    original_token_count: 0,
+    ...(interruptSent ? { interrupt_sent: true } : {}),
+  };
+}
 
 function validateUnicode(text: string, field: string): void {
   if (/[\uD800-\uDFFF]/u.test(text)) throw new Error(`${field} contains an unpaired UTF-16 surrogate.`);
@@ -125,18 +141,37 @@ function abortable<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
   if (!signal) return promise;
   signal.throwIfAborted();
   return new Promise((resolve, reject) => {
-    const abort = () => { cleanup(); reject(signal.reason ?? new Error("cancelled")); };
     const cleanup = () => signal.removeEventListener("abort", abort);
+    const abort = () => {
+      cleanup();
+      reject(signal.reason ?? new Error("cancelled"));
+    };
     signal.addEventListener("abort", abort, { once: true });
-    promise.then(value => { cleanup(); resolve(value); }, error => { cleanup(); reject(error); });
+    promise.then(
+      (value) => {
+        cleanup();
+        resolve(value);
+      },
+      (error) => {
+        cleanup();
+        reject(error);
+      },
+    );
   });
 }
 
 /** A cancelled waiter must never release its still-active predecessor. */
-async function withLock<T>(locks: Map<number, Promise<void>>, id: number, signal: AbortSignal | undefined, operation: () => Promise<T>): Promise<T> {
+async function withLock<T>(
+  locks: Map<number, Promise<void>>,
+  id: number,
+  signal: AbortSignal | undefined,
+  operation: () => Promise<T>,
+): Promise<T> {
   const previous = locks.get(id) ?? Promise.resolve();
   let release!: () => void;
-  const gate = new Promise<void>(resolve => { release = resolve; });
+  const gate = new Promise<void>((resolve) => {
+    release = resolve;
+  });
   const current = previous.then(() => gate);
   locks.set(id, current);
   try {
@@ -145,7 +180,9 @@ async function withLock<T>(locks: Map<number, Promise<void>>, id: number, signal
     return await operation();
   } finally {
     release();
-    void current.then(() => { if (locks.get(id) === current) locks.delete(id); });
+    void current.then(() => {
+      if (locks.get(id) === current) locks.delete(id);
+    });
   }
 }
 
@@ -199,7 +236,9 @@ export class TerminalRuntime {
   private failure?: Error;
   private shutdown?: Promise<void>;
 
-  get failed(): boolean { return this.failure !== undefined; }
+  get failed(): boolean {
+    return this.failure !== undefined;
+  }
 
   async waitReady(signal?: AbortSignal): Promise<void> {
     return abortable(this.ready, signal);
@@ -239,7 +278,10 @@ export class TerminalRuntime {
     });
     let resolveReady!: () => void;
     let rejectReady!: (error: Error) => void;
-    this.ready = new Promise<void>((resolve, reject) => { resolveReady = resolve; rejectReady = reject; });
+    this.ready = new Promise<void>((resolve, reject) => {
+      resolveReady = resolve;
+      rejectReady = reject;
+    });
     const fail = (error: Error) => {
       if (this.failure) return;
       this.failure = error;
@@ -249,17 +291,21 @@ export class TerminalRuntime {
       for (const session of this.sessions.values()) this.notify(session.id);
       if (!this.stopped) {
         this.child.kill();
-        void this.dispose().catch(error => console.warn("[pi-prime] Terminal cleanup failed:", error));
+        void this.dispose().catch((err) => console.warn("[pi-prime] Terminal cleanup failed:", err));
       }
     };
     const timer = setTimeout(() => fail(new Error("pi-prime terminal native startup timed out")), 10_000);
-    void this.ready.then(() => clearTimeout(timer), () => clearTimeout(timer));
+    void this.ready.then(
+      () => clearTimeout(timer),
+      () => clearTimeout(timer),
+    );
     const lines = createInterface({ input: this.child.stdout });
-    lines.on("line", line => {
+    lines.on("line", (line) => {
       try {
         const message = JSON.parse(line);
-        if (message.event === "ready") resolveReady();
-        else if (message.event === "output") {
+        if (message.event === "ready") {
+          resolveReady();
+        } else if (message.event === "output") {
           const session = this.sessions.get(message.session_id);
           if (session && message.exit_code !== undefined) session.exitCode = message.exit_code;
           this.notify(message.session_id);
@@ -270,10 +316,14 @@ export class TerminalRuntime {
           if (message.error) pending.reject(new Error(message.error));
           else pending.resolve(message.result);
         }
-      } catch (error) { fail(error instanceof Error ? error : new Error(String(error))); }
+      } catch (error) {
+        fail(error instanceof Error ? error : new Error(String(error)));
+      }
     });
     let stderr = "";
-    this.child.stderr.on("data", (bytes: Buffer) => { stderr = (stderr + bytes.toString()).slice(-4096); });
+    this.child.stderr.on("data", (bytes: Buffer) => {
+      stderr = (stderr + bytes.toString()).slice(-4096);
+    });
     this.child.on("error", fail);
     this.child.on("close", code => {
       const error = new Error(`pi-prime terminal native process exited (${code})${stderr ? `: ${stderr.trim()}` : ""}`);
@@ -296,8 +346,11 @@ export class TerminalRuntime {
     const id = ++this.requestId;
     return new Promise<T>((resolve, reject) => {
       this.requests.set(id, { resolve, reject });
-      this.child.stdin.write(`${JSON.stringify({ id, ...operation })}\n`, error => {
-        if (error) { this.requests.delete(id); reject(error); }
+      this.child.stdin.write(`${JSON.stringify({ id, ...operation })}\n`, (error) => {
+        if (error) {
+          this.requests.delete(id);
+          reject(error);
+        }
       });
     });
   }
@@ -309,11 +362,20 @@ export class TerminalRuntime {
   }
 
   private allocId(): number {
-    if (this.usedIds.size === 900_000) throw new Error("terminal session IDs exhausted; reload to start a new runtime");
+    if (this.usedIds.size === 900_000) {
+      throw new Error("terminal session IDs exhausted; reload to start a new runtime");
+    }
     let id: number;
-    do { id = randomInt(100_000, 1_000_000); } while (this.usedIds.has(id));
+    do {
+      id = randomInt(100_000, 1_000_000);
+    } while (this.usedIds.has(id));
     this.usedIds.add(id);
     return id;
+  }
+
+  private pinSessionLog(session: Session): void {
+    session.keepLog = true;
+    this.retainedLogs.add(session.logPath);
   }
 
   private async open(cmd: string, cwd: string, tty: boolean, signal?: AbortSignal): Promise<Session> {
@@ -321,23 +383,36 @@ export class TerminalRuntime {
     return withLock(this.locks, 0, signal, async () => {
       if (this.sessions.size >= MAX_SESSIONS) {
         const victim = [...this.sessions.values()]
-          .filter(session => session.exitCode !== null && !session.busy && !this.locks.has(session.id))
+          .filter((session) => session.exitCode !== null && !session.busy && !this.locks.has(session.id))
           .sort((a, b) => a.lastUsed - b.lastUsed)[0];
-        if (!victim) throw new Error(`All ${MAX_SESSIONS} terminal slots are in use. Use terminal_sessions to inspect them and close a selected session to free a slot. The command did not start.`);
+        if (!victim) {
+          throw new Error(
+            `All ${MAX_SESSIONS} terminal slots are in use. Use terminal_sessions to inspect them and close a selected session to free a slot. The command did not start.`,
+          );
+        }
         // A yielded command may have finished without anyone polling its output.
-        victim.keepLog = true;
-        this.retainedLogs.add(victim.logPath);
+        this.pinSessionLog(victim);
         await this.close(victim.id);
       }
       const id = this.allocId();
-      const direct = !tty && process.env.PI_PRIME_FAST_PATH !== "0"
-        ? planDirectExec(cmd, cwd) ?? undefined
-        : undefined;
+      const direct =
+        !tty && process.env.PI_PRIME_FAST_PATH !== "0" ? (planDirectExec(cmd, cwd) ?? undefined) : undefined;
       await this.request({ op: "spawn", session_id: id, cmd, cwd, tty, ...(direct ? { direct } : {}) });
       const session: Session = {
-        id, cmd, tty, cwd, busy: true, pendingInputs: 0, pendingInterrupts: 0, lastUsed: performance.now(), deliveredBytes: 0, exitCode: null,
-        logPath: join(this.outputDirectory, `${id}.log`), keepLog: false,
-        decoder: new TextDecoder(), waiters: new Set(),
+        id,
+        cmd,
+        tty,
+        cwd,
+        busy: true,
+        pendingInputs: 0,
+        pendingInterrupts: 0,
+        lastUsed: performance.now(),
+        deliveredBytes: 0,
+        exitCode: null,
+        logPath: join(this.outputDirectory, `${id}.log`),
+        keepLog: false,
+        decoder: new TextDecoder(),
+        waiters: new Set(),
       };
       this.sessions.set(id, session);
       return session;
@@ -347,7 +422,9 @@ export class TerminalRuntime {
   private wait(session: Session, duration: number, signal?: AbortSignal): { promise: Promise<void>; stop: () => void } {
     let finish!: () => void;
     let timer: ReturnType<typeof setTimeout>;
-    const promise = new Promise<void>(resolve => { finish = resolve; });
+    const promise = new Promise<void>((resolve) => {
+      finish = resolve;
+    });
     const stop = () => {
       clearTimeout(timer);
       session.waiters.delete(stop);
@@ -361,9 +438,50 @@ export class TerminalRuntime {
     return { promise, stop };
   }
 
-  private async collect(session: Session, started: number, yieldMs: number, maxTokens: number | undefined, signal: AbortSignal | undefined, options: {
-    settleOutput: boolean; polling: boolean; interruptSent?: boolean; update?: (output: TerminalOutput) => void;
-  }): Promise<TerminalOutput> {
+  private async maybeFoldOutput(
+    session: Session,
+    output: OutputBuffer,
+    pollFailures: readonly string[],
+    options: { cancelled?: boolean; logAvailable: boolean; outputClosed: boolean },
+  ): Promise<FoldedDisplay | null> {
+    const { cancelled, logAvailable, outputClosed } = options;
+    const intent =
+      !session.tty && !cancelled && output.maxBytes > 0 && logAvailable && !session.logTruncated
+        ? classifyCommandIntent(session.cmd)
+        : null;
+    if (!intent || (intent !== "poll" && session.deliveredBytes !== 0)) return null;
+
+    let source: string | null = null;
+    if (!output.truncated) {
+      source = output.text;
+    } else if (session.deliveredBytes === 0 && outputClosed) {
+      // Pin the log before awaiting disk I/O so a concurrent close() cannot unlink it mid-read.
+      this.pinSessionLog(session);
+      const rawLog = await readBoundedLog(session.logPath, MAX_FOLD_LOG_BYTES);
+      if (rawLog !== null) {
+        source = pollFailures.length ? `${rawLog}\n${pollFailures.join("\n")}` : rawLog;
+      }
+    }
+    if (!source) return null;
+
+    const folded = foldTerminalOutput(source, intent, output.maxBytes, output.originalBytes);
+    if (folded) this.pinSessionLog(session);
+    return folded;
+  }
+
+  private async collect(
+    session: Session,
+    started: number,
+    yieldMs: number,
+    maxTokens: number | undefined,
+    signal: AbortSignal | undefined,
+    options: {
+      settleOutput: boolean;
+      polling: boolean;
+      interruptSent?: boolean;
+      update?: (output: TerminalOutput) => void;
+    },
+  ): Promise<TerminalOutput> {
     const { settleOutput, polling, interruptSent, update } = options;
     const output = new OutputBuffer(Math.min(MAX_OUTPUT_BYTES, (maxTokens ?? DEFAULT_OUTPUT_TOKENS) * 4));
     const deadline = performance.now() + yieldMs;
@@ -374,20 +492,30 @@ export class TerminalRuntime {
     let updatePending = false;
     let logAvailable = false;
     const pollFailures: string[] = [];
-    const nextUpdateDeadline = () => (!update || yieldMs <= 0
-      ? Infinity
-      : updatePending ? lastOutputUpdate + 100 : Math.max(lastOutputUpdate, lastHeartbeat) + LIVE_HEARTBEAT_MS);
-    const result = ({ exitCode, cancelled, final = true }: { exitCode?: number; cancelled?: boolean; final?: boolean } = {}): TerminalOutput => {
+    const nextUpdateDeadline = () =>
+      !update || yieldMs <= 0
+        ? Infinity
+        : updatePending
+          ? lastOutputUpdate + 100
+          : Math.max(lastOutputUpdate, lastHeartbeat) + LIVE_HEARTBEAT_MS;
+    const result = ({
+      exitCode,
+      cancelled,
+      final = true,
+    }: { exitCode?: number; cancelled?: boolean; final?: boolean } = {}): TerminalOutput => {
       // A cancelled codemode wait may have already drained the native buffer.
       // Retain that session's log on final return, without letting transient streaming updates pin logs for short commands.
-      if (final && logAvailable && (output.truncated || cancelled || (exitCode === undefined && output.originalBytes > 0))) {
-        session.keepLog = true;
-        this.retainedLogs.add(session.logPath);
+      if (
+        final &&
+        logAvailable &&
+        (output.truncated || cancelled || (exitCode === undefined && output.originalBytes > 0))
+      ) {
+        this.pinSessionLog(session);
       }
       let text = output.text;
       if (session.tty) text = text.replace(/\n(?:[ \t]*\n){2,}$/, "\n");
       return {
-        wall_time_seconds: Math.round((performance.now() - started) / 100) / 10,
+        wall_time_seconds: wallSeconds(started),
         output: text,
         ...(exitCode === undefined ? { session_id: session.id } : { exit_code: exitCode }),
         ...(exitCode === undefined && pendingStdinBytes > 0 ? { stdin_pending_bytes: pendingStdinBytes } : {}),
@@ -397,35 +525,21 @@ export class TerminalRuntime {
         ...(session.keepLog && session.logTruncated ? { log_truncated: true } : {}),
         ...(cancelled ? { cancelled: true } : {}),
         ...(interruptSent ? { interrupt_sent: true } : {}),
-        ...(exitCode !== undefined && session.terminationReason ? { termination_reason: session.terminationReason } : {}),
+        ...(exitCode !== undefined && session.terminationReason
+          ? { termination_reason: session.terminationReason }
+          : {}),
       };
     };
-    const finalize = async ({ exitCode, cancelled, outputClosed = false }: { exitCode?: number; cancelled?: boolean; outputClosed?: boolean } = {}): Promise<TerminalOutput> => {
-      let folded: FoldedDisplay | null = null;
-      const intent = !session.tty && !cancelled && output.maxBytes > 0 && logAvailable && !session.logTruncated
-        ? classifyCommandIntent(session.cmd)
-        : null;
-      if (intent && (intent === "poll" || session.deliveredBytes === 0)) {
-        let source: string | null = null;
-        if (!output.truncated) {
-          source = output.text;
-        } else if (session.deliveredBytes === 0 && outputClosed) {
-          // Pin the log before awaiting disk I/O so a concurrent close() cannot unlink it mid-read.
-          session.keepLog = true;
-          this.retainedLogs.add(session.logPath);
-          const rawLog = await readBoundedLog(session.logPath, MAX_FOLD_LOG_BYTES);
-          if (rawLog !== null) {
-            source = pollFailures.length ? `${rawLog}\n${pollFailures.join("\n")}` : rawLog;
-          }
-        }
-        if (source) {
-          folded = foldTerminalOutput(source, intent, output.maxBytes, output.originalBytes);
-          if (folded) {
-            session.keepLog = true;
-            this.retainedLogs.add(session.logPath);
-          }
-        }
-      }
+    const finalize = async ({
+      exitCode,
+      cancelled,
+      outputClosed = false,
+    }: { exitCode?: number; cancelled?: boolean; outputClosed?: boolean } = {}): Promise<TerminalOutput> => {
+      const folded = await this.maybeFoldOutput(session, output, pollFailures, {
+        cancelled,
+        logAvailable,
+        outputClosed,
+      });
       const completed = result({ exitCode, cancelled, final: true });
       session.deliveredBytes += output.originalBytes;
       if (folded) modelDisplays.set(completed, folded);
@@ -498,12 +612,22 @@ export class TerminalRuntime {
         // Re-arm when the poll introduces an earlier exit, quiet or update deadline.
         if (waitUntil > Math.min(session.exitDeadline ?? Infinity, quietDeadline ?? Infinity, nextUpdateDeadline())) continue;
         await wait.promise;
-      } finally { wait.stop(); }
+      } finally {
+        wait.stop();
+      }
     }
   }
 
   /** An abort rejects with the signal's reason only before launch; afterwards it resolves with cancelled=true. */
-  async exec(options: { cmd: string; cwd: string; tty?: boolean; yield_time_ms?: number; max_output_tokens?: number; signal?: AbortSignal; update?: (output: TerminalOutput) => void }): Promise<TerminalOutput> {
+  async exec(options: {
+    cmd: string;
+    cwd: string;
+    tty?: boolean;
+    yield_time_ms?: number;
+    max_output_tokens?: number;
+    signal?: AbortSignal;
+    update?: (output: TerminalOutput) => void;
+  }): Promise<TerminalOutput> {
     const started = performance.now();
     validateUnicode(options.cmd, "cmd");
     validateUnicode(options.cwd, "cwd");
@@ -515,8 +639,12 @@ export class TerminalRuntime {
       const signals = [this.fastShutdown.signal, timeout];
       if (options.signal) signals.push(options.signal);
       const request = tryExecuteFastPath(options.cmd, options.cwd, {
-        fs: () => this.getFs(), maxTokens: options.max_output_tokens, signal: AbortSignal.any(signals),
-        outputDirectory: this.outputDirectory, allocLogId: () => this.allocId(), retainLog: path => this.retainedLogs.add(path),
+        fs: () => this.getFs(),
+        maxTokens: options.max_output_tokens,
+        signal: AbortSignal.any(signals),
+        outputDirectory: this.outputDirectory,
+        allocLogId: () => this.allocId(),
+        retainLog: (path) => this.retainedLogs.add(path),
       });
       this.fastRequests.add(request);
       try {
@@ -525,7 +653,9 @@ export class TerminalRuntime {
       } catch (error) {
         options.signal?.throwIfAborted();
         if (!timeout.aborted || this.stopped) throw error;
-      } finally { this.fastRequests.delete(request); }
+      } finally {
+        this.fastRequests.delete(request);
+      }
       options.signal?.throwIfAborted();
     }
     const session = await this.open(options.cmd, options.cwd, options.tty ?? false, options.signal);
@@ -533,38 +663,48 @@ export class TerminalRuntime {
       // Acquire the initial session lock BEFORE revealing session_id via update(),
       // so a listener that triggers write() cannot preempt exec's first collect or stall yield_time_ms=0.
       return await withLock(this.locks, session.id, undefined, () => {
-        options.update?.({
-          wall_time_seconds: Math.round((performance.now() - started) / 100) / 10,
-          output: "",
-          session_id: session.id,
-          original_token_count: 0,
-        });
+        options.update?.(emptyRunningOutput(session.id, started));
         const remainingMs = Math.max(0, deadline - performance.now());
-        return this.collect(session, started, remainingMs, options.max_output_tokens, options.signal, { settleOutput: session.tty && options.yield_time_ms === undefined, polling: true, update: options.update });
+        return this.collect(session, started, remainingMs, options.max_output_tokens, options.signal, {
+          settleOutput: session.tty && options.yield_time_ms === undefined,
+          polling: true,
+          update: options.update,
+        });
       });
-    } finally { session.busy = false; session.lastUsed = performance.now(); }
+    } finally {
+      session.busy = false;
+      session.lastUsed = performance.now();
+    }
   }
 
   /** An abort rejects with the signal's reason only before the session is reached; afterwards it resolves with cancelled=true. */
-  async write(options: { session_id: number; chars?: string; interrupt?: boolean; yield_time_ms?: number; max_output_tokens?: number; signal?: AbortSignal; update?: (output: TerminalOutput) => void }): Promise<TerminalOutput> {
+  async write(options: {
+    session_id: number;
+    chars?: string;
+    interrupt?: boolean;
+    yield_time_ms?: number;
+    max_output_tokens?: number;
+    signal?: AbortSignal;
+    update?: (output: TerminalOutput) => void;
+  }): Promise<TerminalOutput> {
     const started = performance.now();
     options.signal?.throwIfAborted();
-    if (options.interrupt && options.chars) throw new Error("Use interrupt=true without chars, or supply chars for input.");
-    const chars = options.interrupt ? "\u0003" : options.chars ?? "";
+    if (options.interrupt && options.chars) {
+      throw new Error("Use interrupt=true without chars, or supply chars for input.");
+    }
+    const chars = options.interrupt ? "\u0003" : (options.chars ?? "");
     validateUnicode(chars, "chars");
     const session = this.sessions.get(options.session_id);
     if (!session) return this.completedResult(options.session_id, started, chars);
-    const yieldMs = Math.min(MAX_WAIT_MS, Math.max(0, options.yield_time_ms ?? (chars ? 250 : session.tty ? 1000 : DEFAULT_COLLECT_MS)));
+    const yieldMs = Math.min(
+      MAX_WAIT_MS,
+      Math.max(0, options.yield_time_ms ?? (chars ? 250 : session.tty ? 1000 : DEFAULT_COLLECT_MS)),
+    );
     const deadline = started + yieldMs;
     // A zero-wait pure poll yields immediately when another caller already owns this session's lock,
     // without queuing behind a long collector or draining bytes after its budget expired.
     if (!chars && yieldMs === 0 && this.locks.has(session.id)) {
-      return {
-        wall_time_seconds: Math.round((performance.now() - started) / 100) / 10,
-        output: "",
-        session_id: session.id,
-        original_token_count: 0,
-      };
+      return emptyRunningOutput(session.id, started);
     }
     const interrupt = chars === "\u0003";
     let pendingInput = chars.length > 0;
@@ -616,28 +756,25 @@ export class TerminalRuntime {
           }
           const collectDeadline = !chars || options.yield_time_ms !== undefined ? deadline : performance.now() + yieldMs;
           if (collectDeadline > performance.now()) {
-            options.update?.({
-              wall_time_seconds: Math.round((performance.now() - started) / 100) / 10,
-              output: "",
-              session_id: session.id,
-              original_token_count: 0,
-              ...(interruptSent ? { interrupt_sent: true } : {}),
-            });
+            options.update?.(emptyRunningOutput(session.id, started, interruptSent));
           }
           const collectMs = Math.max(0, collectDeadline - performance.now());
-          return await this.collect(session, started, collectMs, options.max_output_tokens, options.signal, { settleOutput: session.tty && options.yield_time_ms === undefined, polling: !chars, interruptSent, update: options.update });
-        } finally { session.busy = false; session.lastUsed = performance.now(); }
+          return await this.collect(session, started, collectMs, options.max_output_tokens, options.signal, {
+            settleOutput: session.tty && options.yield_time_ms === undefined,
+            polling: !chars,
+            interruptSent,
+            update: options.update,
+          });
+        } finally {
+          session.busy = false;
+          session.lastUsed = performance.now();
+        }
       });
     } catch (error) {
       if (error === LOCK_WAIT_TIMEOUT && !options.signal?.aborted) {
         if (chars) throw new Error(`Timed out waiting for terminal session ${session.id}; no input was sent.`);
         if (this.sessions.get(session.id) !== session) return this.completedResult(session.id, started, chars);
-        return {
-          wall_time_seconds: Math.round((performance.now() - started) / 100) / 10,
-          output: "",
-          session_id: session.id,
-          original_token_count: 0,
-        };
+        return emptyRunningOutput(session.id, started);
       }
       throw error;
     } finally {
@@ -654,7 +791,7 @@ export class TerminalRuntime {
       throw new Error(`Terminal session ${id} ${status}. Start a new command with exec_command.`);
     }
     return {
-      wall_time_seconds: Math.round((performance.now() - started) / 100) / 10,
+      wall_time_seconds: wallSeconds(started),
       output: "",
       exit_code: completed.exitCode,
       original_token_count: 0,
@@ -710,7 +847,9 @@ export class TerminalRuntime {
         this.child.stdin.destroy();
         this.child.stdout.destroy();
         this.child.stderr.destroy();
-        Promise.all([this.fs?.dispose(), Promise.allSettled(this.fastRequests)]).then(() => this.finishLogs()).then(resolve, reject);
+        Promise.all([this.fs?.dispose(), Promise.allSettled(this.fastRequests)])
+          .then(() => this.finishLogs())
+          .then(resolve, reject);
       };
       this.child.once("exit", finish);
       this.child.once("close", finish);

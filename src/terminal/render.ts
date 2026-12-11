@@ -1,6 +1,6 @@
 import { truncateToVisualLines, type AgentToolResult, type KeybindingHints, type Theme, type ThemeBg, type ThemeColor, type ToolRenderResultOptions } from "@earendil-works/pi-coding-agent";
 import { Box, Spacer, Text, truncateToWidth, visibleWidth, type Component } from "@earendil-works/pi-tui";
-import type { TerminalOutput } from "./runtime.ts";
+import { MAX_WAIT_MS, type TerminalOutput } from "./runtime.ts";
 
 const SESSION_COLORS: ThemeColor[] = ["mdLink", "accent", "syntaxFunction", "syntaxVariable", "syntaxString"];
 type Tone = "pending" | "success" | "error";
@@ -75,7 +75,6 @@ function isOutput(details: unknown): details is TerminalOutput {
 }
 
 const SPINNER = ["◐", "◓", "◑", "◒"] as const;
-const MAX_WAIT_MS = 300_000;
 
 export function statusLine(output: TerminalOutput, theme: Theme, options?: { live?: boolean; waitMs?: number }): string {
   const live = Boolean(options?.live);

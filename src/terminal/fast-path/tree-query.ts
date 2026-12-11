@@ -6,6 +6,7 @@ import type {
   SpillOptions,
   SpillResult,
   TreeQueryEntry,
+  TreeQueryOptions,
 } from "../fs-types.ts";
 import { supported } from "../shell-lexer.ts";
 import {
@@ -15,7 +16,8 @@ import {
   stripPredicateForRust,
 } from "../shell-predicates.ts";
 import type { ShellPlan, Source, Target } from "../shell-plan.ts";
-import { filterProcess, scalar, type Row } from "../shell-render.ts";
+import { filterProcess } from "../shell-pwsh-render.ts";
+import { scalar, type Row } from "../shell-render.ts";
 import type { Stage } from "../shell-stages.ts";
 import {
   collate,
@@ -208,27 +210,34 @@ function pushTree(
     grouped = true;
     stages.shift();
   }
-  if (
-    (o.mode ?? "entries") === "entries" &&
-    o.tail === undefined &&
-    o.limit !== undefined &&
-    o.limit > 0 &&
-    !source.listing &&
-    ((source.style === "gci" && o.powershell_order && (!o.sort_by || o.sort_by === "none")) ||
-      ((source.style === "rg-files" || source.style === "fd") &&
-        !o.powershell_order &&
-        !o.directory_order &&
-        !o.sort_directory_names &&
-        (!o.sort_by || o.sort_by === "none")) ||
-      (source.style === "find" &&
-        !o.powershell_order &&
-        !o.directory_order &&
-        !o.sort_directory_names &&
-        o.sort_by === "traversal"))
-  ) {
+  if (canEarlyStopTreeQuery(source, o)) {
     o.early_stop = true;
   }
   return { o, counted, aggregate, grouped, multiBudget };
+}
+function canEarlyStopTreeQuery(
+  source: Extract<Source, { op: "tree" }>,
+  o: TreeQueryOptions,
+): boolean {
+  if (
+    (o.mode ?? "entries") !== "entries" ||
+    o.tail !== undefined ||
+    o.limit === undefined ||
+    o.limit <= 0 ||
+    source.listing
+  ) {
+    return false;
+  }
+  if (source.style === "gci") {
+    return Boolean(o.powershell_order) && (!o.sort_by || o.sort_by === "none");
+  }
+  if (o.powershell_order || o.directory_order || o.sort_directory_names) {
+    return false;
+  }
+  if (source.style === "rg-files" || source.style === "fd") {
+    return !o.sort_by || o.sort_by === "none";
+  }
+  return source.style === "find" && o.sort_by === "traversal";
 }
 function selectsGroupScalars(stages: Stage[]): boolean {
   for (const s of stages) {
@@ -423,16 +432,7 @@ export async function tree(
       options.skip = 0;
       options.limit = options.limit !== undefined ? Math.min(options.limit, remainingBudget) : remainingBudget;
       options.max_collect = Math.max(options.max_collect ?? 0, Math.min(2_000_000, options.limit));
-      if (
-        !source.listing &&
-        ((source.style === "gci" && options.powershell_order && (!options.sort_by || options.sort_by === "none")) ||
-          ((source.style === "rg-files" || source.style === "fd") &&
-            !options.powershell_order &&
-            !options.directory_order &&
-            !options.sort_directory_names &&
-            (!options.sort_by || options.sort_by === "none")) ||
-          (source.style === "find" && options.sort_by === "traversal"))
-      ) {
+      if (canEarlyStopTreeQuery(source, options)) {
         options.early_stop = true;
       }
     }
