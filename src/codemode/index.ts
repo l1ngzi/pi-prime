@@ -3,20 +3,18 @@ import { createCodemodeExtension, type AgentToolResult, type AgentToolUpdateCall
 import { closestToolNames, compactArgumentError, scriptDiagnostic, toolErrorHint } from "../tool-diagnostics.ts";
 import { configureToolMode, defaultToolOptions } from "../tool-mode.ts";
 import {
-	activeWaiter, addUsage, discoveryContext, maxCodemodeWorkers, runningStatusResult, scriptPreview, waitForJob,
-	type BackgroundJob, type JobState, type JobTombstone, type JobWaiter,
+	addUsage, discoveryContext, maxCodemodeWorkers, runningStatusResult, scriptPreview, waitForJob,
+	type BackgroundJob, type JobTombstone, type JobWaiter,
 } from "./jobs.ts";
 import {
-	alignTruncation, buildForwardCode, CANCEL_SETTLE_GRACE_MS, CODEMODE_OPTIONS_PREFIX, DEFAULT_CODEMODE_YIELD_MS,
-	MAX_RETAINED_JOBS, parsePrimeOptions, scriptDescription, type ParsedCode,
+	alignTruncation, buildForwardCode, CANCEL_SETTLE_GRACE_MS, CODEMODE_OPTIONS_PREFIX,
+	MAX_RETAINED_JOBS, parsePrimeOptions, scriptDescription,
 } from "./options.ts";
 import {
 	awaitPendingCalls, formatWallSeconds, inFlight, nestedReport, scriptIdentifier,
-	withSessionManager, wrapScript, type Receipt,
+	wrapScript, type Receipt,
 } from "./receipt.ts";
 import { formatOutput, formatTerminalCall } from "./render.ts";
-
-export { DEFAULT_CODEMODE_YIELD_MS };
 
 // Replaces Pi's built-in codemode automatically; disable "-builtin:codemode" to silence the startup notice.
 export default function codemode(pi: ExtensionAPI): void {
@@ -528,7 +526,7 @@ export default function codemode(pi: ExtensionAPI): void {
 							&& (t.exposure === "deferred" || (mode.mode === "on" && t.exposure === "direct"))).map(t => t.name));
 						const receipt: Receipt = { direct, calls: [], completedSessions: new Set() };
 						const nested = ctx?.tools ? discoveryContext(ctx, receipt) : undefined;
-						const result = await tool.execute(id, { ...input, code: wrapScript(input.code, nested, pi) }, signal, onUpdate, nested ?? (ctx && withSessionManager(ctx)));
+						const result = await tool.execute(id, { ...input, code: wrapScript(input.code, nested, pi) }, signal, onUpdate, nested ?? ctx);
 						return attachPendingSessionUsage(await finalizeScriptResult(result, input.code, receipt, ctx), epoch);
 					}
 
@@ -712,7 +710,7 @@ export default function codemode(pi: ExtensionAPI): void {
 								{ ...input, code: wrappedCode },
 								job.controller.signal,
 								liveUpdate,
-								nested ?? (ctx && withSessionManager(ctx)),
+								nested ?? ctx,
 							);
 							const finalized = await finalizeScriptResult(raw, input.code, receipt, ctx);
 							job.finalResult = finalized;

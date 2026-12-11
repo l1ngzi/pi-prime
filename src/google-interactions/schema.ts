@@ -1,6 +1,6 @@
-import { clampThinkingLevel, type GoogleCompat, type ModelThinkingLevel, type Tool } from "@earendil-works/pi-ai";
+import { clampThinkingLevel, type ModelThinkingLevel, type Tool } from "@earendil-works/pi-ai";
 import {
-	geminiMajorVersion, isRecord, normalizedModelKey,
+	geminiMajorVersion, isRecord,
 	type ChatModel, type GoogleInteractionsThinkingLevel, type WireFunctionTool,
 } from "./types.ts";
 
@@ -30,7 +30,7 @@ function allowsNull(schema: unknown): boolean {
 
 class UnsupportedSchema extends Error {}
 
-export function makeStrict(schema: unknown): void {
+function makeStrict(schema: unknown): void {
 	if (!isRecord(schema)) throw new UnsupportedSchema("boolean schemas are unsupported");
 	const key = unsupportedStrictKeys.find(key => schema[key] !== undefined);
 	if (key) throw new UnsupportedSchema(`${key} schemas are unsupported`);

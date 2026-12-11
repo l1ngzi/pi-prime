@@ -5,7 +5,7 @@ import { channel } from "node:diagnostics_channel";
 import { existsSync } from "node:fs";
 import { mkdir, mkdtemp, readFile, rm, symlink, utimes, writeFile } from "node:fs/promises";
 import { EOL, homedir, tmpdir } from "node:os";
-import { basename, dirname, join, resolve, sep, delimiter } from "node:path";
+import { basename, delimiter, dirname, join, resolve } from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { planFastPath, tryExecuteFastPath } from "../src/terminal/fast-path.ts";

@@ -37,10 +37,9 @@ export const GENERIC_SK_RE = /\bsk-(?=[A-Za-z0-9]*[A-Za-z])(?=[A-Za-z0-9]*\d)[A-
 // End-of-line anchor matches both standalone PEM headers and multiline JS template literals
 // (``const k = `-----BEGIN PRIVATE KEY-----``), while ignoring single-line string constants
 // like `const header = "-----BEGIN PRIVATE KEY-----";` that have trailing quotes/semicolons.
-export const PEM_BEGIN_RE = /-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----/;
+const PEM_BEGIN_RE = /-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----/;
 export const PEM_END_RE = /-----END [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----/;
 export const PEM_BEGIN_LINE_RE = /-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----[ \t]*$/;
-export const PEM_END_LINE_RE = /-----END [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----/;
 
 // Optional edit-diff line prefix: consume ONLY the single separator space after line numbers
 // so YAML / source indentation on the line body is preserved intact.
@@ -83,33 +82,33 @@ export const CLI_FLAG_UNQUOTED_RE =
 	/(--(?:password|passwd|passphrase|token|api-key|apikey|secret|client-secret|access-token|auth-token|private-key)(?:=|[ \t]+))(?!["']|\[REDACTED\])([^\s"'\\\x00-\x1f]+)/gi;
 
 // Webhook URLs are bearer credentials despite ending in `_URL` / `Url`.
-export const WEBHOOK_URL_KEY_RE = /(?:^|[_-])webhook[_-]?url$|webhookUrl$/i;
+const WEBHOOK_URL_KEY_RE = /(?:^|[_-])webhook[_-]?url$|webhookUrl$/i;
 
 // Core sensitive identifier patterns (for env vars, JSON/YAML/TOML keys, PowerShell env tables).
 // Note: `session_id` / `sessionId` is excluded from generic KV because terminal outputs use numeric `session_id`.
-export const SENSITIVE_KEY_PART_RE =
+const SENSITIVE_KEY_PART_RE =
 	/(?:^|[_-])(?:api[_-]?key|secret|pass(?:word|wd|phrase)?|private[_-]?key|access[_-]?key|auth[_-]?token|access[_-]?token|refresh[_-]?token|bearer[_-]?token|id[_-]?token|session[_-]?token|client[_-]?secret|signing[_-]?key|encryption[_-]?key|master[_-]?key|webhook[_-]?secret|credential|cookie|jwt|token|pat|authorization)(?:$|[_-])/i;
-export const CAMEL_SENSITIVE_KEY_RE =
+const CAMEL_SENSITIVE_KEY_RE =
 	/(?:apiKey|secretKey|clientSecret|privateKey|accessKey|signingKey|encryptionKey|masterKey|webhookSecret|authToken|accessToken|refreshToken|bearerToken|idToken|sessionToken|password|passwd|passphrase|secret|credential|cookie|token|authorization)$/i;
 
 // Word-boundary benign metadata suffixes: separate snake/kebab (case-insensitive) and camelCase (case-sensitive!)
 // so uppercase `GITHUB_PAT` is NOT misclassified as ending in `at`.
-export const BENIGN_DELIM_SUFFIX_RE =
+const BENIGN_DELIM_SUFFIX_RE =
 	/[_-](?:count|tokens|limit|max|min|length|len|size|timeout|ms|seconds|ttl|mode|type|kind|format|header|env|var|name|path|file|dir|directory|ext|prefix|suffix|enabled|disabled|required|optional|prompt|hint|label|description|title|message|error|status|code|state|index|offset|port|host|hostname|url|uri|endpoint|domain|region|version|algo|algorithm|expires|expiry|at|date|time|age|duration|retry|retries|interval|check|valid|verified|present|missing|exists|found|set|redacted|masked)$/i;
-export const BENIGN_CAMEL_SUFFIX_RE =
+const BENIGN_CAMEL_SUFFIX_RE =
 	/[a-z](?:Count|Tokens|Limit|Max|Min|Length|Len|Size|Timeout|Ms|Seconds|Ttl|Mode|Type|Kind|Format|Header|Env|Var|Name|Path|File|Dir|Directory|Ext|Prefix|Suffix|Enabled|Disabled|Required|Optional|Prompt|Hint|Label|Description|Title|Message|Error|Status|Code|State|Index|Offset|Port|Host|Hostname|Url|Uri|Endpoint|Domain|Region|Version|Algo|Algorithm|Expires|Expiry|At|Date|Time|Age|Duration|Retry|Retries|Interval|Check|Valid|Verified|Present|Missing|Exists|Found|Set|Redacted|Masked)$/;
 
-export const PLACEHOLDER_RE =
+const PLACEHOLDER_RE =
 	/^(?:true|false|null|undefined|none|nil|nan|0|1|[-=_~]{2,}|\*{2,}|•{2,}|\.{3,}|\[redacted\]|<[^>]+>|\[[^\]]+\]|\$\{?[\w.-]+\}?|%[\w.-]+%|\{\{[^}]+\}\}|your[_-]?[a-z0-9_-]*|replace[_-]?me|changeme|placeholder|example|dummy|sample|todo|xxx+)$/i;
 
 export const CODE_TYPE_OR_EXPR_RE =
 	/^(?:string|number|boolean|unknown|any|void|never|object|bigint|symbol|true|false|null|undefined)(?:\[\]|\s*\|\s*(?:string|number|boolean|unknown|any|void|never|null|undefined))*$|^(?:process\.env|env|ctx|args|options|config|params|this|req|res|headers|settings|secrets?)\.[A-Za-z0-9_$.?-]+$|^[A-Za-z_$][A-Za-z0-9_$]*(?:\.[A-Za-z_$][A-Za-z0-9_$]*)*\([^)]*\)$/;
-export const CODE_STATEMENT_RE =
+const CODE_STATEMENT_RE =
 	/^(?:await|new|return|typeof|void|delete|yield|throw|function|async)\b|=>|===|!==|&&|\|\||\?\./;
 export const TS_TYPE_ANNOTATION_RE = /^[A-Z][A-Za-z0-9_]*(?:<[^<>]+>)?(?:\[\])?(?:[ \t]*\|[ \t]*(?:[A-Z][A-Za-z0-9_]*|string|number|boolean|null|undefined))*$/;
 
 // Filesystem path heuristic for live env filtering (avoids falsely discarding Base64 secrets starting with `/`).
-export const FS_PATH_RE =
+const FS_PATH_RE =
 	/^(?:[A-Za-z]:[\\/]|\\\\[^\\]+\\|\/(?:etc|usr|var|tmp|home|root|opt|bin|sbin|lib|lib64|srv|mnt|media|proc|sys|dev|run|Users|Volumes|Applications|Library|System|private)(?:\/|$))/;
 
 // Single-line KV patterns (horizontal whitespace `[ \t]*` only — never crosses newlines!).
@@ -220,12 +219,3 @@ export function redactInlinePem(line: string): string {
 	}
 	return out;
 }
-
-/**
- * Exact O(N) zero-precision-loss JSON token redactor.
- * - Preserves 64-bit integer literals verbatim (no IEEE-754 rounding via JSON.parse/stringify).
- * - Preserves original formatting, whitespace, and arbitrary nesting depth.
- * - Redacts sensitive string and numeric fields by key name, and runs linear text redaction on
- *   decoded non-sensitive string values (so embedded `\n`, URLs, and env tables are redacted cleanly).
- * Returns `null` if the input is not valid JSON so callers fall through to linear text scanning.
- */

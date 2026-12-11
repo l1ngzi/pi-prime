@@ -1,6 +1,6 @@
 import { isAbsolute, relative } from "node:path";
 import { createEditToolDefinition, generateDiffString, generateUnifiedPatch, type EditToolDetails, type EditToolInput, type ExtensionAPI } from "@earendil-works/pi-coding-agent";
-import { decodeUtf8Text, mutateFile, openRegularForRead, resolveFilePath, validateWritePath, validateWriteText, writeTextFile, type FileMutationOutcome } from "./file-contract.ts";
+import { decodeUtf8Text, mutateFile, openRegularForRead, resolveFilePath, validateWritePath, validateWriteText, writeTextFile, type FileIdentity, type FileMutationOutcome } from "./file-contract.ts";
 
 export type Edit = EditToolInput["edits"][number];
 const toLF = (text: string) => text.replace(/\r\n?/g, "\n");
@@ -320,7 +320,7 @@ export default function edit(pi: ExtensionAPI): void {
 			return mutateFile(absolute, async () => {
 				signal?.throwIfAborted();
 				const { handle } = await openRegularForRead(absolute, "edit");
-				let readStats!: { dev: bigint; ino: bigint; size: bigint; mtimeNs: bigint };
+				let readStats!: FileIdentity;
 				let bytes!: Buffer;
 				try {
 					const st = await handle.stat({ bigint: true });

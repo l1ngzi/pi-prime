@@ -100,7 +100,7 @@ async function collect(stream: AssistantMessageEventStream) {
 
 async function register(registration: typeof google = google): Promise<Provider> {
 	let provider!: Provider;
-	await registration({ registerProvider: (value: Provider) => { provider = value; } } as ExtensionAPI);
+	await registration({ registerProvider: (value: Provider) => { provider = value; }, on() {} } as unknown as ExtensionAPI);
 	return provider;
 }
 

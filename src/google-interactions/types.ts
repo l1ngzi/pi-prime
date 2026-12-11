@@ -1,5 +1,5 @@
 import type {
-	Api, AssistantMessage, GoogleOptions, ImageContent, Model, StreamOptions, TextContent, Tool, ToolCall, Usage,
+	Api, GoogleOptions, ImageContent, Model, StreamOptions, TextContent, Tool, ToolCall,
 } from "@earendil-works/pi-ai";
 
 export const GOOGLE_INTERACTIONS_API = "google-interactions" as const;
@@ -28,9 +28,9 @@ export type WireText = { type: "text"; text: string };
 export type WireImage = { type: "image"; mime_type: string; data: string };
 export type Subcontent = WireText | WireImage;
 export type WireFunctionTool = { type: "function"; name: string; description: string; parameters: unknown };
-export type WireToolSearchTool = { type: "tool_search"; execution: "client"; name: string; description: string; parameters: unknown };
+type WireToolSearchTool = { type: "tool_search"; execution: "client"; name: string; description: string; parameters: unknown };
 export type WireTool = WireFunctionTool | WireToolSearchTool;
-export type WireToolRef = { type: "function"; name: string };
+type WireToolRef = { type: "function"; name: string };
 export type FunctionResultItem = Subcontent | WireFunctionTool;
 export type Step =
 	| { type: "system_input"; content?: WireText[]; added_tools?: WireFunctionTool[]; removed_tools?: WireToolRef[] }
@@ -137,7 +137,7 @@ export interface HydrationSummary {
 	recoveredText: number;
 }
 
-export interface WireError {
+interface WireError {
 	message?: string;
 	code?: string | number;
 }
@@ -156,13 +156,6 @@ export interface StreamEvent {
 	usage?: TokenUsage;
 	metadata?: { total_usage?: TokenUsage };
 }
-
-const probeError = (errorMessage: string): AssistantMessage => ({
-	role: "assistant", api: GOOGLE_INTERACTIONS_API, provider: "google", model: "", content: [],
-	usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
-	stopReason: "error", errorMessage, timestamp: 0,
-});
-
 
 export function canonicalJson(value: unknown): string {
 	if (Array.isArray(value)) return `[${value.map(canonicalJson).join(",")}]`;
@@ -202,5 +195,3 @@ export interface DisabledFeatures { clientToolSearch?: boolean; systemInput?: bo
 export function stepText(parts?: Subcontent[]): string {
 	return (parts ?? []).filter((part): part is WireText => part.type === "text").map(part => part.text).join("");
 }
-
-export type ResetOutputFn = (output: AssistantMessage, usage: Usage) => void;

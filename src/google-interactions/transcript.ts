@@ -2,17 +2,17 @@ import { createHash } from "node:crypto";
 import {
 	contentText, getCurrentTools, getToolStateChanges, renderSystemMessageUpdate,
 	type AssistantMessage, type GoogleCompat, type Message, type ModelThinkingLevel,
-	type SystemMessage, type ThinkingContent, type Tool, type ToolCall, type ToolResultMessage,
+	type SystemMessage, type Tool, type ToolResultMessage,
 } from "@earendil-works/pi-ai";
 import { budgetLevel, thinkingLevel, toolParameters, toWireFunctionTool } from "./schema.ts";
 import {
 	cleanText, geminiMajorVersion, isAgentModel, isRecord, subcontent, wireText,
 	type ChatModel, type FeatureCaps, type FunctionResultItem, type GoogleInteractionsThinkingLevel,
-	type PlannedTranscript, type RequestOptions, type Step, type Subcontent, type WireFunctionTool,
-	type WireImage, type WireText, type WireTool, type WireToolRef,
+	type PlannedTranscript, type RequestOptions, type Step, type WireFunctionTool,
+	type WireImage, type WireText, type WireTool,
 } from "./types.ts";
 
-export const MAX_ORIGIN_ENTRIES = 10_000;
+const MAX_ORIGIN_ENTRIES = 10_000;
 const AMBIGUOUS_ORIGIN = Symbol("ambiguous_origin");
 const messageOrigins = new WeakMap<AssistantMessage, string>();
 export const responseOrigins = new Map<string, string | typeof AMBIGUOUS_ORIGIN>();
@@ -35,7 +35,7 @@ export function rememberOrigin(message: AssistantMessage, origin: string): void 
 	recordResponseOrigin(responseFingerprint(message), origin);
 }
 
-export function sameInteractionOrigin(model: ChatModel, targetOrigin: string, message: AssistantMessage): boolean {
+function sameInteractionOrigin(model: ChatModel, targetOrigin: string, message: AssistantMessage): boolean {
 	if (message.provider !== model.provider || message.api !== model.api) return false;
 	const direct = messageOrigins.get(message);
 	if (direct !== undefined) return direct === targetOrigin;
@@ -98,7 +98,7 @@ interface TranscriptEmitOptions {
 	injectedByResultIdx?: ReadonlyMap<number, WireFunctionTool[]>;
 }
 
-export function transcriptSteps(model: ChatModel, targetOrigin: string, messages: Message[], emit: TranscriptEmitOptions = {}): Step[] {
+function transcriptSteps(model: ChatModel, targetOrigin: string, messages: Message[], emit: TranscriptEmitOptions = {}): Step[] {
 	const vision = model.input.includes("image");
 	const inlineImages = (geminiMajorVersion(model) ?? 3) >= 3;
 	const steps: Step[] = [], deferredImages: WireImage[] = [];
@@ -172,15 +172,6 @@ export function transcriptSteps(model: ChatModel, targetOrigin: string, messages
 	finishResults();
 	return steps;
 }
-
-// Pi's strict sampling subset. Only schema positions are visited: property names and literal
-// data in default, examples and enum can themselves contain words like "const" or "$ref".
-const unsupportedStrictKeys = ["$ref", "$defs", "definitions", "allOf", "oneOf", "patternProperties", "dependentSchemas",
-	"dependencies", "unevaluatedProperties", "propertyNames", "contains", "prefixItems", "not", "if", "then", "else"];
-const nameMaps = new Set(["properties", "patternProperties", "$defs", "definitions", "dependentSchemas", "dependencies"]);
-const subschemas = new Set(["additionalProperties", "unevaluatedProperties", "propertyNames", "items", "prefixItems", "additionalItems",
-	"unevaluatedItems", "contains", "allOf", "anyOf", "oneOf", "not", "if", "then", "else", "contentSchema"]);
-
 
 function systemStateText(contentParts: readonly string[], sections: ReadonlyMap<string, string>): string {
 	const parts = [contentParts.join("\n\n"), ...sections.values()].filter(part => part.length > 0);

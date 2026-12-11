@@ -80,7 +80,7 @@ export type TerminalOutput = {
   termination_reason?: "ctrl_c";
 };
 
-export type TerminalSessionInfo = {
+type TerminalSessionInfo = {
   session_id: number;
   command: string;
   cwd: string;
@@ -88,7 +88,7 @@ export type TerminalSessionInfo = {
   status: "running" | "exited";
   exit_code: number | null;
 };
-export type TerminalCloseStatus = "termination_requested" | "root_exited" | "already_closed" | "unconfirmed";
+type TerminalCloseStatus = "termination_requested" | "root_exited" | "already_closed" | "unconfirmed";
 
 interface Session {
   id: number;
@@ -411,15 +411,11 @@ export class TerminalRuntime {
           source = output.text;
         } else if (session.deliveredBytes === 0 && outputClosed) {
           // Pin the log before awaiting disk I/O so a concurrent close() cannot unlink it mid-read.
-          const prevKeepLog = session.keepLog;
           session.keepLog = true;
           this.retainedLogs.add(session.logPath);
           const rawLog = await readBoundedLog(session.logPath, MAX_FOLD_LOG_BYTES);
           if (rawLog !== null) {
             source = pollFailures.length ? `${rawLog}\n${pollFailures.join("\n")}` : rawLog;
-          } else if (!prevKeepLog && !output.truncated && this.sessions.get(session.id) === session) {
-            session.keepLog = false;
-            this.retainedLogs.delete(session.logPath);
           }
         }
         if (source) {

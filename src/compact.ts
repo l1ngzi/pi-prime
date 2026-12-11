@@ -2,7 +2,7 @@ import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { clampThinkingLevel, contentText, normalizeContext, retryAssistantCall, uuidv7, type Api, type ModelThinkingLevel, type Usage } from "@earendil-works/pi-ai";
-import { buildSessionProjection, convertToLlm, getAgentDir, getLatestCompactionEntry, serializeConversation, type CompactionEntry, type ExtensionAPI, type ProjectedSessionEntry, type SessionBeforeCompactEvent, type SessionManager } from "@earendil-works/pi-coding-agent";
+import { buildSessionProjection, convertToLlm, getAgentDir, getLatestCompactionEntry, serializeConversation, type CompactionEntry, type ExtensionAPI, type ProjectedSessionEntry, type SessionBeforeCompactEvent } from "@earendil-works/pi-coding-agent";
 import { constraintFooter, savedConstraints } from "./constraint-memory.ts";
 import { GOOGLE_INTERACTIONS_API, withGoogleThinkingDefaults } from "./google-interactions-api.ts";
 import { toolResultText } from "./history-text.ts";
@@ -467,24 +467,9 @@ ${event.customInstructions ? `Additional compaction instructions:\n${event.custo
 			return fallback(error);
 		} finally {
 			if (!usageInCompaction && usage && (usage.totalTokens || usage.input || usage.output || usage.cacheRead || usage.cacheWrite || usage.cost.total)) {
-				let recorded = false;
-				let appendError: unknown;
-				if (typeof pi.appendUsage === "function") {
-					try {
-						pi.appendUsage({ kind: "compaction", provider: requestModel.provider, model: requestModel.id, usage, note: "Compaction summary was not used" });
-						recorded = true;
-					} catch (err) { appendError = err; }
-				}
-				if (!recorded) {
-					const ledger = ctx.sessionManager as typeof ctx.sessionManager & Partial<Pick<SessionManager, "appendUsage">>;
-					if (typeof ledger.appendUsage === "function") {
-						try {
-							ledger.appendUsage("compaction", requestModel.provider, requestModel.id, usage, "Compaction summary was not used");
-							recorded = true;
-						} catch (err) { appendError ??= err; }
-					}
-				}
-				if (!recorded && appendError) {
+				try {
+					pi.appendUsage({ kind: "compaction", provider: requestModel.provider, model: requestModel.id, usage, note: "Compaction summary was not used" });
+				} catch (appendError) {
 					console.warn(`[compact] Could not record unused compaction usage: ${appendError instanceof Error ? appendError.message : String(appendError)}`);
 				}
 			}

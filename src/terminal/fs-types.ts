@@ -102,7 +102,7 @@ export interface MeasureStats {
   max: number | null;
   avg: number | null;
 }
-export interface GroupRow {
+interface GroupRow {
   key: string;
   count: number;
   total_size: number;

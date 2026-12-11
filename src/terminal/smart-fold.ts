@@ -1,6 +1,6 @@
 import { utf8FloorBoundary } from "./output.ts";
 
-export type CommandIntent = "test" | "poll";
+type CommandIntent = "test" | "poll";
 
 export interface FoldedDisplay {
   text: string;

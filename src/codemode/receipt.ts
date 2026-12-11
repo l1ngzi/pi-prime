@@ -129,7 +129,7 @@ export type NestedCall = {
 	running?: boolean;
 };
 export type Receipt = { direct: ReadonlySet<string>; calls: NestedCall[]; completedSessions: Set<number>; onSettled?: () => void };
-export type NestedOutcome = Awaited<ReturnType<ExtensionToolContext["executeTool"]>>;
+type NestedOutcome = Awaited<ReturnType<ExtensionToolContext["executeTool"]>>;
 
 export const UNKNOWN_OUTCOME = "outcome not yet available; inspect current state before repeating actions";
 // When a script stops awaiting a call, Pi aborts the call without waiting for it to end.
@@ -224,14 +224,6 @@ export function nestedOutcome(name: string, outcome: Pick<NestedOutcome, "result
 	return message ? compactArgumentError(message, name).slice(0, 700) : "call failed";
 }
 
-
-export function withSessionManager(ctx: ExtensionToolContext): ExtensionToolContext {
-	if (ctx.sessionManager && typeof ctx.sessionManager.getSessionId === "function") return ctx;
-	const sessionManager = ctx.sessionManager
-		? Object.assign(Object.create(ctx.sessionManager), { getSessionId: () => undefined })
-		: { getBranch: () => [], getSessionId: () => undefined };
-	return Object.create(ctx, { sessionManager: { value: sessionManager } }) as ExtensionToolContext;
-}
 
 export function formatWallSeconds(startedAt: number): string {
 	return ((performance.now() - startedAt) / 1000).toFixed(1);

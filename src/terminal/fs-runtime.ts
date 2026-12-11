@@ -15,14 +15,14 @@ import type {
   TreeQueryResult,
 } from "./fs-types.ts";
 
-export interface DuRow {
+interface DuRow {
   path: string;
   is_dir: boolean;
   allocated_bytes: number;
   logical_bytes: number;
   file_count: number;
 }
-export interface DuResponse {
+interface DuResponse {
   backend: string;
   path: string;
   allocated_bytes: number;
@@ -34,7 +34,7 @@ export interface DuResponse {
   elapsed_ms: number;
   entries: DuRow[];
 }
-export type ServiceState =
+type ServiceState =
   | "absent"
   | "stopped"
   | "running"
@@ -43,7 +43,7 @@ export type ServiceState =
   | "other_account"
   | "custom"
   | "unknown";
-export type PipeErrorKind = "access_denied" | "busy" | "timeout" | "unavailable";
+type PipeErrorKind = "access_denied" | "busy" | "timeout" | "unavailable";
 
 export interface ServiceStatus {
   supported: boolean;
@@ -65,8 +65,7 @@ export interface ServiceStatus {
 type Operation =
   | ({ op: "tree_query"; path: string } & TreeQueryOptions)
   | ({ op: "shell_grep"; path: string; pattern: string } & ShellGrepOptions)
-  | ({ op: "du"; path: string } & DuOptions)
-  | { op: "service_status" };
+  | ({ op: "du"; path: string } & DuOptions);
 /** Transport failure eligible for Pi's built-in fallback. Operation errors keep their own identity. */
 export class FsBridgeError extends Error {}
 
@@ -208,9 +207,6 @@ export class FsRuntime {
   du(path: string, options: DuOptions = {}, signal?: AbortSignal) {
     return this.request<DuResponse>({ op: "du", path, ...options }, signal);
   }
-  serviceStatus(signal?: AbortSignal) {
-    return this.request<ServiceStatus>({ op: "service_status" }, signal);
-  }
 
   async dispose(): Promise<void> {
     if (this.stopped) return this.closed;
@@ -274,7 +270,7 @@ export function uninstallMftService(binary = resolveBinaryPath()) {
   return serviceCommand(binary, "--uninstall-service");
 }
 
-export interface TerminalConfig {
+interface TerminalConfig {
   mftService: boolean;
 }
 
@@ -345,7 +341,7 @@ export function compareSemver(a: string, b: string): number | null {
   return 0;
 }
 
-export function isStrictAclRestartPending(status: ServiceStatus): boolean {
+function isStrictAclRestartPending(status: ServiceStatus): boolean {
   return Boolean(
     status.reachable &&
       status.version !== null &&
@@ -363,7 +359,7 @@ export function isServiceActive(status: ServiceStatus): boolean {
   return cmp !== null && cmp >= 0;
 }
 
-export function isServiceOutdated(status: ServiceStatus): boolean {
+function isServiceOutdated(status: ServiceStatus): boolean {
   if (!status.reachable || status.version === null || status.version === status.binary_version) {
     return false;
   }
@@ -371,7 +367,7 @@ export function isServiceOutdated(status: ServiceStatus): boolean {
   return cmp !== null && cmp < 0;
 }
 
-export function isServiceNewer(status: ServiceStatus): boolean {
+function isServiceNewer(status: ServiceStatus): boolean {
   if (!status.reachable || status.version === null || status.version === status.binary_version) {
     return false;
   }
@@ -379,12 +375,12 @@ export function isServiceNewer(status: ServiceStatus): boolean {
   return cmp !== null && cmp > 0;
 }
 
-export function isUacCancelledError(error: unknown): boolean {
+function isUacCancelledError(error: unknown): boolean {
   const message = error instanceof Error ? error.message : String(error);
   return /UAC elevation was cancelled by the user|ERROR_CANCELLED|\b1223\b/i.test(message);
 }
 
-export interface ServiceNoticeContext {
+interface ServiceNoticeContext {
   hasUI?: boolean;
   mode?: string;
   ui?: {
@@ -401,7 +397,7 @@ export function isInteractiveTui(
   return Boolean(ctx.hasUI && ctx.mode === "tui" && isTty);
 }
 
-export interface EnsureMftServiceDeps {
+interface EnsureMftServiceDeps {
   platform?: NodeJS.Platform;
   env?: NodeJS.ProcessEnv;
   isTty?: boolean;
@@ -409,7 +405,6 @@ export interface EnsureMftServiceDeps {
   readConfig?: (path: string) => Promise<TerminalConfig>;
   probe?: () => Promise<ServiceStatus>;
   install?: () => Promise<void>;
-  isActive?: () => boolean;
   canStartInstall?: () => boolean;
   signal?: AbortSignal;
 }
@@ -485,7 +480,7 @@ export async function ensureMftService(
   if (platform !== "win32" || !isInteractiveTui(ctx, deps.isTty)) return "skipped";
   if (env.PI_PRIME_FAST_PATH === "0" || env.PI_PRIME_MFT_SERVICE === "0") return "disabled";
 
-  const cancelled = () => Boolean(deps.signal?.aborted || (deps.isActive && !deps.isActive()));
+  const cancelled = () => Boolean(deps.signal?.aborted);
   const notify = (message: string, level: "info" | "warning" | "error") => {
     if (cancelled()) return;
     ctx.ui?.notify(message, level);

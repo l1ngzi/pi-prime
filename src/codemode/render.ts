@@ -2,10 +2,10 @@ import { stripVTControlCharacters } from "node:util";
 import type { CodemodeToolDetails, Theme } from "@earendil-works/pi-coding-agent";
 import { Check } from "typebox/value";
 import { stripTerminalControls, terminalOutputSchema } from "../terminal/output.ts";
-import { formatKeys, isOutput, sessionTag, statusLine, styleOutput } from "../terminal/render.ts";
+import { formatKeys, sessionTag, statusLine, styleOutput } from "../terminal/render.ts";
 import type { TerminalOutput } from "../terminal/runtime.ts";
 
-export type Call = CodemodeToolDetails["calls"][number];
+type Call = CodemodeToolDetails["calls"][number];
 
 const clean = (text: string) => stripTerminalControls(text).replace(/\r/g, "").replace(/[\x00-\x08\x0b\x0c\x0e-\x1f￹-￻]/g, "");
 

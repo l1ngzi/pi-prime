@@ -453,7 +453,7 @@ export function wherePredicate(args: string[], platform: Platform, now = Date.no
   return parse(script ? stripScriptBlockNewlines(tokenize(scriptBlock!.slice(1, -1), platform)) : args);
 }
 
-export interface FindExpression {
+interface FindExpression {
   predicate?: Predicate;
   prune: GlobFilter[];
   listing: boolean;

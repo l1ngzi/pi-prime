@@ -1,6 +1,6 @@
 import { MAX_WAIT_MS } from "../terminal/runtime.ts";
 
-export const DEFAULT_SCRIPT_OUTPUT_TOKENS = 10000;
+const DEFAULT_SCRIPT_OUTPUT_TOKENS = 10000;
 export const DEFAULT_CODEMODE_YIELD_MS = 12_000;
 export const MAX_RETAINED_JOBS = 32;
 export const CANCEL_SETTLE_GRACE_MS = 1500;
@@ -42,9 +42,9 @@ export function scriptDescription(description: string): string {
 
 const MAX_TIMEOUT_MS = 2_147_483_647;
 
-export type ParsedCode =
-	| { kind: "passthrough"; yieldTimeMs: number }
-	| { kind: "script"; yieldTimeMs: number; timeoutMs?: number; maxOutputTokens?: number; hasOptionsHeader: boolean; eol: string; body: string; forwardCode: string }
+type ParsedCode =
+	| { kind: "passthrough" }
+	| { kind: "script"; yieldTimeMs: number; timeoutMs?: number; maxOutputTokens?: number; eol: string; body: string; forwardCode: string }
 	| { kind: "job"; jobId: string; cancel: boolean; yieldTimeMs: number };
 
 function isNonNegSafeInt(value: unknown): value is number {
@@ -79,26 +79,26 @@ function isCommentsAndWhitespaceOnly(text: string): boolean {
 }
 
 export function parsePrimeOptions(code: string): ParsedCode {
-	if (!code.trim()) return { kind: "passthrough", yieldTimeMs: DEFAULT_CODEMODE_YIELD_MS };
+	if (!code.trim()) return { kind: "passthrough" };
 	const lines = code.split("\n");
 	if (lines.some((line, index) => index > 0 && line.trimStart().startsWith(CODEMODE_OPTIONS_PREFIX))) {
-		return { kind: "passthrough", yieldTimeMs: DEFAULT_CODEMODE_YIELD_MS };
+		return { kind: "passthrough" };
 	}
 	const firstLine = lines[0]!.replace(/\r$/, "");
 	const trimmed = firstLine.trimStart();
 	if (!trimmed.startsWith(CODEMODE_OPTIONS_PREFIX)) {
-		return { kind: "script", yieldTimeMs: DEFAULT_CODEMODE_YIELD_MS, hasOptionsHeader: false, eol: "\n", body: code, forwardCode: code };
+		return { kind: "script", yieldTimeMs: DEFAULT_CODEMODE_YIELD_MS, eol: "\n", body: code, forwardCode: code };
 	}
 	const directive = trimmed.slice(CODEMODE_OPTIONS_PREFIX.length).trim();
-	if (!directive) return { kind: "passthrough", yieldTimeMs: DEFAULT_CODEMODE_YIELD_MS };
+	if (!directive) return { kind: "passthrough" };
 	let raw: unknown;
 	try {
 		raw = JSON.parse(directive);
 	} catch {
-		return { kind: "passthrough", yieldTimeMs: DEFAULT_CODEMODE_YIELD_MS };
+		return { kind: "passthrough" };
 	}
 	if (typeof raw !== "object" || raw === null || Array.isArray(raw)) {
-		return { kind: "passthrough", yieldTimeMs: DEFAULT_CODEMODE_YIELD_MS };
+		return { kind: "passthrough" };
 	}
 	const fields = raw as Record<string, unknown>;
 	for (const key of Object.keys(fields)) {
@@ -138,11 +138,11 @@ export function parsePrimeOptions(code: string): ParsedCode {
 		return { kind: "job", jobId: job_id.trim(), cancel: cancel === true, yieldTimeMs };
 	}
 	if (newline === -1 || !body.trim()) {
-		return { kind: "passthrough", yieldTimeMs };
+		return { kind: "passthrough" };
 	}
 	const eol = newline > 0 && code[newline - 1] === "\r" ? "\r\n" : "\n";
 	if (yield_time_ms === undefined) {
-		return { kind: "script", yieldTimeMs, timeoutMs: timeout_ms, maxOutputTokens: max_output_tokens, hasOptionsHeader: true, eol, body, forwardCode: code };
+		return { kind: "script", yieldTimeMs, timeoutMs: timeout_ms, maxOutputTokens: max_output_tokens, eol, body, forwardCode: code };
 	}
 	const upstream: Record<string, unknown> = {};
 	if (max_output_tokens !== undefined) upstream.max_output_tokens = max_output_tokens;
@@ -152,7 +152,6 @@ export function parsePrimeOptions(code: string): ParsedCode {
 		yieldTimeMs,
 		timeoutMs: timeout_ms,
 		maxOutputTokens: max_output_tokens,
-		hasOptionsHeader: true,
 		eol,
 		body,
 		forwardCode: `${CODEMODE_OPTIONS_PREFIX} ${JSON.stringify(upstream)}${eol}${body}`,

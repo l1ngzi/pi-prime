@@ -1,11 +1,11 @@
 import { accessSync, constants, existsSync, statSync } from "node:fs";
 import { readdir, stat } from "node:fs/promises";
-import { basename, delimiter, dirname, extname, join, matchesGlob, relative, resolve, sep } from "node:path";
+import { basename, delimiter, dirname, join, matchesGlob, resolve, sep } from "node:path";
 import type { FsRuntime } from "../fs-runtime.ts";
 import type { MeasureStats, Predicate, TreeQueryEntry, TreeQueryOptions } from "../fs-types.ts";
-import { and, glob, hasNonStandardAsciiCaseLocale, isPsRegexPortable } from "../shell-predicates.ts";
+import { hasNonStandardAsciiCaseLocale, isPsRegexPortable } from "../shell-predicates.ts";
 import type { ShellPlan, Target } from "../shell-plan.ts";
-import { doubleField, field, isDirInfo, scalar, valueText, type Row, type Value } from "../shell-render.ts";
+import { field, isDirInfo, type Row, type Value } from "../shell-render.ts";
 import type { Stage } from "../shell-stages.ts";
 
 export interface Context {
@@ -21,7 +21,7 @@ export const windows = process.platform === "win32";
 export const eol = windows ? "\r\n" : "\n";
 export const MAX_LOG_BYTES = 16 * 1024 * 1024;
 
-export function onPath(name: string, cwd: string): boolean {
+function onPath(name: string, cwd: string): boolean {
   const env = process.env.PATH ?? "";
   return env.split(delimiter).some((d) => {
     const dir = d.replace(/^"|"$/g, "");
@@ -59,9 +59,6 @@ export async function customIgnores(plan: ShellPlan) {
   }
   return false;
 }
-// Obtain the localized diagnostic without repeating a recursive walk.
-// Cache only resolved diagnostics so concurrent callers keep independent AbortSignals and timeouts.
-const missMessages = new Map<string, string>();
 
 export function displayPath(t: Target, rel: string, style: string) {
   const native = windows ? rel.replaceAll("/", sep) : rel;
@@ -107,7 +104,7 @@ const whereFieldMap: Record<string, string> = {
   mode: "Mode",
   extension: "Extension",
 };
-export function psWildcardMatch(
+function psWildcardMatch(
   text: string,
   pattern: string,
   caseSensitive: boolean,
@@ -252,7 +249,7 @@ export function measure(count: number, stats?: MeasureStats, stage?: Extract<Sta
     line: stage?.line,
   };
 }
-export type Select = Extract<Stage, { op: "select" }>;
+type Select = Extract<Stage, { op: "select" }>;
 export function slice<T>(rows: T[], s: Select) {
   if (s.skipLast !== undefined) {
     const start = s.skip ?? 0;
@@ -270,7 +267,7 @@ export function slice<T>(rows: T[], s: Select) {
   if (s.last !== undefined) rows = rows.slice(Math.max(0, rows.length - s.last));
   return rows;
 }
-export function exactValueKey(v: Value): string | undefined {
+function exactValueKey(v: Value): string | undefined {
   if (v === null) return "N";
   if (typeof v === "boolean") return v ? "B1" : "B0";
   if (typeof v === "number") return "D" + (Object.is(v, -0) ? "0" : String(v));

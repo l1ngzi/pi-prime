@@ -1,8 +1,7 @@
 import { setTimeout as sleep } from "node:timers/promises";
-import { isDeepStrictEqual } from "node:util";
 import { appendAssistantMessageDiagnostic, type AssistantMessage, type StreamOptions } from "@earendil-works/pi-ai";
-import { errorText, formatWireError, InteractionError, readTextBody, responseError, retryDelay, shouldRetry } from "./errors.ts";
-import { fetchHeaders, interactionUrl, jsonHeaders, openResponse, sseFrames, StreamDropped } from "./http.ts";
+import { errorText, formatWireError, InteractionError, readTextBody, retryDelay, shouldRetry } from "./errors.ts";
+import { interactionUrl, jsonHeaders, openResponse, StreamDropped } from "./http.ts";
 import { parseArgumentRecord, TERMINAL_STATUSES, type InteractionStream } from "./stream-state.ts";
 import {
 	canonicalJson, isRecord, stepText,
@@ -178,7 +177,7 @@ function outputStepsFromInteraction(steps: Snapshot[], sentInput: unknown): Extr
  * Fetch the authoritative interaction record when a background SSE stream completes with
  * missing tool arguments, missing tool calls, missing thought signatures, or empty output.
  */
-export async function hydrateInteraction(model: ChatModel, base: URL, headers: Headers, id: string, sentInput: unknown,
+async function hydrateInteraction(model: ChatModel, base: URL, headers: Headers, id: string, sentInput: unknown,
 	stream: InteractionStream, output: AssistantMessage, options: StreamOptions): Promise<void> {
 	let observerFailed = false;
 	const onResponse = options.onResponse;
@@ -246,8 +245,6 @@ export async function hydrateInteraction(model: ChatModel, base: URL, headers: H
 		return;
 	}
 }
-
-/** Ask Google to stop a background interaction this client no longer reads. Best effort. */
 
 export async function readInteraction(model: ChatModel, base: URL, headers: Headers, first: Response, stream: InteractionStream,
 	output: AssistantMessage, background: boolean, sentInput: unknown, options: StreamOptions): Promise<Exclude<AssistantMessage["stopReason"], "pending">> {

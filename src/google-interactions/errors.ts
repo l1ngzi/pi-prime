@@ -1,5 +1,5 @@
 import { isContextOverflow, isRetryableAssistantError, type AssistantMessage } from "@earendil-works/pi-ai";
-import { GOOGLE_INTERACTIONS_API, isRecord, type WireError } from "./types.ts";
+import { GOOGLE_INTERACTIONS_API, isRecord } from "./types.ts";
 
 const probeError = (errorMessage: string): AssistantMessage => ({
 	role: "assistant", api: GOOGLE_INTERACTIONS_API, provider: "google", model: "", content: [],
@@ -41,7 +41,7 @@ export function errorText(error: unknown): string {
 	return error.message ? `${error.message}: ${detail}` : detail;
 }
 
-export function truncateText(text: string, maxChars: number): string {
+function truncateText(text: string, maxChars: number): string {
 	return text.length <= maxChars ? text : `${text.slice(0, maxChars)}... [truncated ${text.length - maxChars} chars]`;
 }
 
@@ -141,7 +141,7 @@ export function rejectsContinuation(message: string): boolean {
 	return /previous_interaction_id|previous interaction|interaction.{0,40}(?:not found|expired|incompatible|mismatch)|(?:incompatible|mismatch).{0,40}interaction|cannot (?:be )?continu/i.test(message);
 }
 
-export function isUnsupportedContinuationField(message: string): boolean {
+function isUnsupportedContinuationField(message: string): boolean {
 	if (/(?:unknown|unrecognized|unexpected|cannot find field)/i.test(message)
 		&& /\b(?:previous_interaction_id|store)\b/i.test(message)) return true;
 	if (!/(?:unsupported|not supported|not allowed)/i.test(message) || !/\b(?:previous_interaction_id|store)\b/i.test(message)) return false;

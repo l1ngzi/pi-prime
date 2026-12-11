@@ -1,18 +1,12 @@
-import { writeFile } from "node:fs/promises";
-import { join } from "node:path";
-import type { ShellCulture, SpillResult } from "../fs-types.ts";
-import { MAX_OUTPUT_BYTES, OutputBuffer, utf8FloorBoundary } from "../output.ts";
-import type { TerminalOutput } from "../runtime.ts";
 import { supported } from "../shell-lexer.ts";
 import type { ShellPlan } from "../shell-plan.ts";
-import { doubleField, field, filterProcess, isDirInfo, project, renderObjects, scalar, valueText, type Row } from "../shell-render.ts";
+import { doubleField, field, filterProcess, isDirInfo, project, renderObjects, scalar, type Row } from "../shell-render.ts";
 import type { Stage } from "../shell-stages.ts";
 import {
   compareSortVal,
   dedupeSelect,
   eol,
   evalWhere,
-  MAX_LOG_BYTES,
   slice,
   sortValue,
   windows,

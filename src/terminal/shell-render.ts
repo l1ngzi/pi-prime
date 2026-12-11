@@ -6,7 +6,7 @@ import type { MeasureStats, ShellCulture, ShellGrepRow } from "./fs-types.ts";
 import type { Column, Stage } from "./shell-stages.ts";
 import { supported } from "./shell-lexer.ts";
 
-export type DirInfoValue = { kind: "dirinfo"; path: string };
+type DirInfoValue = { kind: "dirinfo"; path: string };
 export type Value = string | number | boolean | Date | DirInfoValue | null;
 export function isDirInfo(v: Value | undefined): v is DirInfoValue {
   return typeof v === "object" && v !== null && !(v instanceof Date) && v.kind === "dirinfo";
@@ -43,7 +43,7 @@ export type Row =
     };
 export const scalar = (value: string | number | boolean): Row => ({ kind: "text", value });
 
-export function entryMode(
+function entryMode(
   r: Pick<Extract<Row, { kind: "entry" }>, "dir" | "link" | "attributes">,
 ): string | undefined {
   if (r.attributes === undefined) return undefined;
@@ -385,7 +385,7 @@ function isGregorianLocale(uiLocale: string): boolean {
   return ok;
 }
 
-export function formatDateValue(d: Date, culture?: ShellCulture): string | undefined {
+function formatDateValue(d: Date, culture?: ShellCulture): string | undefined {
   if (!culture?.shortDate || !culture.longTime) return undefined;
   if (culture.gregorian === false) return undefined;
   const locale = culture.formatLocale ?? culture.uiLocale;

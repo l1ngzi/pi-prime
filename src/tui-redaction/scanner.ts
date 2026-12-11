@@ -7,10 +7,10 @@ import {
 	CODE_TYPE_OR_EXPR_RE, collectSensitiveEnvValues, COOKIE_HEADER_INLINE_RE, COOKIE_HEADER_LINE_RE, COOKIE_PAIR_RE,
 	DIFF_PREFIX_RE, DOUBLE_QUOTED_KV_RE, findInlineCommentIndex, GENERIC_SK_RE, GREP_PREFIX_RE,
 	INLINE_ENV_ASSIGN_RE, isPlaceholderOrCode, isSensitiveKeyName, MASK, MAX_OBJECT_DEPTH,
-	PEM_BEGIN_LINE_RE, PEM_BEGIN_RE, PEM_END_LINE_RE, PEM_END_RE, PROVIDER_TOKEN_RE,
+	PEM_BEGIN_LINE_RE, PEM_END_RE, PROVIDER_TOKEN_RE,
 	PS_ENV_TABLE_LINE_RE, QUERY_SECRET_RE, redactInlinePem, SINGLE_QUOTED_KV_RE,
 	SKIP_SCALAR_DETAIL_KEYS, STREAMING_UNCLOSED_JSON_KV_RE, TS_TYPE_ANNOTATION_RE, UNCLOSED_QUOTED_KV_LINE_RE,
-	UNQUOTED_KV_LINE_RE, URL_CREDENTIAL_RE, WEBHOOK_URL_KEY_RE, YAML_BLOCK_SCALAR_RE,
+	UNQUOTED_KV_LINE_RE, URL_CREDENTIAL_RE, YAML_BLOCK_SCALAR_RE,
 } from "./patterns.ts";
 
 function redactSingleLine(line: string, envValues: readonly string[]): string {
@@ -255,7 +255,7 @@ function redactTextLinear(text: string, envValues: readonly string[], state?: Li
 
 		// 1. Inside a multiline PEM private key block.
 		if (scan.inPem) {
-			if (PEM_END_LINE_RE.test(body)) {
+			if (PEM_END_RE.test(body)) {
 				scan.inPem = false;
 				out.push(line + cr);
 			}

@@ -1,43 +1,32 @@
 import { randomUUID } from "node:crypto";
-import { lstat, realpath, stat, unlink } from "node:fs/promises";
+import { lstat, unlink } from "node:fs/promises";
 import { basename, join, matchesGlob, resolve, sep } from "node:path";
 import type {
   MeasureStats,
-  Predicate,
-  ShellCulture,
   SpillOptions,
   SpillResult,
   TreeQueryEntry,
-  TreeQueryOptions,
 } from "../fs-types.ts";
-import { MAX_OUTPUT_BYTES } from "../output.ts";
 import { supported } from "../shell-lexer.ts";
 import {
   and,
   canPushPredicate,
   glob,
-  hasNonStandardAsciiCaseLocale,
-  isPsRegexPortable,
   stripPredicateForRust,
 } from "../shell-predicates.ts";
 import type { ShellPlan, Source, Target } from "../shell-plan.ts";
-import { filterProcess, scalar, valueText, type Row } from "../shell-render.ts";
+import { filterProcess, scalar, type Row } from "../shell-render.ts";
 import type { Stage } from "../shell-stages.ts";
 import {
   collate,
   comparePathComponents,
-  compareSortVal,
-  compareValues,
   displayPath,
   eol,
-  evalWhere,
   fileRow,
   MAX_LOG_BYTES,
   measure,
   propertySort,
   psExtension,
-  slice,
-  sortValue,
   windows,
   type Context,
 } from "./eval.ts";

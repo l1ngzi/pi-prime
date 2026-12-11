@@ -5,7 +5,7 @@ import { searchDescription } from "../tool-discovery.ts";
 import { CODEMODE_OPTIONS_PREFIX, DEFAULT_CODEMODE_YIELD_MS } from "./options.ts";
 import {
 	fileOutcome, formatWallSeconds, inFlight, nestedOutcome, READ_ONLY_TOOLS, recordTerminalResult,
-	summarizeLiveCalls, terminalNextStep, UNKNOWN_OUTCOME, withSessionManager,
+	summarizeLiveCalls, terminalNextStep, UNKNOWN_OUTCOME,
 	type NestedCall, type Receipt,
 } from "./receipt.ts";
 
@@ -43,8 +43,8 @@ export type JobWaiter = {
 	ctx?: ExtensionToolContext;
 };
 
-export type BufferedEntry = { customType: string; data: unknown };
-export type JobState = "running" | "completed" | "failed" | "cancelled";
+type BufferedEntry = { customType: string; data: unknown };
+type JobState = "running" | "completed" | "failed" | "cancelled";
 
 export interface BackgroundJob {
 	id: string;
@@ -80,7 +80,7 @@ export interface JobTombstone {
 	preview: string;
 }
 
-export function activeWaiter(job: BackgroundJob): JobWaiter | undefined {
+function activeWaiter(job: BackgroundJob): JobWaiter | undefined {
 	for (let i = job.waiters.length - 1; i >= 0; i--) {
 		if (job.waiters[i]!.ctx) return job.waiters[i];
 	}
@@ -162,8 +162,7 @@ export function discoveryContext(
 			if (!inFlight(receipt)) receipt.onSettled?.();
 		}
 	};
-	const base = withSessionManager(ctx);
-	return Object.create(base, {
+	return Object.create(ctx, {
 		executeTool: { value: executeTool },
 		tools: { value: ctx.tools.map(tool => ({ ...tool, description: searchDescription(tool) })) },
 	}) as ExtensionToolContext;

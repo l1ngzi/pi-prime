@@ -1,8 +1,6 @@
 import { setTimeout as sleep } from "node:timers/promises";
 import { getIdentityHeaders, type StreamOptions } from "@earendil-works/pi-ai";
-import {
-	errorText, InteractionError, readTextBody, responseError, retryDelay, shouldRetry,
-} from "./errors.ts";
+import { errorText, responseError, retryDelay, shouldRetry } from "./errors.ts";
 import { isRecord, type ChatModel } from "./types.ts";
 
 export const OFFICIAL_HOST = "generativelanguage.googleapis.com";
@@ -30,7 +28,7 @@ export function requestHeaders(model: ChatModel, options: StreamOptions): Header
 }
 
 
-export async function fetchHeaders(url: URL, init: RequestInit, options: StreamOptions): Promise<Response> {
+async function fetchHeaders(url: URL, init: RequestInit, options: StreamOptions): Promise<Response> {
 	const fetch = options.fetch ?? globalThis.fetch;
 	if (options.timeoutMs === undefined) return fetch(url, { ...init, signal: options.signal });
 	// Detach the deadline as soon as headers arrive. The caller's signal stays connected
@@ -94,7 +92,7 @@ export async function openResponse(model: ChatModel, url: URL, headers: Headers,
 	}
 }
 
-export interface SseFrame { event?: string; data: string; partial?: boolean }
+interface SseFrame { event?: string; data: string; partial?: boolean }
 
 // The connection, not the interaction, failed: a background interaction keeps running
 // server-side and can be re-attached. Carries the transport error for reporting.
@@ -107,7 +105,7 @@ export class StreamDropped extends Error {
 	}
 }
 
-export class SseDecoder {
+class SseDecoder {
 	private line = "";
 	private skipLF = false;
 	private event?: string;
@@ -206,9 +204,3 @@ export function cancelInteraction(base: URL, id: string, headers: Headers, optio
 		await response.body?.cancel();
 	})().catch(() => {});
 }
-
-/**
- * Read a turn to its terminal status. When the connection of a background interaction
- * drops, re-attach with `GET /interactions/{id}?stream=true&last_event_id=…`; Google
- * replays only events after the cursor, so already-rendered content is not repeated.
- */

@@ -2,7 +2,6 @@ import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { lstat, realpath, stat, unlink, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
-import type { ShellCulture, SpillResult } from "./fs-types.ts";
 import { MAX_OUTPUT_BYTES, OutputBuffer, utf8FloorBoundary } from "./output.ts";
 import type { TerminalOutput } from "./runtime.ts";
 import { supported } from "./shell-lexer.ts";

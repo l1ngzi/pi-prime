@@ -1,11 +1,9 @@
 import { createHash, type Hash } from "node:crypto";
-import {
-	registerSessionResourceCleanup, type AssistantMessage, type Message, type StreamOptions,
-} from "@earendil-works/pi-ai";
+import { registerSessionResourceCleanup, type AssistantMessage } from "@earendil-works/pi-ai";
 import { recordResponseOrigin, responseFingerprint, responseOrigins } from "./transcript.ts";
 import {
 	GOOGLE_INTERACTION_ENTRY_TYPE, GOOGLE_INTERACTIONS_API, isRecord, normalizedModelKey,
-	type ChatModel, type Continuation, type DisabledFeatures, type PendingPersist,
+	type ChatModel, type DisabledFeatures, type PendingPersist,
 	type PersistedGoogleInteraction, type RequestOptions, type SessionState, type Step, type WireTool,
 } from "./types.ts";
 

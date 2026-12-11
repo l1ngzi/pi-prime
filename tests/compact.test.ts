@@ -87,6 +87,9 @@ function setup(options: {
 	compact({
 		on(name: string, fn: typeof handler) { hooks.push(name); handler = fn; },
 		getAllTools: () => options.exposure === "absent" ? [] : [{ name: "session_recall", exposure: options.exposure ?? "direct" }],
+		appendUsage({ kind, provider, model, usage: u, note }: Parameters<ExtensionAPI["appendUsage"]>[0]) {
+			session.appendUsage?.(kind, provider, model, u, note);
+		},
 	} as unknown as ExtensionAPI);
 	sessionRecall({ on() {}, registerTool(tool: ToolDefinition) { recall = tool; } } as unknown as ExtensionAPI);
 	const ctx = {
@@ -954,7 +957,7 @@ test("ModelRuntime sends Interactions structured output on the draft and preserv
 	const credentials = new InMemoryCredentialStore();
 	await credentials.modify("google", async () => ({ type: "api_key", key: "offline" }));
 	const runtime = await ModelRuntime.create({ credentials, modelsPath, modelsStore: new InMemoryModelsStore(), refreshOnCreate: false });
-	await google({ registerProvider: (provider: Provider) => runtime.registerNativeProvider(provider) } as ExtensionAPI);
+	await google({ registerProvider: (provider: Provider) => runtime.registerNativeProvider(provider), on() {} } as unknown as ExtensionAPI);
 	const f = setup({ registry: new ModelRegistry(runtime) });
 	const requests: any[] = [];
 	t.mock.method(globalThis, "fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
@@ -981,7 +984,7 @@ test("ModelRuntime sends Interactions structured output on the draft and preserv
 	const customId = "gemini-4-neon-custom";
 	await writeFile(modelsPath, JSON.stringify({ providers: { google: { baseUrl, headers: { "x-route": "handoff" }, models: [{ id: customId, reasoning: true }] } } }));
 	const customRuntime = await ModelRuntime.create({ credentials, modelsPath, modelsStore: new InMemoryModelsStore(), refreshOnCreate: false });
-	await google({ registerProvider: (provider: Provider) => customRuntime.registerNativeProvider(provider) } as ExtensionAPI);
+	await google({ registerProvider: (provider: Provider) => customRuntime.registerNativeProvider(provider), on() {} } as unknown as ExtensionAPI);
 	for (const [configured, expectedDraft, expectedSummaries] of [["xhigh", "xhigh", "auto"], ["minimal", "low", "auto"], ["off", "low", "none"]] as const) {
 		requests.length = 0;
 		await configure({ provider: "google", model: customId, thinking: configured });

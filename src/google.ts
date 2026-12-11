@@ -21,18 +21,15 @@ type SessionReader = ExtensionContext["sessionManager"];
  * Ordinary text turns hit on the first comparison; tool turns walk only this turn's results.
  */
 function isEntryOnCurrentBranch(sm: SessionReader, targetId: string): boolean {
-	if (typeof sm.getLeafId === "function" && typeof sm.getEntry === "function") {
-		let cursor = sm.getLeafId();
-		const visited = new Set<string>();
-		while (cursor) {
-			if (cursor === targetId) return true;
-			if (visited.has(cursor)) return false;
-			visited.add(cursor);
-			cursor = sm.getEntry(cursor)?.parentId ?? null;
-		}
-		return false;
+	let cursor = sm.getLeafId();
+	const visited = new Set<string>();
+	while (cursor) {
+		if (cursor === targetId) return true;
+		if (visited.has(cursor)) return false;
+		visited.add(cursor);
+		cursor = sm.getEntry(cursor)?.parentId ?? null;
 	}
-	return (sm.getBranch?.() ?? []).some(entry => entry.id === targetId);
+	return false;
 }
 
 export default async function google(pi: ExtensionAPI): Promise<void> {
@@ -53,20 +50,19 @@ export default async function google(pi: ExtensionAPI): Promise<void> {
 			return model.api === GOOGLE_INTERACTIONS_API ? streamSimple(model, context, options) : provider.streamSimple(model, context, options);
 		},
 	});
-	if (typeof pi.on !== "function") return;
 	// Track sessions already synchronized with their branch so long non-Google sessions skip
 	// O(T^2) branch scans on before_agent_start and explicit clearGoogleInteractionState() calls
 	// are not silently resurrected until the next session/tree/compaction lifecycle event.
 	const hydratedSessions = new Set<string>();
 	const syncFromBranch = (ctx: ExtensionContext, force: boolean) => {
 		const sm = ctx.sessionManager;
-		const sessionId = sm?.getSessionId?.();
+		const sessionId = sm?.getSessionId();
 		if (!sessionId) return;
 		if (!force && hydratedSessions.has(sessionId)) return;
-		const branch = sm.getBranch?.() ?? [];
-		const projected = sm.buildSessionProjection?.().messages ?? [];
-		const sessionEntries = sm.getEntries?.();
-		restoreGoogleInteractionHistory(sessionId, branch, projected, { force, sessionEntries });
+		restoreGoogleInteractionHistory(sessionId, sm.getBranch(), sm.buildSessionProjection().messages, {
+			force,
+			sessionEntries: sm.getEntries(),
+		});
 		hydratedSessions.delete(sessionId);
 		hydratedSessions.add(sessionId);
 		if (hydratedSessions.size > MAX_HYDRATED_SESSIONS) hydratedSessions.delete(hydratedSessions.values().next().value!);
@@ -80,7 +76,7 @@ export default async function google(pi: ExtensionAPI): Promise<void> {
 		const assistant = event.message as AssistantMessage;
 		if (assistant.provider === "google-ai-ultra" || assistant.api !== GOOGLE_INTERACTIONS_API || !assistant.responseId) return;
 		const sm = ctx.sessionManager;
-		const sessionId = sm?.getSessionId?.();
+		const sessionId = sm?.getSessionId();
 		if (!sessionId || !isEntryOnCurrentBranch(sm, event.messageEntryId)) return;
 		const entry = takePublishedGoogleInteraction(sessionId, assistant, event.messageEntryId);
 		if (!entry) return;

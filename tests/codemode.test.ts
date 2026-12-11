@@ -174,7 +174,7 @@ test("archived tool previews inside codemode keep one complete spill file withou
     },
   };
   definitions.set(fetchTool.name, fetchTool);
-  const ctx = { tools: [fetchTool], sessionManager: { getBranch: () => [] },
+  const ctx = { tools: [fetchTool], sessionManager: { getBranch: () => [], getSessionId: () => "test-session" },
     executeTool: async (_name: string, args: unknown) => {
       const result = await fetchTool.execute("doc", args as { url: string }, undefined, undefined, undefined as never);
       return { toolCall: { id: "doc" }, result, isError: false };
@@ -277,7 +277,7 @@ test("terminal session snapshots clear running hints for exited and evicted sess
   }));
   for (const action of ["list", "close"]) {
     let id = 0;
-    const ctx = { tools, sessionManager: { getBranch: () => [] },
+    const ctx = { tools, sessionManager: { getBranch: () => [], getSessionId: () => "test-session" },
       async executeTool(name: string) {
         const structuredContent = name === "exec_command" ? JSON.parse(out({ session_id: ++id })) : {
           ...(action === "close" ? { closed_session_id: 4 } : {}),
@@ -1795,7 +1795,7 @@ test("Pi 1.9.0 codemode sections, api() lookup, mid-run fallback, and zero liste
   // 4. Executing scripts supports Pi 1.9.0 api() lookup (including Chinese searchDescription aliases) and leaks zero listeners.
   const execCtx = {
     tools: [readTool, execTool, recallTool],
-    sessionManager: { getBranch: () => [] },
+    sessionManager: { getBranch: () => [], getSessionId: () => "test-session" },
     executeTool: async (name: string) => ({
       toolCall: { id: `call-${name}` },
       result: { content: [{ type: "text", text: `called:${name}` }], details: undefined },

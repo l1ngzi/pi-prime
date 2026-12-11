@@ -28,7 +28,7 @@ export interface Target {
   literal?: boolean;
   implicit?: boolean;
 }
-export interface AttrClause {
+interface AttrClause {
   require: number;
   forbid: number;
 }

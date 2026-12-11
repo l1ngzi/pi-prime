@@ -1,9 +1,4 @@
-import {
-	AUTH_INLINE_RE, API_KEY_HEADER_INLINE_RE, CLI_FLAG_QUOTED_RE, CLI_FLAG_UNCLOSED_DQ_RE,
-	CLI_FLAG_UNCLOSED_SQ_RE, CLI_FLAG_UNQUOTED_RE, COOKIE_HEADER_INLINE_RE, COOKIE_PAIR_RE,
-	GENERIC_SK_RE, isPlaceholderOrCode, isSensitiveKeyName, MASK, PROVIDER_TOKEN_RE,
-	QUERY_SECRET_RE, redactInlinePem, URL_CREDENTIAL_RE, WEBHOOK_URL_KEY_RE,
-} from "./patterns.ts";
+import { isPlaceholderOrCode, isSensitiveKeyName, MASK } from "./patterns.ts";
 
 export function redactJsonText(
 	text: string,

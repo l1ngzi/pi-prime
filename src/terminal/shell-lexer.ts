@@ -43,13 +43,10 @@ export function tokenize(source: string, platform: Platform): string[] {
       quote = c;
       continue;
     }
-    // PowerShell accepts Unicode curly quotes as string delimiters and Unicode dashes (–/—/―) as parameter prefixes; fail closed to pwsh.
-    if (win) {
-      supported(!/[\u2018\u2019\u201A\u201B\u201C\u201D\u201E\u201F]/.test(c));
-      if (/[\u2013\u2014\u2015]/.test(c)) {
-        if (!stack.length) supported(start >= 0);
-        else supported(i > 0 && !/[\s{(|;,&]/.test(source[i - 1]));
-      }
+    // PowerShell accepts Unicode dashes (–/—/―) as parameter prefixes; fail closed to pwsh.
+    if (win && /[\u2013\u2014\u2015]/.test(c)) {
+      if (!stack.length) supported(start >= 0);
+      else supported(i > 0 && !/[\s{(|;,&]/.test(source[i - 1]));
     }
     if (win && c === tick && (source[i + 1] === "\n" || (source[i + 1] === "\r" && source[i + 2] === "\n"))) {
       // PowerShell treats backtick-newline attached to a bareword as an escaped literal newline inside that token, not a line continuation.
@@ -242,7 +239,6 @@ function splitUnquotedCommas(token: string, platform: Platform): string[] {
         else q = "";
       } else if (q === '"' && (win ? c === tick : c === "\\")) i++;
     } else if (c === "'" || c === '"') q = c;
-    else if (win && /[\u2018\u2019\u201A\u201B\u201C\u201D\u201E\u201F]/.test(c)) supported(false);
     else if ((win && c === tick) || (!win && c === "\\")) i++;
     else if (c === ",") {
       segs.push(token.slice(start, i));
@@ -252,7 +248,7 @@ function splitUnquotedCommas(token: string, platform: Platform): string[] {
   segs.push(token.slice(start));
   return segs;
 }
-export function endsWithUnquotedComma(token: string, platform: Platform): boolean {
+function endsWithUnquotedComma(token: string, platform: Platform): boolean {
   const segs = splitUnquotedCommas(token, platform);
   return segs.length > 1 && segs.at(-1) === "";
 }

@@ -24,12 +24,12 @@ export interface Column {
   divisor?: number | null;
   digits?: number;
 }
-export interface Rollup {
+interface Rollup {
   columns: Column[];
   force: boolean;
   silent: boolean;
 }
-export interface Search {
+interface Search {
   pattern: string;
   options: ShellGrepOptions;
   paths: string[];
@@ -73,7 +73,7 @@ const fields =
   "FullName Name Length Extension DirectoryName Directory Parent BaseName PSIsContainer LastWriteTime Mode Count Sum Size SizeMB SizeGB MB GB SizeBytes Bytes Average Maximum Minimum StandardDeviation Property Lines Words Characters Path Filename Line LineNumber Pattern Matches Group".split(
     " ",
   );
-export function property(raw: string, projected: string[] = []): string {
+function property(raw: string, projected: string[] = []): string {
   const matches = (s: string) => s.toLowerCase() === raw.toLowerCase();
   const name = projected.find(matches) ?? fields.find(matches);
   supported(name);
@@ -220,7 +220,7 @@ function sumQuery(expr: string, p: Platform): { force: boolean; silent: boolean 
   supported(path && recurse);
   return { force, silent };
 }
-export function folderRollup(block: string, p: Platform): Rollup {
+function folderRollup(block: string, p: Platform): Rollup {
   supported(block.startsWith("{") && block.endsWith("}"));
   let body = block.slice(1, -1).trim(),
     variable = "",

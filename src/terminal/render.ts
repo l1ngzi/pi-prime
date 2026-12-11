@@ -70,7 +70,7 @@ export function formatKeys(text: string, theme: Theme, inline = false): string {
   }).join("").replace(/\n$/, "");
 }
 
-export function isOutput(details: unknown): details is TerminalOutput {
+function isOutput(details: unknown): details is TerminalOutput {
   return !!details && typeof details === "object" && typeof (details as TerminalOutput).wall_time_seconds === "number" && typeof (details as TerminalOutput).output === "string";
 }
 

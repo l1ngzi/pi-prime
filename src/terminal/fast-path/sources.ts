@@ -1,18 +1,16 @@
-import { lstat, readdir, stat } from "node:fs/promises";
-import { basename, dirname, join, matchesGlob, relative, resolve, sep } from "node:path";
+import { readdir, stat } from "node:fs/promises";
+import { basename, join, matchesGlob, resolve, sep } from "node:path";
 import type { MeasureStats, ShellCulture, ShellGrepOptions } from "../fs-types.ts";
 import { supported } from "../shell-lexer.ts";
 import { glob } from "../shell-predicates.ts";
 import type { ShellPlan, Source, Target } from "../shell-plan.ts";
-import { field, filterProcess, isDirInfo, project, scalar, valueText, type Row, type Value } from "../shell-render.ts";
+import { field, filterProcess, isDirInfo, project, scalar, valueText, type Row } from "../shell-render.ts";
 import type { Column, Stage } from "../shell-stages.ts";
 import {
   collate,
   compareValues,
   displayPath,
-  evalWhere,
   measure,
-  sortValue,
   windows,
   type Context,
 } from "./eval.ts";
