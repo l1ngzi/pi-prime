@@ -5,8 +5,9 @@ import {
 	type SystemMessage, type Tool, type ToolResultMessage,
 } from "@earendil-works/pi-ai";
 import { budgetLevel, thinkingLevel, toolParameters, toWireFunctionTool } from "./schema.ts";
+import { isRecord, lruSet } from "../utils.ts";
 import {
-	cleanText, geminiMajorVersion, isAgentModel, isRecord, subcontent, wireText,
+	cleanText, geminiMajorVersion, isAgentModel, subcontent, wireText,
 	type ChatModel, type FeatureCaps, type FunctionResultItem, type GoogleInteractionsThinkingLevel,
 	type PlannedTranscript, type RequestOptions, type Step, type WireFunctionTool,
 	type WireImage, type WireText, type WireTool,
@@ -25,9 +26,7 @@ export function responseFingerprint(message: Pick<AssistantMessage, "provider" |
 export function recordResponseOrigin(key: string, origin: string): void {
 	const existing = responseOrigins.get(key);
 	const next = existing === undefined || existing === origin ? origin : AMBIGUOUS_ORIGIN;
-	responseOrigins.delete(key);
-	responseOrigins.set(key, next);
-	if (responseOrigins.size > MAX_ORIGIN_ENTRIES) responseOrigins.delete(responseOrigins.keys().next().value!);
+	lruSet(responseOrigins, key, next, MAX_ORIGIN_ENTRIES);
 }
 
 export function rememberOrigin(message: AssistantMessage, origin: string): void {

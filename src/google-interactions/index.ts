@@ -15,8 +15,9 @@ import { readInteraction } from "./hydration.ts";
 import { withGoogleThinkingDefaults } from "./schema.ts";
 import { InteractionStream, usageFor } from "./stream-state.ts";
 import { assistantSteps, planTranscript, rememberOrigin, requestFields, responseFingerprint } from "./transcript.ts";
+import { isRecord } from "../utils.ts";
 import {
-	GOOGLE_INTERACTION_ENTRY_TYPE, GOOGLE_INTERACTIONS_API, isRecord,
+	GOOGLE_INTERACTION_ENTRY_TYPE, GOOGLE_INTERACTIONS_API,
 	supportsClientToolSearch, supportsSystemInput,
 	type ChatModel, type Continuation, type FeatureCaps, type GoogleInteractionsOptions,
 	type GoogleInteractionsServiceTier, type GoogleInteractionsThinkingLevel,

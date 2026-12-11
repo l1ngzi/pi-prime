@@ -106,7 +106,7 @@ async function register(registration: typeof google = google): Promise<Provider>
 
 test("bundled Pi loads both Google modules with only the public virtual SDK", async t => {
 	const dir = await tempDir(t);
-	for (const name of ["google.ts", "google-interactions-api.ts"]) await copyFile(new URL("../src/" + name, import.meta.url), join(dir, name));
+	for (const name of ["google.ts", "google-interactions-api.ts", "utils.ts"]) await copyFile(new URL("../src/" + name, import.meta.url), join(dir, name));
 	await cp(new URL("../src/google-interactions", import.meta.url), join(dir, "google-interactions"), { recursive: true });
 	const entry = join(dir, "google.ts");
 	const jiti = createJiti(entry, { tryNative: false, moduleCache: false, virtualModules: {

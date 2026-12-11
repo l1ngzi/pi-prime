@@ -1,4 +1,5 @@
 import { MAX_WAIT_MS } from "../terminal/runtime.ts";
+import { isRecord } from "../utils.ts";
 
 const DEFAULT_SCRIPT_OUTPUT_TOKENS = 10000;
 export const DEFAULT_CODEMODE_YIELD_MS = 12_000;
@@ -42,7 +43,7 @@ export function scriptDescription(description: string): string {
 
 const MAX_TIMEOUT_MS = 2_147_483_647;
 
-type ParsedCode =
+export type ParsedCode =
 	| { kind: "passthrough" }
 	| { kind: "script"; yieldTimeMs: number; timeoutMs?: number; maxOutputTokens?: number; eol: string; body: string; forwardCode: string }
 	| { kind: "job"; jobId: string; cancel: boolean; yieldTimeMs: number };
@@ -97,16 +98,15 @@ export function parsePrimeOptions(code: string): ParsedCode {
 	} catch {
 		return { kind: "passthrough" };
 	}
-	if (typeof raw !== "object" || raw === null || Array.isArray(raw)) {
+	if (!isRecord(raw)) {
 		return { kind: "passthrough" };
 	}
-	const fields = raw as Record<string, unknown>;
-	for (const key of Object.keys(fields)) {
+	for (const key of Object.keys(raw)) {
 		if (!SUPPORTED_PRIME_OPTIONS.has(key)) {
 			throw new Error(`@options only supports ${SUPPORTED_PRIME_OPTIONS_TEXT}; got \`${key}\``);
 		}
 	}
-	const { max_output_tokens, timeout_ms, yield_time_ms, job_id, cancel } = fields;
+	const { max_output_tokens, timeout_ms, yield_time_ms, job_id, cancel } = raw;
 	if (max_output_tokens !== undefined && !isNonNegSafeInt(max_output_tokens)) {
 		throw new Error("@options field `max_output_tokens` must be a non-negative safe integer");
 	}

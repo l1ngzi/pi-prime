@@ -100,8 +100,12 @@ const WINDOWS_PIPE_SHARE = /^(?:pipe|mailslot|ipc\$)$/i;
 const SPECIAL_FILE_MESSAGE = (path: string, action: "read" | "edit" | "write") =>
 	`${path} is a special file (FIFO, socket, or device) and cannot be ${action === "read" ? "read" : action === "edit" ? "edited" : "written"} directly. Use exec_command if intentional.`;
 
+function isSpecialFile(stats: Stats | BigIntStats): boolean {
+	return stats.isFIFO() || stats.isSocket() || stats.isCharacterDevice() || stats.isBlockDevice();
+}
+
 export function assertRegularStats(stats: Stats, path: string, action: "read" | "edit" | "write"): void {
-	if (stats.isFIFO() || stats.isSocket() || stats.isCharacterDevice() || stats.isBlockDevice()) {
+	if (isSpecialFile(stats)) {
 		throw new Error(SPECIAL_FILE_MESSAGE(path, action));
 	}
 }
@@ -110,6 +114,21 @@ type ParsedWindowsPath =
 	| { device: true; reason: string }
 	| { device: false; fileParts: string[]; hostParts: string[] };
 
+function parseUncParts(tail: string): ParsedWindowsPath {
+	const parts = tail.split("\\").filter(Boolean);
+	const [server, share, ...rest] = parts;
+	if (!server || server === "." || server === "?" || (share && WINDOWS_PIPE_SHARE.test(share))) {
+		return { device: true, reason: "UNC named pipe or device" };
+	}
+	return { device: false, hostParts: share ? [server, share] : [server], fileParts: rest };
+}
+
+function parseLocalParts(tail: string): ParsedWindowsPath {
+	const parts = tail.split("\\").filter(Boolean);
+	const fileParts = parts.length > 0 && /^[a-z]:$/i.test(parts[0]!) ? parts.slice(1) : parts;
+	return { device: false, hostParts: [], fileParts };
+}
+
 /** Parse Win32 device namespaces, standard/extended UNC roots, and file path components separately. */
 function parseWindowsPath(path: string): ParsedWindowsPath {
 	const slash = path.replaceAll("/", "\\");
@@ -117,33 +136,10 @@ function parseWindowsPath(path: string): ParsedWindowsPath {
 	if (/^\\\\\.(?:\\|$)/i.test(slash) || /^\\\\\?\\(?:pipe|mailslot|globalroot|device)(?:\\|$)/i.test(slash)) {
 		return { device: true, reason: "device namespace" };
 	}
-	// Extended UNC: \\?\UNC\<server>\<share>\...
-	if (/^\\\\\?\\UNC\\/i.test(slash)) {
-		const parts = slash.slice(8).split("\\").filter(Boolean);
-		const [server, share, ...rest] = parts;
-		if (!server || server === "." || server === "?" || (share && WINDOWS_PIPE_SHARE.test(share))) {
-			return { device: true, reason: "UNC named pipe or device" };
-		}
-		return { device: false, hostParts: share ? [server, share] : [server], fileParts: rest };
-	}
-	// Extended local path: \\?\C:\... or \\?\<device>
-	if (/^\\\\\?\\/i.test(slash)) {
-		const parts = slash.slice(4).split("\\").filter(Boolean);
-		const fileParts = parts.length > 0 && /^[a-z]:$/i.test(parts[0]!) ? parts.slice(1) : parts;
-		return { device: false, hostParts: [], fileParts };
-	}
-	// Standard UNC: \\<server>\<share>\...
-	if (/^\\\\[^\\]/.test(slash)) {
-		const parts = slash.slice(2).split("\\").filter(Boolean);
-		const [server, share, ...rest] = parts;
-		if (!server || server === "." || server === "?" || (share && WINDOWS_PIPE_SHARE.test(share))) {
-			return { device: true, reason: "UNC named pipe or device" };
-		}
-		return { device: false, hostParts: share ? [server, share] : [server], fileParts: rest };
-	}
-	const parts = slash.split("\\").filter(Boolean);
-	const fileParts = parts.length > 0 && /^[a-z]:$/i.test(parts[0]!) ? parts.slice(1) : parts;
-	return { device: false, hostParts: [], fileParts };
+	if (/^\\\\\?\\UNC\\/i.test(slash)) return parseUncParts(slash.slice(8));
+	if (/^\\\\\?\\/i.test(slash)) return parseLocalParts(slash.slice(4));
+	if (/^\\\\[^\\]/.test(slash)) return parseUncParts(slash.slice(2));
+	return parseLocalParts(slash);
 }
 
 /** Reject Windows device namespaces, UNC named pipes, and reserved DOS device names before opening any file. */
@@ -222,7 +218,7 @@ export async function writeTextFile(
 		}
 		if (expected) {
 			const stats = await handle.stat({ bigint: true });
-			if (stats.isFIFO() || stats.isSocket() || stats.isCharacterDevice() || stats.isBlockDevice()) {
+			if (isSpecialFile(stats)) {
 				throw new Error(`${SPECIAL_FILE_MESSAGE(path, "write")} This call made no changes.`);
 			}
 			const inodeChanged = expected.ino !== 0n && stats.ino !== 0n && (stats.dev !== expected.dev || stats.ino !== expected.ino);
@@ -231,7 +227,7 @@ export async function writeTextFile(
 			}
 		} else {
 			const stats = await handle.stat();
-			if (stats.isFIFO() || stats.isSocket() || stats.isCharacterDevice() || stats.isBlockDevice()) {
+			if (isSpecialFile(stats)) {
 				throw new Error(`${SPECIAL_FILE_MESSAGE(path, "write")} This call made no changes.`);
 			}
 		}
@@ -269,19 +265,15 @@ export function decodeUtf8Text(bytes: Uint8Array, path: string): string {
 export function validateWritePath(path: string, windows = process.platform === "win32"): void {
 	if (!windows) return;
 	const parsed = parseWindowsPath(path);
-	if (parsed.device) {
-		throw new Error(`Unsupported Windows file name in ${path}. Use a name without reserved device names, forbidden characters, or trailing dots/spaces. This call made no changes.`);
-	}
+	const isInvalidWinSegment = (part: string) => /[\x00-\x1f<>:"|?*]/.test(part) || /[. ]$/.test(part);
+	const badWinName = (detail: string) =>
+		new Error(`Unsupported Windows file name ${detail}in ${path}. Use a name without reserved device names, forbidden characters, or trailing dots/spaces. This call made no changes.`);
+	if (parsed.device) throw badWinName("");
 	for (const part of parsed.hostParts) {
-		if (/[\x00-\x1f<>:"|?*]/.test(part) || /[. ]$/.test(part)) {
-			throw new Error(`Unsupported Windows file name ${JSON.stringify(part)} in ${path}. Use a name without reserved device names, forbidden characters, or trailing dots/spaces. This call made no changes.`);
-		}
+		if (isInvalidWinSegment(part)) throw badWinName(`${JSON.stringify(part)} `);
 	}
 	for (const part of parsed.fileParts) {
-		if (/[\x00-\x1f<>:"|?*]/.test(part) || /[. ]$/.test(part)
-			|| WINDOWS_RESERVED_DEVICE.test(part)) {
-			throw new Error(`Unsupported Windows file name ${JSON.stringify(part)} in ${path}. Use a name without reserved device names, forbidden characters, or trailing dots/spaces. This call made no changes.`);
-		}
+		if (isInvalidWinSegment(part) || WINDOWS_RESERVED_DEVICE.test(part)) throw badWinName(`${JSON.stringify(part)} `);
 	}
 }
 

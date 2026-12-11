@@ -68,7 +68,7 @@ test("direct discovery and codemode rank held-out capabilities identically", asy
   codemode({ on: () => () => {}, registerTool: (tool: ToolDefinition) => { script = tool; },
     registerToolRenderer: () => {}, getAllTools: () => tools, getActiveTools: () => ["codemode"],
   } as unknown as ExtensionAPI);
-  const ctx = { tools, sessionManager: { getBranch: () => [] } };
+  const ctx = { tools, sessionManager: { getBranch: () => [], getSessionId: () => "test-session" } };
   for (const query of ["ICC color profile", "attachments labels", "会话 历史", "db_snapshot mail_archive"]) {
     const expected = (await direct.search(query, 8)).details as { loaded: string[] };
     const result = await script.execute("parity", { code: `text((await searchTools(${JSON.stringify(query)})).map(t => t.name));` }, undefined, undefined, ctx as never);
@@ -91,7 +91,7 @@ test("capability queries containing tool names keep all ranked candidates in bot
     codemode({ on: () => () => {}, registerTool: (tool: ToolDefinition) => { script = tool; },
       registerToolRenderer() {}, getAllTools: () => tools, getActiveTools: () => ["codemode", "read"],
     } as unknown as ExtensionAPI);
-    const ctx = { tools, sessionManager: { getBranch: () => [] } };
+    const ctx = { tools, sessionManager: { getBranch: () => [], getSessionId: () => "test-session" } };
     for (const query of ["read PDF files", "pdf_reader scanned pages", "read scanned-pages", "pdf_reader for pdf_archive migration", "read and summarize PDF files"]) {
       const found = await direct.search(query);
       const ranked = await rankTools(query, tools);
@@ -121,7 +121,7 @@ test("name lists with missing or hidden names keep exact matches in direct and s
   codemode({ on: () => () => {}, registerTool: (tool: ToolDefinition) => { script = tool; },
     registerToolRenderer() {}, getAllTools: () => tools, getActiveTools: () => ["codemode"],
   } as unknown as ExtensionAPI);
-  const ctx = { tools: tools.filter(tool => tool.exposure !== "hidden"), sessionManager: { getBranch: () => [] } };
+  const ctx = { tools: tools.filter(tool => tool.exposure !== "hidden"), sessionManager: { getBranch: () => [], getSessionId: () => "test-session" } };
   for (const [query, expected, missing] of [
     ["cu_act, mcp__db__run_query, nonexistent_tool", ["cu_act", "mcp__db__run_query"], "nonexistent_tool"],
     ["web_search and web_fetch", ["web_search", "web_fetch"], undefined],

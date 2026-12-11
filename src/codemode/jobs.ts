@@ -2,6 +2,7 @@ import type { Usage } from "@earendil-works/pi-ai";
 import type { AgentToolResult, AgentToolUpdateCallback, CodemodeToolDetails, ExtensionToolContext } from "@earendil-works/pi-coding-agent";
 import { compactArgumentError } from "../tool-diagnostics.ts";
 import { searchDescription } from "../tool-discovery.ts";
+import { addUsage } from "../utils.ts";
 import { CODEMODE_OPTIONS_PREFIX, DEFAULT_CODEMODE_YIELD_MS } from "./options.ts";
 import {
 	fileOutcome, formatWallSeconds, inFlight, nestedOutcome, READ_ONLY_TOOLS, recordTerminalResult,
@@ -9,25 +10,91 @@ import {
 	type NestedCall, type Receipt,
 } from "./receipt.ts";
 
-export function addUsage(total: Usage | undefined, usage: Usage | undefined): Usage | undefined {
-	if (!usage) return total;
-	if (!total) return { ...usage, cost: { ...usage.cost } };
-	const combined: Usage = { ...total, cost: { ...total.cost } };
-	for (const key of ["input", "output", "cacheRead", "cacheWrite", "cacheWrite1h", "reasoning", "imageOutput", "totalTokens"] as const) {
-		if (usage[key] !== undefined) combined[key] = (combined[key] ?? 0) + usage[key];
-	}
-	for (const key of ["input", "output", "cacheRead", "cacheWrite", "total"] as const) {
-		combined.cost[key] += usage.cost[key];
-	}
-	if (combined.cost.totalFromProvider !== undefined || usage.cost.totalFromProvider !== undefined) {
-		combined.cost.totalFromProvider = combined.cost.totalFromProvider === true && usage.cost.totalFromProvider === true;
-	}
-	return combined;
-}
+export type SlotAdmissionOutcome = "admitted" | "busy" | "timeout" | "aborted" | "reset";
 
 export function maxCodemodeWorkers(): number {
 	const value = Number(process.env.PI_CODEMODE_MAX_WORKERS);
 	return Number.isInteger(value) && value > 0 ? value : 2;
+}
+
+export function createWorkerSlotPool(getEpoch: () => number) {
+	const slotQueue: Array<{ tryGrant: () => boolean; cancelReset: () => void }> = [];
+	let reservedSlots = 0;
+
+	const drainSlotQueue = () => {
+		while (reservedSlots < maxCodemodeWorkers() && slotQueue.length > 0) {
+			const next = slotQueue.shift()!;
+			if (next.tryGrant()) reservedSlots++;
+		}
+	};
+
+	return {
+		release() {
+			reservedSlots = Math.max(0, reservedSlots - 1);
+			drainSlotQueue();
+		},
+		cancelQueued() {
+			for (const queued of slotQueue.splice(0)) queued.cancelReset();
+		},
+		acquire(
+			foregroundDeadline: number,
+			hardDeadline: number | undefined,
+			epoch: number,
+			signal?: AbortSignal,
+		): "admitted" | Promise<SlotAdmissionOutcome> {
+			if (signal?.aborted) return Promise.resolve("aborted");
+			if (getEpoch() !== epoch) return Promise.resolve("reset");
+			const now = performance.now();
+			if (hardDeadline !== undefined && now >= hardDeadline) return Promise.resolve("timeout");
+			// Synchronous atomic fast-path: reserve immediately without yielding to the microtask queue.
+			if (reservedSlots < maxCodemodeWorkers() && slotQueue.length === 0) {
+				reservedSlots++;
+				return "admitted";
+			}
+			const expiresByHardTimeout = hardDeadline !== undefined && hardDeadline <= foregroundDeadline;
+			const admitDeadline = expiresByHardTimeout ? hardDeadline : foregroundDeadline;
+			const remaining = admitDeadline - now;
+			if (remaining <= 0) {
+				return Promise.resolve(expiresByHardTimeout ? "timeout" : "busy");
+			}
+			return new Promise(resolve => {
+				let done = false;
+				const cleanup = () => {
+					clearTimeout(timer);
+					signal?.removeEventListener("abort", onAbort);
+					const index = slotQueue.indexOf(entry);
+					if (index >= 0) slotQueue.splice(index, 1);
+				};
+				const finish = (outcome: SlotAdmissionOutcome) => {
+					if (done) return;
+					done = true;
+					cleanup();
+					resolve(outcome);
+				};
+				const onAbort = () => finish("aborted");
+				const timer = setTimeout(() => {
+					finish(expiresByHardTimeout || (hardDeadline !== undefined && performance.now() >= hardDeadline) ? "timeout" : "busy");
+				}, Math.ceil(remaining));
+				const entry = {
+					tryGrant(): boolean {
+						if (done) return false;
+						if (signal?.aborted) { finish("aborted"); return false; }
+						if (getEpoch() !== epoch) { finish("reset"); return false; }
+						const current = performance.now();
+						if (hardDeadline !== undefined && current >= hardDeadline) { finish("timeout"); return false; }
+						if (current >= foregroundDeadline) { finish("busy"); return false; }
+						finish("admitted");
+						return true;
+					},
+					cancelReset() {
+						finish("reset");
+					},
+				};
+				slotQueue.push(entry);
+				signal?.addEventListener("abort", onAbort, { once: true });
+			});
+		},
+	};
 }
 
 export function scriptPreview(code: string): string {

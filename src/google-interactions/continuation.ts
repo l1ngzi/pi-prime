@@ -1,8 +1,9 @@
 import { createHash, type Hash } from "node:crypto";
 import { registerSessionResourceCleanup, type AssistantMessage } from "@earendil-works/pi-ai";
+import { isRecord, lruSet } from "../utils.ts";
 import { recordResponseOrigin, responseFingerprint, responseOrigins } from "./transcript.ts";
 import {
-	GOOGLE_INTERACTION_ENTRY_TYPE, GOOGLE_INTERACTIONS_API, isRecord, normalizedModelKey,
+	GOOGLE_INTERACTION_ENTRY_TYPE, GOOGLE_INTERACTIONS_API, normalizedModelKey,
 	type ChatModel, type DisabledFeatures, type PendingPersist,
 	type PersistedGoogleInteraction, type RequestOptions, type SessionState, type Step, type WireTool,
 } from "./types.ts";
@@ -19,9 +20,7 @@ const sessionEpochs = new Map<string, number>();
 export const epochOf = (sessionId: string) => `${globalEpoch}:${sessionEpochs.get(sessionId) ?? 0}`;
 
 function bumpSessionEpoch(sessionId: string): string {
-	sessionEpochs.delete(sessionId);
-	sessionEpochs.set(sessionId, ++nextSessionEpoch);
-	if (sessionEpochs.size > MAX_CONTINUATION_ENTRIES) sessionEpochs.delete(sessionEpochs.keys().next().value!);
+	lruSet(sessionEpochs, sessionId, ++nextSessionEpoch, MAX_CONTINUATION_ENTRIES);
 	const prefix = `${sessionId}\0`;
 	for (const key of pendingPersist.keys()) {
 		if (key.startsWith(prefix)) pendingPersist.delete(key);
@@ -61,10 +60,7 @@ function isValidPersistedGoogleInteraction(value: unknown): value is PersistedGo
 }
 
 export function recordPendingPersist(sessionId: string, epoch: string, entry: PersistedGoogleInteraction): void {
-	const key = `${sessionId}\0${entry.interactionId}`;
-	pendingPersist.delete(key);
-	pendingPersist.set(key, { epoch, entry });
-	if (pendingPersist.size > MAX_CONTINUATION_ENTRIES) pendingPersist.delete(pendingPersist.keys().next().value!);
+	lruSet(pendingPersist, `${sessionId}\0${entry.interactionId}`, { epoch, entry }, MAX_CONTINUATION_ENTRIES);
 }
 
 export function takePublishedGoogleInteraction(sessionId: string, message: AssistantMessage, messageEntryId?: string): PersistedGoogleInteraction | undefined {
@@ -160,32 +156,20 @@ export function restoreGoogleInteractionHistory(sessionId: string, branchEntries
 		if (force) bumpSessionEpoch(sessionId);
 		return;
 	}
-	if (force) {
-		bumpSessionEpoch(sessionId);
-		if (latest) {
-			sessions.delete(sessionId);
-			sessions.set(sessionId, { previous: {
+	if (force) bumpSessionEpoch(sessionId);
+	if (latest) {
+		lruSet(sessions, sessionId, {
+			previous: {
 				interactionId: latest.interactionId,
 				prefixStepCount: latest.prefixStepCount,
 				prefixHash: latest.prefixHash,
 				toolsHash: latest.toolsHash,
 				toolsStable: latest.toolsStable,
 				statefulTools: latest.statefulTools,
-			} });
-			if (sessions.size > MAX_CONTINUATION_ENTRIES) sessions.delete(sessions.keys().next().value!);
-		} else {
-			sessions.delete(sessionId);
-		}
-	} else if (latest) {
-		sessions.set(sessionId, { previous: {
-			interactionId: latest.interactionId,
-			prefixStepCount: latest.prefixStepCount,
-			prefixHash: latest.prefixHash,
-			toolsHash: latest.toolsHash,
-			toolsStable: latest.toolsStable,
-			statefulTools: latest.statefulTools,
-		} });
-		if (sessions.size > MAX_CONTINUATION_ENTRIES) sessions.delete(sessions.keys().next().value!);
+			},
+		}, MAX_CONTINUATION_ENTRIES);
+	} else if (force) {
+		sessions.delete(sessionId);
 	}
 }
 
@@ -218,9 +202,7 @@ export function getDisabledFeatures(model: ChatModel, origin: string): DisabledF
 export function markFeatureDisabled(model: ChatModel, origin: string, feature: "clientToolSearch" | "systemInput"): void {
 	const key = featureScopeKey(model, origin);
 	const current = disabledFeatures.get(key) ?? {};
-	disabledFeatures.delete(key);
-	disabledFeatures.set(key, { ...current, [feature]: true });
-	if (disabledFeatures.size > MAX_CONTINUATION_ENTRIES) disabledFeatures.delete(disabledFeatures.keys().next().value!);
+	lruSet(disabledFeatures, key, { ...current, [feature]: true }, MAX_CONTINUATION_ENTRIES);
 }
 
 export function hashWireTools(tools: readonly WireTool[]): string {
@@ -269,8 +251,6 @@ export function beginContinuation(model: ChatModel, url: URL, headers: Headers, 
 	// Claim a matching ID synchronously. Check the slot's identity before publishing
 	// so overlapping requests and requests finishing after cleanup cannot revive it.
 	const slot: SessionState = previous ? { loan: previous } : { previous: candidate };
-	sessions.delete(id);
-	sessions.set(id, slot);
-	if (sessions.size > MAX_CONTINUATION_ENTRIES) sessions.delete(sessions.keys().next().value!);
+	lruSet(sessions, id, slot, MAX_CONTINUATION_ENTRIES);
 	return { session: { id, slot, previous }, previous, hasher };
 }

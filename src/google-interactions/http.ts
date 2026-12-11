@@ -1,7 +1,8 @@
 import { setTimeout as sleep } from "node:timers/promises";
 import { getIdentityHeaders, type StreamOptions } from "@earendil-works/pi-ai";
 import { errorText, responseError, retryDelay, shouldRetry } from "./errors.ts";
-import { isRecord, type ChatModel } from "./types.ts";
+import { isRecord } from "../utils.ts";
+import type { ChatModel } from "./types.ts";
 
 export const OFFICIAL_HOST = "generativelanguage.googleapis.com";
 

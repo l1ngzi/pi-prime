@@ -1,6 +1,7 @@
 import type {
 	Api, GoogleOptions, ImageContent, Model, StreamOptions, TextContent, Tool, ToolCall,
 } from "@earendil-works/pi-ai";
+import { isRecord } from "../utils.ts";
 
 export const GOOGLE_INTERACTIONS_API = "google-interactions" as const;
 export const GOOGLE_INTERACTION_ENTRY_TYPE = "pi-prime:google-interaction" as const;
@@ -39,10 +40,6 @@ export type Step =
 	| { type: "thought"; signature: string; summary?: WireText[] }
 	| { type: "function_call"; id: string; name: string; arguments: ToolCall["arguments"] }
 	| { type: "function_result"; call_id: string; name: string; is_error?: true; result: FunctionResultItem[] };
-
-export function isRecord(value: unknown): value is Record<string, unknown> {
-	return typeof value === "object" && value !== null && !Array.isArray(value);
-}
 
 export function cleanText(text: string): string {
 	return text.replace(/[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/g, "");

@@ -1,11 +1,12 @@
 import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { isDeepStrictEqual } from "node:util";
-import { clampThinkingLevel, contentText, normalizeContext, retryAssistantCall, uuidv7, type Api, type ModelThinkingLevel, type Usage } from "@earendil-works/pi-ai";
-import { buildSessionProjection, convertToLlm, getAgentDir, getLatestCompactionEntry, serializeConversation, type CompactionEntry, type ExtensionAPI, type ProjectedSessionEntry, type SessionBeforeCompactEvent } from "@earendil-works/pi-coding-agent";
+import { clampThinkingLevel, contentText, normalizeContext, retryAssistantCall, uuidv7, type Api, type Model, type ModelThinkingLevel, type Usage } from "@earendil-works/pi-ai";
+import { buildSessionProjection, convertToLlm, getAgentDir, getLatestCompactionEntry, serializeConversation, type CompactionEntry, type ExtensionAPI, type ExtensionContext, type ProjectedSessionEntry, type SessionBeforeCompactEvent } from "@earendil-works/pi-coding-agent";
 import { constraintFooter, savedConstraints } from "./constraint-memory.ts";
 import { GOOGLE_INTERACTIONS_API, withGoogleThinkingDefaults } from "./google-interactions-api.ts";
 import { toolResultText } from "./history-text.ts";
+import { addUsage, isRecord } from "./utils.ts";
 
 const RETRY = { enabled: true, maxRetries: 4, baseDelayMs: 1000 };
 const SUMMARY_MAX_CHARS = 6000;
@@ -42,10 +43,6 @@ interface CompactConfig {
 	model?: string;
 	serviceTier?: string;
 	openRouterRouting?: Record<string, unknown>;
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-	return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
 async function readConfig(signal: AbortSignal): Promise<CompactConfig> {
@@ -294,20 +291,6 @@ function handoffSource(
 	];
 }
 
-function addUsage(total: Usage | undefined, usage: Usage): Usage {
-	if (!total) return { ...usage, cost: { ...usage.cost } };
-	for (const key of ["input", "output", "cacheRead", "cacheWrite", "cacheWrite1h", "reasoning", "imageOutput", "totalTokens"] as const) {
-		if (usage[key] !== undefined) total[key] = (total[key] ?? 0) + usage[key];
-	}
-	for (const key of ["input", "output", "cacheRead", "cacheWrite", "total"] as const) {
-		total.cost[key] += usage.cost[key];
-	}
-	if (total.cost.totalFromProvider !== undefined || usage.cost.totalFromProvider !== undefined) {
-		total.cost.totalFromProvider = total.cost.totalFromProvider === true && usage.cost.totalFromProvider === true;
-	}
-	return total;
-}
-
 function sourcePointer(modified: Set<string>, recent: Set<string>): string {
 	const anchors: string[] = [];
 	let chars = 0;
@@ -326,6 +309,98 @@ function sourcePointer(modified: Set<string>, recent: Set<string>): string {
 	return `\n\n<compaction-source>
 Use session_recall with entryId for cited evidence, or query to find earlier details. Use offset to page through long entries.${targets}
 </compaction-source>`;
+}
+
+// Pi derives fileOps before the extension sees the replaced receipts. Keep a path
+// only if the same operation also has visible evidence or an earlier checkpoint.
+function pruneRedactedFileOps(
+	fileOps: SessionBeforeCompactEvent["preparation"]["fileOps"],
+	rows: ReturnType<typeof handoffHistory>,
+	checkpoint: CompactionEntry | null | undefined,
+): void {
+	const previousFiles = isRecord(checkpoint?.details) ? checkpoint.details : undefined;
+	const removeRedacted = (paths: Set<string>, hidden: Set<string>, visible: Set<string>, previous: unknown) => {
+		for (const path of hidden) {
+			if (!visible.has(path) && !(Array.isArray(previous) && previous.includes(path))) paths.delete(path);
+		}
+	};
+	removeRedacted(fileOps.read, rows.redacted.read, rows.visible.read, previousFiles?.readFiles);
+	removeRedacted(fileOps.edited, rows.redacted.modified, rows.visible.modified, previousFiles?.modifiedFiles);
+	removeRedacted(fileOps.written, rows.redacted.modified, rows.visible.modified, previousFiles?.modifiedFiles);
+}
+
+async function summarizeDraft(options: {
+	ctx: ExtensionContext;
+	requestModel: Model<Api>;
+	config: CompactConfig;
+	routing: Record<string, unknown> | undefined;
+	signal: AbortSignal;
+	summaryMaxChars: number;
+	tighten?: boolean;
+	parts: SourcePart[];
+	notify: (message: string) => void;
+	onUsage: (usage: Usage) => void;
+}): Promise<string> {
+	const { ctx, requestModel, config, routing, signal, summaryMaxChars, tighten = false, parts, notify, onUsage } = options;
+	signal.throwIfAborted();
+	const systemPrompt = `${HANDOFF_PROMPT}\nKeep the handoff within ${summaryMaxChars} characters.\n${tighten ? "Return only the rewritten handoff." : CONSTRAINT_PROMPT}`;
+	const onPayload = (payload: unknown) =>
+		compactionPayload(payload, requestModel.api, tighten, config.serviceTier, routing, requestModel.provider);
+	const wireBytes = Buffer.byteLength(JSON.stringify(onPayload({})));
+	const source = packSource(parts, MAX_INPUT_BYTES - Buffer.byteLength(systemPrompt) - wireBytes - FRAMING_BYTES);
+	const context = normalizeContext({ systemPrompt, messages: [{ role: "user", content: source, timestamp: Date.now() }] });
+	const sessionId = uuidv7();
+	const requested = tighten ? "low" : config.thinking;
+	const thinkingModel = requestModel.api === GOOGLE_INTERACTIONS_API ? withGoogleThinkingDefaults(requestModel) : requestModel;
+	const level = thinkingModel.reasoning && !(requestModel.api === GOOGLE_INTERACTIONS_API && requested === "off")
+		? clampThinkingLevel(thinkingModel, requested)
+		: "off";
+	const response = await retryAssistantCall(
+		async () => {
+			const res = await ctx.modelRegistry.streamSimple(requestModel, context, {
+				// SimpleStreamOptions represents disabled reasoning by omitting the option.
+				...(level !== "off" && { reasoning: level }),
+				...(config.serviceTier && requestModel.provider !== "google-ai-ultra" && { samplingParams: { service_tier: config.serviceTier } }),
+				maxTokens: Math.min(MAX_OUTPUT_TOKENS, requestModel.maxTokens > 0 ? requestModel.maxTokens : MAX_OUTPUT_TOKENS),
+				maxRetries: 0, // retryAssistantCall owns the retry budget for the whole draft.
+				signal, cacheRetention: "none", sessionId, onPayload,
+			}).result();
+			onUsage(res.usage);
+			signal.throwIfAborted();
+			return res;
+		},
+		tighten ? { ...RETRY, enabled: false } : RETRY,
+		signal,
+		{
+			onRetryScheduled: (attempt, maxRetries, delayMs) => {
+				if (!signal.aborted) notify(`Compaction retry ${attempt}/${maxRetries} in ${delayMs / 1000}s...`);
+			},
+		},
+	);
+	if (response.stopReason === "aborted") throw new DOMException("Compaction cancelled", "AbortError");
+	if (response.stopReason !== "stop" || response.content.some(block => block.type === "toolCall")) {
+		throw new Error(response.errorMessage || `Incomplete summary (${response.stopReason})`);
+	}
+	const text = contentText(response.content).trim();
+	if (!text) throw new Error("Empty summary");
+	return text;
+}
+
+function recordUnusedCompactionUsage(pi: ExtensionAPI, requestModel: Model<Api>, usage: Usage | undefined): void {
+	if (!usage || !(usage.totalTokens || usage.input || usage.output || usage.cacheRead || usage.cacheWrite || usage.cost.total)) {
+		return;
+	}
+	try {
+		pi.appendUsage({
+			kind: "compaction",
+			provider: requestModel.provider,
+			model: requestModel.id,
+			usage,
+			note: "Compaction summary was not used",
+		});
+	} catch (appendError) {
+		console.warn(`[compact] Could not record unused compaction usage: ${appendError instanceof Error ? appendError.message : String(appendError)}`);
+	}
 }
 
 export default function compact(pi: ExtensionAPI): void {
@@ -372,68 +447,26 @@ export default function compact(pi: ExtensionAPI): void {
 			: targetModel;
 		let usage: Usage | undefined;
 		let usageInCompaction = false;
+		const recordUsage = (next: Usage) => {
+			usage = addUsage(usage, next);
+		};
+
 		try {
 			const rows = handoffHistory(event);
-			// Pi derives fileOps before the extension sees the replaced receipts. Keep a path
-			// only if the same operation also has visible evidence or an earlier checkpoint.
-			const previousFiles = isRecord(checkpoint?.details) ? checkpoint.details : undefined;
-			const removeRedacted = (paths: Set<string>, hidden: Set<string>, visible: Set<string>, previous: unknown) => {
-				for (const path of hidden) {
-					if (!visible.has(path) && !(Array.isArray(previous) && previous.includes(path))) paths.delete(path);
-				}
-			};
-			removeRedacted(fileOps.read, rows.redacted.read, rows.visible.read, previousFiles?.readFiles);
-			removeRedacted(fileOps.edited, rows.redacted.modified, rows.visible.modified, previousFiles?.modifiedFiles);
-			removeRedacted(fileOps.written, rows.redacted.modified, rows.visible.modified, previousFiles?.modifiedFiles);
+			pruneRedactedFileOps(fileOps, rows, checkpoint);
 			const modified = new Set([...fileOps.edited, ...fileOps.written]);
 			const historyPointer = pi.getAllTools().some(tool => tool.name === "session_recall" && tool.exposure !== "hidden")
-				? sourcePointer(modified, new Set([...rows.visible.modified, ...recentTargets])) : "";
+				? sourcePointer(modified, new Set([...rows.visible.modified, ...recentTargets]))
+				: "";
 			const saved = savedConstraints(branchEntries);
 			const availableChars = SUMMARY_MAX_CHARS - historyPointer.length;
 			let summaryMaxChars = availableChars - constraintFooter(saved).length;
 
-			const summarize = async (parts: SourcePart[], tighten = false): Promise<string> => {
-				signal.throwIfAborted();
-				const systemPrompt = `${HANDOFF_PROMPT}\nKeep the handoff within ${summaryMaxChars} characters.\n${tighten ? "Return only the rewritten handoff." : CONSTRAINT_PROMPT}`;
-				const onPayload = (payload: unknown) => compactionPayload(payload, requestModel.api, tighten, config.serviceTier, routing, requestModel.provider);
-				const wireBytes = Buffer.byteLength(JSON.stringify(onPayload({})));
-				const source = packSource(parts, MAX_INPUT_BYTES - Buffer.byteLength(systemPrompt) - wireBytes - FRAMING_BYTES);
-				const context = normalizeContext({ systemPrompt, messages: [{ role: "user", content: source, timestamp: Date.now() }] });
-				const sessionId = uuidv7();
-				const requested = tighten ? "low" : config.thinking;
-				const thinkingModel = requestModel.api === GOOGLE_INTERACTIONS_API ? withGoogleThinkingDefaults(requestModel) : requestModel;
-				const level = thinkingModel.reasoning && !(requestModel.api === GOOGLE_INTERACTIONS_API && requested === "off")
-					? clampThinkingLevel(thinkingModel, requested) : "off";
-				const response = await retryAssistantCall(
-					async () => {
-						const response = await ctx.modelRegistry.streamSimple(requestModel, context, {
-							// SimpleStreamOptions represents disabled reasoning by omitting the option.
-							...(level !== "off" && { reasoning: level }),
-							...(config.serviceTier && requestModel.provider !== "google-ai-ultra" && { samplingParams: { service_tier: config.serviceTier } }),
-							maxTokens: Math.min(MAX_OUTPUT_TOKENS, requestModel.maxTokens > 0 ? requestModel.maxTokens : MAX_OUTPUT_TOKENS),
-							maxRetries: 0, // retryAssistantCall owns the retry budget for the whole draft.
-							signal, cacheRetention: "none", sessionId, onPayload,
-						}).result();
-						usage = addUsage(usage, response.usage);
-						signal.throwIfAborted();
-						return response;
-					},
-					tighten ? { ...RETRY, enabled: false } : RETRY,
-					signal,
-					{ onRetryScheduled: (attempt, maxRetries, delayMs) => {
-						if (!signal.aborted) notify(`Compaction retry ${attempt}/${maxRetries} in ${delayMs / 1000}s...`);
-					} },
-				);
-				if (response.stopReason === "aborted") throw new DOMException("Compaction cancelled", "AbortError");
-				if (response.stopReason !== "stop" || response.content.some(block => block.type === "toolCall")) {
-					throw new Error(response.errorMessage || `Incomplete summary (${response.stopReason})`);
-				}
-				const text = contentText(response.content).trim();
-				if (!text) throw new Error("Empty summary");
-				return text;
-			};
-
-			const draft = parseDraft(await summarize(handoffSource(event, rows, saved)));
+			const draftText = await summarizeDraft({
+				ctx, requestModel, config, routing, signal, summaryMaxChars,
+				parts: handoffSource(event, rows, saved), notify, onUsage: recordUsage,
+			});
+			const draft = parseDraft(draftText);
 			const retired = new Set(draft.forget);
 			const carried = saved.filter((_, i) => !retired.has(i + 1));
 			const added = draft.remember.map(text => text.trim()).filter(Boolean);
@@ -444,10 +477,14 @@ export default function compact(pi: ExtensionAPI): void {
 			if (summary.length > Math.ceil(summaryMaxChars * 1.15)) {
 				const targetChars = Math.max(1, Math.floor(summaryMaxChars * 0.9));
 				try {
-					const revised = await summarize([`<draft-handoff>\n${summary}\n</draft-handoff>
+					const revised = await summarizeDraft({
+						ctx, requestModel, config, routing, signal, summaryMaxChars, tighten: true,
+						parts: [`<draft-handoff>\n${summary}\n</draft-handoff>
 
 Rewrite this draft as a complete handoff within ${targetChars} characters. Condense low-priority history and recoverable detail first; preserve current requests, constraints, still-relevant questions and options, decision attribution, the scope of successful and failed findings, verification and next actions.
-${event.customInstructions ? `Additional compaction instructions:\n${event.customInstructions}` : ""}`], true);
+${event.customInstructions ? `Additional compaction instructions:\n${event.customInstructions}` : ""}`],
+						notify, onUsage: recordUsage,
+					});
 					if (revised.length <= summary.length) summary = revised;
 				} catch (error) {
 					if (cancelled(error)) throw error;
@@ -456,22 +493,24 @@ ${event.customInstructions ? `Additional compaction instructions:\n${event.custo
 			}
 			signal.throwIfAborted();
 			usageInCompaction = true;
-			return { compaction: {
-				summary: summary + footer + historyPointer, firstKeptEntryId, tokensBefore, usage,
-				details: { constraints,
-					readFiles: [...fileOps.read].filter(path => !modified.has(path)).sort(),
-					modifiedFiles: [...modified].sort(),
+			return {
+				compaction: {
+					summary: summary + footer + historyPointer,
+					firstKeptEntryId,
+					tokensBefore,
+					usage,
+					details: {
+						constraints,
+						readFiles: [...fileOps.read].filter(path => !modified.has(path)).sort(),
+						modifiedFiles: [...modified].sort(),
+					},
 				},
-			} };
+			};
 		} catch (error) {
 			return fallback(error);
 		} finally {
-			if (!usageInCompaction && usage && (usage.totalTokens || usage.input || usage.output || usage.cacheRead || usage.cacheWrite || usage.cost.total)) {
-				try {
-					pi.appendUsage({ kind: "compaction", provider: requestModel.provider, model: requestModel.id, usage, note: "Compaction summary was not used" });
-				} catch (appendError) {
-					console.warn(`[compact] Could not record unused compaction usage: ${appendError instanceof Error ? appendError.message : String(appendError)}`);
-				}
+			if (!usageInCompaction) {
+				recordUnusedCompactionUsage(pi, requestModel, usage);
 			}
 		}
 	});

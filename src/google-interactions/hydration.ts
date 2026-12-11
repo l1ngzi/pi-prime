@@ -1,10 +1,12 @@
 import { setTimeout as sleep } from "node:timers/promises";
 import { appendAssistantMessageDiagnostic, type AssistantMessage, type StreamOptions } from "@earendil-works/pi-ai";
+import { isRecord } from "../utils.ts";
 import { errorText, formatWireError, InteractionError, readTextBody, retryDelay, shouldRetry } from "./errors.ts";
 import { interactionUrl, jsonHeaders, openResponse, StreamDropped } from "./http.ts";
-import { parseArgumentRecord, TERMINAL_STATUSES, type InteractionStream } from "./stream-state.ts";
+import { parseArgumentRecord } from "./reconcile.ts";
+import { TERMINAL_STATUSES, type InteractionStream } from "./stream-state.ts";
 import {
-	canonicalJson, isRecord, stepText,
+	canonicalJson, stepText,
 	type ChatModel, type Snapshot, type Subcontent, type TokenUsage, type WireFunctionTool, type WireImage,
 } from "./types.ts";
 
@@ -173,17 +175,40 @@ function outputStepsFromInteraction(steps: Snapshot[], sentInput: unknown): Extr
 	return { steps: steps.slice(start), incompleteInputEcho: false };
 }
 
+function withSingleAttemptObserver(options: StreamOptions): {
+	requestOptions: StreamOptions;
+	didObserverFail: () => boolean;
+} {
+	let observerFailed = false;
+	const onResponse = options.onResponse;
+	const requestOptions: StreamOptions = {
+		...options,
+		maxRetries: 0,
+		...(onResponse && {
+			onResponse: async (...args: Parameters<typeof onResponse>) => {
+				try {
+					await onResponse(...args);
+				} catch (error) {
+					observerFailed = true;
+					throw error;
+				}
+			},
+		}),
+	};
+	return { requestOptions, didObserverFail: () => observerFailed };
+}
+
+function clampRetryDelay(delay: number, maxRetryDelayMs?: number): number {
+	return maxRetryDelayMs && maxRetryDelayMs > 0 ? Math.min(delay, maxRetryDelayMs) : delay;
+}
+
 /**
  * Fetch the authoritative interaction record when a background SSE stream completes with
  * missing tool arguments, missing tool calls, missing thought signatures, or empty output.
  */
 async function hydrateInteraction(model: ChatModel, base: URL, headers: Headers, id: string, sentInput: unknown,
 	stream: InteractionStream, output: AssistantMessage, options: StreamOptions): Promise<void> {
-	let observerFailed = false;
-	const onResponse = options.onResponse;
-	const hydrateOptions: StreamOptions = { ...options, maxRetries: 0, ...(onResponse && { onResponse: async (...args: Parameters<typeof onResponse>) => {
-		try { await onResponse(...args); } catch (error) { observerFailed = true; throw error; }
-	} }) };
+	const { requestOptions: hydrateOptions, didObserverFail } = withSingleAttemptObserver(options);
 	const url = interactionUrl(base, id);
 	const requestHeaders = jsonHeaders(headers);
 	for (let attempt = 1; ; attempt++) {
@@ -194,7 +219,7 @@ async function hydrateInteraction(model: ChatModel, base: URL, headers: Headers,
 			data = JSON.parse(await readTextBody(response, options.signal));
 		} catch (error) {
 			options.signal?.throwIfAborted();
-			if (observerFailed) throw error;
+			if (didObserverFail()) throw error;
 			const definitive = error instanceof InteractionError && error.status !== undefined && !shouldRetry(error.status, error.headers);
 			appendAssistantMessageDiagnostic(output, { type: "google_interaction_hydrate_failed", timestamp: Date.now(),
 				error: { message: errorText(error) }, details: { interactionId: id, attempt } });
@@ -202,7 +227,7 @@ async function hydrateInteraction(model: ChatModel, base: URL, headers: Headers,
 			const retryHeaders = error instanceof InteractionError ? error.headers : undefined;
 			const hasServerDelay = Boolean(retryHeaders?.get("retry-after-ms") || retryHeaders?.get("retry-after"));
 			const delay = retryDelay(retryHeaders, attempt - 1, options.maxRetryDelayMs ?? 60_000, errorText(error));
-			const waitMs = !hasServerDelay && options.maxRetryDelayMs && options.maxRetryDelayMs > 0 ? Math.min(delay, options.maxRetryDelayMs) : delay;
+			const waitMs = !hasServerDelay ? clampRetryDelay(delay, options.maxRetryDelayMs) : delay;
 			await sleep(waitMs, undefined, { signal: options.signal });
 			continue;
 		}
@@ -224,8 +249,7 @@ async function hydrateInteraction(model: ChatModel, base: URL, headers: Headers,
 					error: { message: error.message }, details: { interactionId: id, attempt } });
 				throw error;
 			}
-			const backoff = retryDelay(undefined, attempt - 1, 0, "");
-			const waitMs = options.maxRetryDelayMs && options.maxRetryDelayMs > 0 ? Math.min(backoff, options.maxRetryDelayMs) : backoff;
+			const waitMs = clampRetryDelay(retryDelay(undefined, attempt - 1, 0, ""), options.maxRetryDelayMs);
 			await sleep(waitMs, undefined, { signal: options.signal });
 			continue;
 		}
@@ -250,11 +274,7 @@ export async function readInteraction(model: ChatModel, base: URL, headers: Head
 	output: AssistantMessage, background: boolean, sentInput: unknown, options: StreamOptions): Promise<Exclude<AssistantMessage["stopReason"], "pending">> {
 	let response: Response | undefined = first, dropped: unknown, failures = 0;
 	// This loop is the only retry policy for re-attaching; it must see observer failures, whatever they throw.
-	let observerFailed = false;
-	const onResponse = options.onResponse;
-	const attach: StreamOptions = { ...options, maxRetries: 0, ...(onResponse && { onResponse: async (...args: Parameters<typeof onResponse>) => {
-		try { await onResponse(...args); } catch (error) { observerFailed = true; throw error; }
-	} }) };
+	const { requestOptions: attach, didObserverFail } = withSingleAttemptObserver(options);
 	for (;;) {
 		const progress = stream.advances;
 		if (response) {
@@ -274,8 +294,7 @@ export async function readInteraction(model: ChatModel, base: URL, headers: Head
 		if (failures > MAX_RESUME_ATTEMPTS) throw dropped;
 		appendAssistantMessageDiagnostic(output, { type: "google_stream_resumed", timestamp: Date.now(), error: { message: errorText(dropped) },
 			details: { interactionId: id, attempt: failures, ...(stream.lastEventId && { lastEventId: stream.lastEventId }) } });
-		const backoff = retryDelay(undefined, failures - 1, 0, "");
-		const delay = options.maxRetryDelayMs && options.maxRetryDelayMs > 0 ? Math.min(backoff, options.maxRetryDelayMs) : backoff;
+		const delay = clampRetryDelay(retryDelay(undefined, failures - 1, 0, ""), options.maxRetryDelayMs);
 		await sleep(delay, undefined, { signal: options.signal });
 		const url = interactionUrl(base, id);
 		url.searchParams.set("stream", "true");
@@ -284,7 +303,7 @@ export async function readInteraction(model: ChatModel, base: URL, headers: Head
 			response = await openResponse(model, url, headers, undefined, attach);
 		} catch (error) {
 			options.signal?.throwIfAborted();
-			if (observerFailed) throw error;
+			if (didObserverFail()) throw error;
 			const definitive = error instanceof InteractionError && error.status !== undefined && !shouldRetry(error.status, error.headers);
 			appendAssistantMessageDiagnostic(output, { type: "google_stream_resume_failed", timestamp: Date.now(), error: { message: errorText(error) },
 				details: { interactionId: id, attempt: failures } });

@@ -172,9 +172,15 @@ test('pi-prime registers core tools, replaces built-in codemode/tool-search with
   loaded.runtime.setActiveTools = names => { activeTools = names; };
   const entries = [], notices = [], statuses = new Map();
   loaded.runtime.appendEntry = (customType, data) => entries.push({ type: 'custom', customType, data });
+  const mockSessionManager = {
+    getEntries: () => entries,
+    getBranch: () => entries,
+    getSessionId: () => 'test-session',
+    buildSessionProjection: () => ({ messages: [] }),
+  };
   const systemPromptOptions = { promptGuidelines: [], sections: {} };
   for (const handler of extension.handlers.get('before_agent_start') ?? []) {
-    await handler({ systemPromptOptions }, { sessionManager: { getBranch: () => [] } });
+    await handler({ systemPromptOptions }, { sessionManager: mockSessionManager });
   }
   assert.ok(!systemPromptOptions.promptGuidelines.some(rule => rule.includes('session_recall')));
   assert.match(systemPromptOptions.sections.execution_resources, /CPU/i);
@@ -194,7 +200,7 @@ test('pi-prime registers core tools, replaces built-in codemode/tool-search with
   let editor = originalEditor;
   const ctx = {
     mode: 'tui', hasUI: true,
-    sessionManager: { getEntries: () => entries, getBranch: () => entries, getSessionId: () => 'test-session' },
+    sessionManager: mockSessionManager,
     ui: {
       getEditorComponent: () => editor,
       setEditorComponent: factory => { editor = factory; },

@@ -1,5 +1,6 @@
 import { isContextOverflow, isRetryableAssistantError, type AssistantMessage } from "@earendil-works/pi-ai";
-import { GOOGLE_INTERACTIONS_API, isRecord } from "./types.ts";
+import { isRecord } from "../utils.ts";
+import { GOOGLE_INTERACTIONS_API } from "./types.ts";
 
 const probeError = (errorMessage: string): AssistantMessage => ({
 	role: "assistant", api: GOOGLE_INTERACTIONS_API, provider: "google", model: "", content: [],

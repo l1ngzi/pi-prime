@@ -1,4 +1,5 @@
 import type { ToolInfo } from "@earendil-works/pi-coding-agent";
+import { isRecord } from "./utils.ts";
 
 type SearchableTool = Pick<ToolInfo, "name" | "description" | "parameters" | "namespace">;
 
@@ -21,11 +22,11 @@ export function isDeclarableInputSchema(schema: unknown): boolean {
 		if (seen.has(node)) return true;
 		seen.add(node);
 		return Object.entries(node).every(([key, value]) => {
-			if (key === "properties" && typeof value === "object" && value !== null && !Array.isArray(value)) {
+			if (key === "properties" && isRecord(value)) {
 				return Object.entries(value).every(([name, property]) =>
 					DECLARABLE_PROPERTY_NAME.test(name) && check(property));
 			}
-			if (SCHEMA_MAP_KEYWORDS.has(key) && typeof value === "object" && value !== null && !Array.isArray(value)) {
+			if (SCHEMA_MAP_KEYWORDS.has(key) && isRecord(value)) {
 				return Object.values(value).every(check);
 			}
 			return LITERAL_DATA_KEYWORDS.has(key) || key.startsWith("x-") || check(value);

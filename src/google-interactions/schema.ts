@@ -1,6 +1,7 @@
 import { clampThinkingLevel, type ModelThinkingLevel, type Tool } from "@earendil-works/pi-ai";
+import { isRecord } from "../utils.ts";
 import {
-	geminiMajorVersion, isRecord,
+	geminiMajorVersion,
 	type ChatModel, type GoogleInteractionsThinkingLevel, type WireFunctionTool,
 } from "./types.ts";
 

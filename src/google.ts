@@ -4,6 +4,7 @@ import {
 	GOOGLE_INTERACTION_ENTRY_TYPE, GOOGLE_INTERACTIONS_API, restoreGoogleInteractionHistory, stream, streamSimple,
 	takePublishedGoogleInteraction, type GoogleInteractionsOptions,
 } from "./google-interactions-api.ts";
+import { lruAdd } from "./utils.ts";
 
 export function toInteractionsModel(model: Model<Api>): Model<Api>;
 export function toInteractionsModel(model: AnyModel): AnyModel;
@@ -63,9 +64,7 @@ export default async function google(pi: ExtensionAPI): Promise<void> {
 			force,
 			sessionEntries: sm.getEntries(),
 		});
-		hydratedSessions.delete(sessionId);
-		hydratedSessions.add(sessionId);
-		if (hydratedSessions.size > MAX_HYDRATED_SESSIONS) hydratedSessions.delete(hydratedSessions.values().next().value!);
+		lruAdd(hydratedSessions, sessionId, MAX_HYDRATED_SESSIONS);
 	};
 	pi.on("session_start", (_event, ctx) => syncFromBranch(ctx, true));
 	pi.on("session_tree", (_event, ctx) => syncFromBranch(ctx, true));
