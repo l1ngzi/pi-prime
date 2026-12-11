@@ -16,8 +16,9 @@ const MIN_PASS_RUN = 6;
 const MAX_POLL_FRAME_LINES = 40;
 
 const READ_OR_SEARCH_PREFIX_RE = /^(?:get-content|gc|cat|type|head|tail|more|less|rg|grep|egrep|fgrep|select-string|sls|git\s+(?:show|diff|log)|gh\s+(?:run|pr)\s+view)\b/i;
+const EMBEDDED_READER_RE = /(?:^|[\s{(&|;])(?:get-content|gc|cat|type|head|tail|more|less|rg|grep|egrep|fgrep|select-string|sls|git\s+(?:show|diff|log)|gh\s+(?:run|pr)\s+view)(?=$|\s)/i;
 
-const POLL_COMMAND_RE = /^(?:gh\s+(?:pr\s+checks\b[^\n;&|]*--watch\b|run\s+watch\b)|watch\s+(?:-\S+\s+)*\S+|kubectl\s+[^\n;&|]*(?:--watch\b|-w\b)|docker\s+(?:events\b|compose\s+ps\b[^\n;&|]*--watch\b))(?=$|\s)/i;
+const POLL_COMMAND_RE = /^(?:gh\s+(?:pr\s+checks\b[^\n;&|]*--watch\b|run\s+watch\b)|watch\s+(?:-\S+\s+)*\S+|kubectl\s+[^\n;&|]*(?:--watch(?:=\S+|-only(?:=\S+)?)?|-w)(?=$|\s)|docker\s+(?:events\b|compose\s+ps\b[^\n;&|]*--watch\b))(?=$|\s)/i;
 const SHELL_POLL_LOOP_RE = /^(?:while|for|until)\b[\s\S]*\b(?:sleep|start-sleep)\b/i;
 
 const TEST_COMMAND_RE = /^(?:(?:npm|pnpm|yarn|bun)\s+(?:run\s+)?test(?::[\w-]+)?|(?:npx|pnpx|bunx)?\s*(?:tsx|node)\s+[^\n;&|]*--test|cargo\s+(?:\+\S+\s+)?(?:test|nextest\s+run)|(?:python3?|py|uv\s+run|poetry\s+run)?\s*pytest|python3?\s+-m\s+(?:pytest|unittest)|go\s+test|(?:npx|pnpx|bunx|pnpm|yarn)?\s*(?:vitest|jest|mocha|ava)|dotnet\s+test|ctest)(?=$|[\s;&|()'"])/i;
@@ -36,6 +37,10 @@ function stripCommandBoilerplate(cmd: string): string {
 export function classifyCommandIntent(cmd: string): CommandIntent | null {
   const cleaned = stripCommandBoilerplate(cmd);
   if (!cleaned) return null;
+
+  // Fail closed if any unquoted part of the command invokes a file reader/searcher (including inside if/for blocks).
+  const unquoted = cleaned.replace(/'[^']*'|"[^"]*"/g, " ");
+  if (EMBEDDED_READER_RE.test(unquoted)) return null;
 
   // Check each top-level statement segment (outside simple pipelines into search/view commands).
   const segments = cleaned.split(/(?:&&|\|\||;|\r?\n)+/).map(s => s.trim()).filter(Boolean);
@@ -95,17 +100,19 @@ function sliceUtf8Tail(text: string, maxBytes: number): string {
 
 const REFRESH_BANNER_RE = /^(?:Refreshing\b.+\bevery\s+\d+|Every\s+\d+(?:\.\d+)?s:|Checking\b.+\bevery\s+\d+)/i;
 
+const GH_CHECKS_ROW_RE = /^([^\t]+\t(?:pending|in_progress|queued|running|pass|fail)\t)(?:0|\d+(?:h\d+m\d+s|m\d+s|s))(\thttps?:\/\/\S+.*)$/i;
+
 function normalizePollLine(line: string): string {
-  // Only normalize known ticking clock/elapsed-age columns and spinner glyphs; never normalize ms latency or key=value metrics.
-  return line
+  // Only normalize spinners, clock timestamps, and the exact 4-column `gh pr checks` elapsed field (with URL column).
+  // Never normalize arbitrary ms latency values or generic numeric/duration columns (e.g., P99 or REPLICA_LAG).
+  let normalized = line
     .replace(/[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏]/g, "<spin>")
     .replace(/(?<=^|\s)\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?Z?(?=\s|$)/g, "<ts>")
     .replace(/(?<=^|\s)\d{2}:\d{2}:\d{2}(?=\s|$)/g, "<time>")
-    .replace(/(?<=^|\s)(?:\d+d)?\d+h\d+m(?:\d+s)?(?=\s|$)/g, "<dur>")
-    .replace(/(?<=^|\s)\d+m\d+s(?=\s|$)/g, "<dur>")
-    .replace(/(?<=^|\s)\d+d\d+h(?=\s|$)/g, "<dur>")
-    .replace(/\t(pending|in_progress|queued|running)\t(?:0|\d+[hms][\dhms]*)\t/gi, "\t$1\t<dur>\t")
     .trimEnd();
+  const ghMatch = GH_CHECKS_ROW_RE.exec(normalized);
+  if (ghMatch) normalized = `${ghMatch[1]}<dur>${ghMatch[2]}`;
+  return normalized;
 }
 
 interface PollBlock {
@@ -266,24 +273,49 @@ interface TestSpan {
   count: number;
 }
 
+const TAP_NOT_OK_RE = /^[ \t]*not ok[ \t]+\d+/;
+const RUST_FAILURES_START_RE = /^(?:failures:[ \t]*$|---- \S+ stdout ----[ \t]*$)/;
+const RUST_RESULT_RE = /^test result:/;
+
 function parseTestSpans(lines: string[]): { spans: TestSpan[]; totalPasses: number } {
   const hasJestSummary = lines.some(l => JEST_VITEST_SUMMARY_RE.test(l.trim()));
   const spans: TestSpan[] = [];
   let totalPasses = 0;
+  let inRustFailures = false;
 
   let i = 0;
   while (i < lines.length) {
     const line = lines[i]!;
 
-    // 0. Skip TAP diagnostic YAML blocks verbatim (`not ok ...` or standalone indented `---` ... `...`)
-    // so embedded `ok N - ...` lines inside assertion actual/expected strings are never misclassified as passes.
-    const yamlBlockAt = TAP_YAML_START_RE.exec(line);
-    if (yamlBlockAt) {
-      const indent = yamlBlockAt[1]!;
-      const endRe = new RegExp(`^${indent}\\.\\.\\.[ \\t]*$`);
-      let y = i + 1;
-      while (y < lines.length && !endRe.test(lines[y]!)) y++;
-      const end = y < lines.length ? y + 1 : lines.length;
+    // 0a. Preserve Rust `failures:` / `---- <test> stdout ----` sections completely verbatim so printed test stdout
+    // (including embedded TAP `ok` or Node `✔` fixtures) is never misclassified as passing tests.
+    if (RUST_FAILURES_START_RE.test(line)) {
+      inRustFailures = true;
+      spans.push({ kind: "other", start: i, end: i + 1, count: 0 });
+      i++;
+      continue;
+    }
+    if (inRustFailures) {
+      if (RUST_RESULT_RE.test(line)) inRustFailures = false;
+      spans.push({ kind: "other", start: i, end: i + 1, count: 0 });
+      i++;
+      continue;
+    }
+
+    // 0b. Skip TAP `not ok` diagnostic YAML blocks verbatim (`not ok ...` followed by indented `---` ... `...`)
+    // without letting a stray indented `---` in ordinary logs swallow the rest of the file.
+    if (TAP_NOT_OK_RE.test(line)) {
+      let end = i + 1;
+      if (end < lines.length) {
+        const yamlStart = TAP_YAML_START_RE.exec(lines[end]!);
+        if (yamlStart) {
+          const indent = yamlStart[1]!;
+          const endRe = new RegExp(`^${indent}\\.\\.\\.[ \\t]*$`);
+          let y = end + 1;
+          while (y < lines.length && !endRe.test(lines[y]!)) y++;
+          end = y < lines.length ? y + 1 : lines.length;
+        }
+      }
       spans.push({ kind: "other", start: i, end, count: 0 });
       i = end;
       continue;
@@ -395,8 +427,8 @@ function foldTestLines(lines: string[]): { lines: string[]; foldedPasses: number
 
 // ---------- Diagnostic-First UTF-8 Byte Budget ----------
 
-const DIAGNOSTIC_LINE_RE = /(?:^[ \t]*(?:✖|×|✕|not ok\b|FAIL\b|FAILED\b|--- FAIL:|=== FAILURES ===|failing tests:|failures:|---- \S+ stdout ----$|thread '[^']*' panicked at\b|error(?:\[E\d+\]|\s+TS\d+)?:|panicked at|Traceback \(most recent call last\)|AssertionError|ERR_ASSERTION)|[ \t]+\.\.\.[ \t]+FAILED[ \t]*$|\bAssertionError\b|\bERR_ASSERTION\b|\bFAILURES\b)/;
-const RUST_PANIC_HEADER_RE = /^(?:---- \S+ stdout ----$|thread '[^']*' panicked at\b)/;
+const DIAGNOSTIC_LINE_RE = /(?:^[ \t]*(?:✖|×|✕|not ok\b|FAIL\b|FAILED\b|--- FAIL:|=== FAILURES ===|failing tests:|failures:|---- \S+ stdout ----$|thread '[^']*' (?:\(\d+\) )?panicked at\b|error(?:\[E\d+\]|\s+TS\d+)?:|panicked at|Traceback \(most recent call last\)|AssertionError|ERR_ASSERTION)|[ \t]+\.\.\.[ \t]+FAILED[ \t]*$|\bAssertionError\b|\bERR_ASSERTION\b|\bFAILURES\b)/;
+const RUST_PANIC_HEADER_RE = /^(?:---- \S+ stdout ----$|thread '[^']*' (?:\(\d+\) )?panicked at\b)/;
 const SUMMARY_LINE_RE = /^(?:ℹ |# (?:tests|suites|pass|fail|cancelled|skipped|todo|duration_ms)\b|test result:|Test Suites:|Test Files|Tests[ \t]+|=== short test summary|Ran \d+ tests?|\d+ passed\b|\d+ failed\b|ok[ \t]+\S+[ \t]+\d|FAIL[ \t]+\S+[ \t]+\d)/;
 
 function isDiagnosticLine(line: string): boolean {

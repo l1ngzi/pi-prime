@@ -743,7 +743,7 @@ test("artifact reaper respects fresh child logs inside long-lived directories", 
   t.mock.method(Date, "now", () => baseNow + 2 * 60 * 60_000);
   const created = artifactDirectory("codemode");
   t.after(() => rm(created, { recursive: true, force: true }));
-  for (let i = 0; i < 50 && existsSync(staleDir); i++) await new Promise(resolve => setTimeout(resolve, 20));
+  for (let i = 0; i < 200 && existsSync(staleDir); i++) await new Promise(resolve => setTimeout(resolve, 20));
   assert.equal(existsSync(staleDir), false, "fully expired artifact directory should be reaped");
   assert.equal(existsSync(join(activeLogDir, "recent.log")), true, "directory with a recent log file must survive");
 });

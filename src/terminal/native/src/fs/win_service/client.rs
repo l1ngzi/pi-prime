@@ -31,6 +31,7 @@ pub(super) struct Reply<T> {
     version: Option<String>,
     pub(super) protocol_version: Option<u32>,
     #[serde(default)]
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(super) ops_version: Option<u32>,
     #[serde(default)]
     strict_acl: Option<bool>,

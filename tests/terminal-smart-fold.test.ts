@@ -30,6 +30,8 @@ test("classifyCommandIntent gates strictly on test and polling producers while r
     "Start-Sleep -Seconds 5; gh pr checks 2 --watch --interval 15",
     "gh run watch 12345",
     "kubectl get pods -w",
+    "kubectl get pods --watch=true",
+    "kubectl get pods --watch-only",
     "watch uptime",
     "watch -n 2 kubectl get pods",
     "for ($i = 0; $i -lt 10; $i++) { gh pr checks 2; Start-Sleep -Seconds 5 }",
@@ -51,6 +53,7 @@ test("classifyCommandIntent gates strictly on test and polling producers while r
     "cat old.log || npm test",
     "npm test && cat previous.tap",
     "Get-Content archive.log; cargo test",
+    "npm test; if ($true) { Get-Content archive.log }",
   ]) {
     assert.equal(classifyCommandIntent(cmd), null, cmd);
   }
@@ -80,27 +83,29 @@ test("foldTerminalOutput collapses repeated polling frames while preserving ever
   assert.match(folded.text, /test \(macos-latest\)\tfail\t2m36s/);
   assert.match(folded.text, /\[\.\.\. same status repeated 7 more times \.\.\.\]/);
 
-  // Ticking elapsed durations fold intermediate frames while keeping first, transitions, and latest.
+  // Ticking timestamps fold intermediate frames while keeping first, transitions, and latest.
   const ticking = Array.from({ length: 10 }, (_, i) => [
     "Every 2.0s: kubectl get pods -n production-cluster",
-    `api-worker-7c9d8f4b2-x9k2p  1/1  Running  0  0m${10 + i * 2}s  healthy`,
-    `job-runner-5f8b6c1a9-m4q7r  1/1  Running  0  0m${10 + i * 2}s  healthy`,
+    `api-worker-7c9d8f4b2-x9k2p  1/1  Running  0  12:00:${String(10 + i * 2).padStart(2, "0")}  healthy`,
+    `job-runner-5f8b6c1a9-m4q7r  1/1  Running  0  12:00:${String(10 + i * 2).padStart(2, "0")}  healthy`,
   ].join("\n")).join("\n\n");
   const foldedTick = foldTerminalOutput(ticking, "poll", 32_000);
   assert.ok(foldedTick);
-  assert.match(foldedTick.text, /0m10s/);
+  assert.match(foldedTick.text, /12:00:10/);
   assert.match(foldedTick.text, /8 similar status updates folded/);
-  assert.match(foldedTick.text, /0m28s/);
+  assert.match(foldedTick.text, /12:00:28/);
 
-  // R1-006/R2-002: Latency/metric spikes in ms (e.g., p99=950ms) are NEVER normalized away as unchanged polls.
+  // R1-006/R2-002/R2-005: Latency spikes (including TSV P99 column) and REPLICA_LAG durations are NEVER normalized away.
   const metricFrames = [
-    ...Array.from({ length: 7 }, (_, i) => `Every 2.0s: probe-cluster-health\nservice-api-gateway-west  ok  p99=12ms  0m${10 + i * 2}s`),
-    "Every 2.0s: probe-cluster-health\nservice-api-gateway-west  ok  p99=950ms  0m24s",
-    ...Array.from({ length: 7 }, (_, i) => `Every 2.0s: probe-cluster-health\nservice-api-gateway-west  ok  p99=12ms  0m${26 + i * 2}s`),
+    ...Array.from({ length: 7 }, (_, i) => `Every 2.0s: probe-cluster-health\nSERVICE\tSTATUS\tP99\tREPLICA_LAG\nservice-api-gateway-west\trunning\t20ms\t0m05s\t12:00:${String(10 + i * 2).padStart(2, "0")}`),
+    "Every 2.0s: probe-cluster-health\nSERVICE\tSTATUS\tP99\tREPLICA_LAG\nservice-api-gateway-west\trunning\t950ms\t0m05s\t12:00:24",
+    "Every 2.0s: probe-cluster-health\nSERVICE\tSTATUS\tP99\tREPLICA_LAG\nservice-api-gateway-west\trunning\t20ms\t9m50s\t12:00:26",
+    ...Array.from({ length: 7 }, (_, i) => `Every 2.0s: probe-cluster-health\nSERVICE\tSTATUS\tP99\tREPLICA_LAG\nservice-api-gateway-west\trunning\t20ms\t0m05s\t12:00:${String(28 + i * 2).padStart(2, "0")}`),
   ].join("\n\n");
   const foldedMetrics = foldTerminalOutput(metricFrames, "poll", 32_000);
   assert.ok(foldedMetrics);
-  assert.match(foldedMetrics.text, /p99=950ms/, "transient latency spike must be preserved verbatim");
+  assert.match(foldedMetrics.text, /950ms/, "TSV P99 latency spike must be preserved verbatim");
+  assert.match(foldedMetrics.text, /9m50s/, "REPLICA_LAG duration spike must be preserved verbatim");
 
   // R1-021: Large contiguous blank-line runs never trigger spread argument RangeError.
   const hugeBlanks = [
@@ -284,21 +289,33 @@ test("foldTerminalOutput folds large test suites across runners while preserving
   assert.ok(Buffer.byteLength(foldedPreFail.text, "utf8") <= 1_024);
   assert.match(foldedPreFail.text, /not ok 17 - missing settings/);
 
-  // 11. R1-010: Rust `thread '...' panicked at` and unindented cause survive tight budget,
-  // and truly truncated diagnostics report `some failure diagnostics truncated` honestly.
+  // 11. R1-010/R2-004/R2-012: Rust `thread '...' (tid) panicked at`, unindented cause, and embedded TAP `ok` inside
+  // `---- ... stdout ----` failure sections are preserved verbatim, and truly truncated diagnostics report honestly.
   const rustPanicTight = [
     ...Array.from({ length: 40 }, () => `noise prefix ${"a".repeat(150)}`),
     ...Array.from({ length: 25 }, (_, i) => `test fs::pass_${i} ... ok`),
     "---- fs::panic_case stdout ----",
-    "thread 'fs::panic_case' panicked at src/fs.rs:99:5:",
+    ...Array.from({ length: 10 }, (_, i) => `ok ${i + 1} - printed inside failing rust test stdout`),
+    "thread 'fs::panic_case' (47228) panicked at src/fs.rs:99:5:",
     "explicit unindented panic cause sentinel",
     "test result: FAILED. 25 passed; 1 failed",
   ].join("\n");
-  const foldedRustPanic = foldTerminalOutput(rustPanicTight, "test", 2_048);
+  const foldedRustPanic = foldTerminalOutput(rustPanicTight, "test", 3_072);
   assert.ok(foldedRustPanic);
-  assert.match(foldedRustPanic.text, /thread 'fs::panic_case' panicked at src\/fs\.rs:99:5:/);
+  assert.match(foldedRustPanic.text, /ok 1 - printed inside failing rust test stdout/);
+  assert.match(foldedRustPanic.text, /thread 'fs::panic_case' \(47228\) panicked at src\/fs\.rs:99:5:/);
   assert.match(foldedRustPanic.text, /explicit unindented panic cause sentinel/);
   assert.match(foldedRustPanic.summary, /preserved failure diagnostics/);
+
+  // 12. R2-011: A stray indented `---` separator in ordinary log output does not swallow subsequent test lines.
+  const strayDash = [
+    "  ---",
+    ...passLines.slice(0, 15),
+    "ℹ pass 15",
+  ].join("\n");
+  const foldedStray = foldTerminalOutput(strayDash, "test", 32_000);
+  assert.ok(foldedStray);
+  assert.match(foldedStray.text, /\[\.\.\. 15 passing tests folded \.\.\.\]/);
 
   const hugeDiagTrunc = foldTerminalOutput(megaFail, "test", 1_024);
   assert.ok(hugeDiagTrunc);
@@ -403,8 +420,8 @@ test("multi-batch write_stdin does not replay prior batches when later output tr
   await writeFile(batchFile, [
     'import test from "node:test";',
     'import assert from "node:assert/strict";',
-    'console.log("BATCH_A_NONFOLDABLE_SENTINEL");',
-    'test("pause before batch B", async () => { await new Promise(r => setTimeout(r, 1500)); });',
+    'process.stdout.write("BATCH_A_NONFOLDABLE_SENTINEL\\n");',
+    'test("pause before batch B", async () => { await new Promise(r => setTimeout(r, 2500)); });',
     'for (let i = 1; i <= 120; i++) {',
     '  test(`batch B synthetic passing line number ${i} with extra padding text for truncation`, () => { assert.ok(true); });',
     '}',
@@ -412,13 +429,20 @@ test("multi-batch write_stdin does not replay prior batches when later output tr
 
   const first = await run("exec_command", {
     cmd: "node --test --test-reporter=spec two-batch.test.mjs",
-    yield_time_ms: 400,
+    yield_time_ms: 800,
     max_output_tokens: 800,
   });
-  const firstStructured = first.structuredContent as { session_id?: number; exit_code?: number };
-  assert.ok(firstStructured.session_id !== undefined, "first poll must yield while batch B is still pending");
+  let current = first.structuredContent as { session_id?: number; exit_code?: number; output: string };
+  let sawBatchA = current.output.includes("BATCH_A_NONFOLDABLE_SENTINEL");
+  while (!sawBatchA && current.session_id !== undefined) {
+    const next = await run("write_stdin", { session_id: current.session_id, yield_time_ms: 400, max_output_tokens: 800 });
+    current = next.structuredContent as { session_id?: number; exit_code?: number; output: string };
+    sawBatchA = current.output.includes("BATCH_A_NONFOLDABLE_SENTINEL");
+  }
+  assert.equal(sawBatchA, true, "batch A sentinel must be delivered before collecting batch B");
+  assert.ok(current.session_id !== undefined, "session must still be running when collecting batch B");
   const second = await run("write_stdin", {
-    session_id: firstStructured.session_id,
+    session_id: current.session_id,
     yield_time_ms: 30_000,
     max_output_tokens: 800,
   });

@@ -149,7 +149,10 @@ async function withLock<T>(locks: Map<number, Promise<void>>, id: number, signal
   }
 }
 
-const modelDisplays = new WeakMap<TerminalOutput, FoldedDisplay>();
+const displayStoreKey = Symbol.for("pi-prime.terminal.modelDisplays");
+const modelDisplays: WeakMap<TerminalOutput, FoldedDisplay> =
+  ((globalThis as Record<symbol, unknown>)[displayStoreKey] as WeakMap<TerminalOutput, FoldedDisplay> | undefined)
+  ?? (((globalThis as Record<symbol, unknown>)[displayStoreKey] = new WeakMap<TerminalOutput, FoldedDisplay>()) as WeakMap<TerminalOutput, FoldedDisplay>);
 
 export function getModelDisplay(output: TerminalOutput): FoldedDisplay | undefined {
   return modelDisplays.get(output);
@@ -402,7 +405,7 @@ export class TerminalRuntime {
       const intent = !session.tty && !cancelled && output.maxBytes > 0 && logAvailable && !session.logTruncated
         ? classifyCommandIntent(session.cmd)
         : null;
-      if (intent) {
+      if (intent && (intent === "poll" || session.deliveredBytes === 0)) {
         let source: string | null = null;
         if (!output.truncated) {
           source = output.text;

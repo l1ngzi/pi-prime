@@ -530,7 +530,7 @@ export async function ensureMftService(
 
   // If PI_PRIME_TERMINAL_BIN points at an older helper binary without `--ensure-service`,
   // warn clearly instead of failing with an obscure bridge CLI error.
-  if (usingDefaultInstaller && status.supports_ensure === false) {
+  if (usingDefaultInstaller && status.supports_ensure !== true) {
     notify(
       `Installed native helper (v${status.binary_version}) does not support automatic Windows $MFT service setup. Update pi-prime or run /terminal fs install. ${disableHint}`,
       "warning",

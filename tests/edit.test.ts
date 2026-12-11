@@ -380,12 +380,27 @@ test("edit failure diagnostics pinpoint exact duplicate lines and closest read w
 	);
 	assert.ok(performance.now() - started < 500, "closest-match locator should stay tightly bounded on 25k-line files");
 
-	// R1-001/R1-005/R2-001: Single-line file with 20,000 duplicate tokens stays O(N) without quadratic newline scans.
+	// R1-001/R1-005/R2-001: Single-line file with 20,000 duplicate tokens stays O(N) without quadratic overlap/newline scans.
 	const oneLineCsv = Array.from({ length: 20_000 }, () => "item=val").join(",");
 	const single = await fixture(t, oneLineCsv);
 	const dupStart = performance.now();
-	await assert.rejects(single.run([{ oldText: "item=val", newText: "item=new" }]), /matches at lines 1, 1, 1, 1, 1, \.\.\.; 20000 total/);
-	assert.ok(performance.now() - dupStart < 250, "duplicateLineHint should be linear on single-line files");
+	await assert.rejects(single.run([{ oldText: "item=val", newText: "item=new" }]), /matches at lines 1, 1, 1, 1, 1, \.\.\.; 1000\+ total/);
+	assert.ok(performance.now() - dupStart < 250, "duplicateLineHint should be bounded on single-line files");
+
+	// R2-002: Giant single-line file (>4KB line) skips expensive Tier 2 tokenization instead of blocking the event loop.
+	const megaLine = Array.from({ length: 5_000 }, (_, i) => `key_${i}=value_${i}`).join(",");
+	const mega = await fixture(t, megaLine);
+	const megaStart = performance.now();
+	await assert.rejects(mega.run([{ oldText: "key_0=value_0\nkey_1=value_1\nkey_2=missing", newText: "x" }]), /No exact match/);
+	assert.ok(performance.now() - megaStart < 250, "Tier 2 must stay fast on oversized single-line files");
+
+	// R2-006: CR-only files omit line-number hints so hints never conflict with LF-based read offsets.
+	const crOnly = await fixture(t, "first\r  second()\rthird");
+	await assert.rejects(crOnly.run([{ oldText: "\tsecond()", newText: "x" }]), (err: Error) => {
+		assert.match(err.message, /No exact match/);
+		assert.doesNotMatch(err.message, /Closest match/);
+		return true;
+	});
 
 	// R1-008/R1-022: Trailing LF on oldText never reports an end line past EOF.
 	const eofFixture = await fixture(t, "line1\n  finalLine()\n");

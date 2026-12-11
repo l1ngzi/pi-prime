@@ -2618,7 +2618,11 @@ test("AgentSession persists continuation anchors across process restarts, toolUs
 	await s2.prompt("Resumed after restart");
 	assert.equal(mock2.requests.length, 1);
 	assert.equal(mock2.requests[0].body.previous_interaction_id, "p1-turn-2");
-	assert.deepEqual(mock2.requests[0].body.input, [input("Resumed after restart")]);
+	// Pi 1.9.1+ emits an incremental <model> system_input patch when resuming on a different model while preserving previous_interaction_id.
+	assert.deepEqual(mock2.requests[0].body.input, [
+		{ type: "system_input", content: [text(`Updated system prompt section "model":\n\n<model>\nYou are powered by the model ${model.name} (id: ${model.id}, provider: ${model.provider}).\n</model>`)] },
+		input("Resumed after restart"),
+	]);
 	s2.dispose();
 
 	// Process 3: server reports p2-turn-1 expired (404) -> falls back once to full stateless replay WITH preserved same-origin thought signatures across models!
@@ -2696,7 +2700,10 @@ test("AgentSession persists continuation anchors across process restarts, toolUs
 	t.mock.method(globalThis, "fetch", treeMock.fetch);
 	await s6.prompt("Branch from first assistant");
 	assert.equal(treeMock.requests[0].body.previous_interaction_id, "p1-turn-1");
-	assert.deepEqual(treeMock.requests[0].body.input, [input("Branch from first assistant")]);
+	assert.deepEqual(treeMock.requests[0].body.input, [
+		{ type: "system_input", content: [text(`Updated system prompt section "model":\n\n<model>\nYou are powered by the model ${model.name} (id: ${model.id}, provider: ${model.provider}).\n</model>`)] },
+		input("Branch from first assistant"),
+	]);
 	s6.dispose();
 
 	// Process 6b: compaction preserves originHash for assistant messages kept via firstKeptEntryId

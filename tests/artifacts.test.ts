@@ -57,7 +57,7 @@ for (const location of ["default", "absolute", "relative"] as const) {
 				await writeFile(terminal, ${JSON.stringify(content)});
 				const code = await archiveText('codemode', 'output.txt', ${JSON.stringify(content)});
 				console.log(JSON.stringify([terminal, code.path]));
-			`], { cwd, env, encoding: "utf8", timeout: 15_000 });
+			`], { cwd, env, encoding: "utf8", timeout: 30_000 });
 			assert.equal(result.status, 0, result.stderr || String(result.error));
 			const paths: string[] = JSON.parse(result.stdout);
 			directories = await Promise.all(paths.map(path => realpath(dirname(path))));

@@ -12,6 +12,9 @@ const MAX_TIER1_COMPARISONS = 50_000;
 const MAX_TIER2_CANDIDATES = 64;
 const MAX_TIER2_COMPARISONS = 5_000;
 const MAX_DUPLICATE_LINES = 5;
+const MAX_DUPLICATE_COUNT = 1_000;
+const MAX_TIER2_LINE_CHARS = 4_000;
+const MAX_TIER2_SCAN_CHARS = 1_000_000;
 
 const normWS = (line: string) => line.trim().replace(/\s+/g, " ");
 const extractTokens = (line: string): string[] => line.match(/[A-Za-z0-9_$]{2,}|[\u4e00-\u9fff]+/g) ?? [];
@@ -30,9 +33,11 @@ function readWindowHint(start: number, end: number, totalLines: number): string 
 function duplicateLineHint(normalized: string, needle: string, firstStart: number): string {
 	const lines: number[] = [];
 	let total = 0;
+	let capped = false;
 	let line = 1;
 	let nextNl = normalized.indexOf("\n", 0);
-	for (let pos = firstStart; pos >= 0; pos = normalized.indexOf(needle, pos + 1)) {
+	const stepAfterLines = Math.max(1, needle.length);
+	for (let pos = firstStart; pos >= 0; ) {
 		total++;
 		if (lines.length < MAX_DUPLICATE_LINES) {
 			while (nextNl >= 0 && nextNl < pos) {
@@ -40,20 +45,26 @@ function duplicateLineHint(normalized: string, needle: string, firstStart: numbe
 				nextNl = normalized.indexOf("\n", nextNl + 1);
 			}
 			lines.push(line);
+			pos = normalized.indexOf(needle, pos + 1);
+		} else {
+			if (total >= MAX_DUPLICATE_COUNT) {
+				capped = normalized.indexOf(needle, pos + stepAfterLines) >= 0;
+				break;
+			}
+			pos = normalized.indexOf(needle, pos + stepAfterLines);
 		}
 	}
 	const list = lines.join(", ");
+	if (capped) return ` (matches at lines ${list}, ...; ${MAX_DUPLICATE_COUNT}+ total)`;
 	return total > MAX_DUPLICATE_LINES
 		? ` (matches at lines ${list}, ...; ${total} total)`
 		: ` (matches at lines ${list})`;
 }
 
-function lineSimilarity(aNorm: string, aToks: readonly string[], bNorm: string, bToks: readonly string[]): number {
+function lineSimilarity(aNorm: string, aSet: ReadonlySet<string>, bNorm: string, bSet: ReadonlySet<string>): number {
 	if (aNorm === bNorm) return 1;
 	if (!aNorm || !bNorm) return 0;
-	if (aToks.length && bToks.length) {
-		const aSet = new Set(aToks);
-		const bSet = new Set(bToks);
+	if (aSet.size && bSet.size) {
 		let overlap = 0;
 		for (const tok of aSet) if (bSet.has(tok)) overlap++;
 		return (2 * overlap) / (aSet.size + bSet.size);
@@ -121,35 +132,38 @@ function locateClosestMatch(normalized: string, needle: string, anchored = false
 		anchorSet.add(idx);
 		if (anchorSet.size >= 4) break;
 	}
-	const needleTokens = needleNorm.map(extractTokens);
+	const needleTokenSets = needleNorm.map(line => new Set(extractTokens(line)));
 	const anchors = [...anchorSet].map(idx => {
 		const text = needleNorm[idx]!;
-		const toks = needleTokens[idx]!;
-		const longestTok = [...toks].sort((a, b) => b.length - a.length)[0] ?? "";
-		return { idx, text, toks, longestTok };
+		const tokSet = needleTokenSets[idx]!;
+		const longestTok = [...tokSet].sort((a, b) => b.length - a.length)[0] ?? "";
+		return { idx, text, tokSet, longestTok };
 	});
 
 	const strongCandidates = new Set<number>();
 	const weakCandidates = new Set<number>();
 	const maxStart = Math.max(0, totalFileLines - 1);
+	let scannedChars = 0;
 	for (let r = 0; r < totalFileLines && strongCandidates.size < MAX_TIER2_CANDIDATES; r++) {
 		const line = fileNorm[r]!;
-		if (!line) continue;
-		let lineToks: string[] | undefined;
+		if (!line || line.length > MAX_TIER2_LINE_CHARS) continue;
+		scannedChars += line.length;
+		if (scannedChars > MAX_TIER2_SCAN_CHARS) break;
+		let lineTokSet: Set<string> | undefined;
 		for (const anchor of anchors) {
 			let strong = line === anchor.text;
 			if (!strong && anchor.longestTok.length >= 6 && line.includes(anchor.longestTok)) {
-				lineToks ??= extractTokens(line);
-				strong = lineSimilarity(anchor.text, anchor.toks, line, lineToks) >= 0.35;
+				lineTokSet ??= new Set(extractTokens(line));
+				strong = lineSimilarity(anchor.text, anchor.tokSet, line, lineTokSet) >= 0.35;
 			}
 			if (strong) {
 				strongCandidates.add(Math.max(0, Math.min(maxStart, r - anchor.idx)));
 				if (strongCandidates.size >= MAX_TIER2_CANDIDATES) break;
 				continue;
 			}
-			if (weakCandidates.size < MAX_TIER2_CANDIDATES && anchor.toks.length >= 2) {
-				lineToks ??= extractTokens(line);
-				if (lineSimilarity(anchor.text, anchor.toks, line, lineToks) >= 0.5) {
+			if (weakCandidates.size < MAX_TIER2_CANDIDATES && anchor.tokSet.size >= 2) {
+				lineTokSet ??= new Set(extractTokens(line));
+				if (lineSimilarity(anchor.text, anchor.tokSet, line, lineTokSet) >= 0.5) {
 					weakCandidates.add(Math.max(0, Math.min(maxStart, r - anchor.idx)));
 				}
 			}
@@ -162,11 +176,12 @@ function locateClosestMatch(normalized: string, needle: string, anchored = false
 	}
 	if (!candidateStarts.size) return "";
 
-	const fileTokCache = new Map<number, string[]>();
-	const toksAt = (idx: number) => {
+	const fileTokCache = new Map<number, Set<string>>();
+	const tokSetAt = (idx: number) => {
 		let cached = fileTokCache.get(idx);
 		if (!cached) {
-			cached = extractTokens(fileNorm[idx]!);
+			const line = fileNorm[idx]!;
+			cached = line.length <= MAX_TIER2_LINE_CHARS ? new Set(extractTokens(line)) : new Set();
 			fileTokCache.set(idx, cached);
 		}
 		return cached;
@@ -192,7 +207,7 @@ function locateClosestMatch(normalized: string, needle: string, anchored = false
 				for (const r of d === 0 ? [target] : [target - d, target + d]) {
 					if (r < lo || r > hi) continue;
 					comparisons++;
-					const sim = lineSimilarity(needleNorm[j]!, needleTokens[j]!, fileNorm[r]!, toksAt(r));
+					const sim = lineSimilarity(needleNorm[j]!, needleTokenSets[j]!, fileNorm[r]!, tokSetAt(r));
 					if (sim > best) { best = sim; bestRow = r; }
 					if (best === 1) break;
 				}
@@ -228,6 +243,7 @@ function locateClosestMatch(normalized: string, needle: string, anchored = false
 }
 
 function replaceExact(original: string, edits: Edit[], path: string, hasBom: boolean): string {
+	const hasBareCR = /\r(?!\n)/.test(original);
 	const normalized = toLF(original);
 	if (!edits.length) throw new Error("Supply at least one replacement.");
 	const matches = edits.map(({ oldText, newText }, i) => {
@@ -240,11 +256,11 @@ function replaceExact(original: string, edits: Edit[], path: string, hasBom: boo
 		if (!needle) throw new Error(`edits[${i}].oldText is empty.`);
 		const start = anchored ? 0 : normalized.indexOf(needle);
 		if (start < 0 || (anchored && !normalized.startsWith(needle))) {
-			const hint = locateClosestMatch(normalized, needle, anchored);
+			const hint = hasBareCR ? "" : locateClosestMatch(normalized, needle, anchored);
 			throw new Error(`No exact match for edits[${i}].oldText in ${path}.${hint} Read the file again and copy the current text including whitespace.`);
 		}
 		if (!anchored && normalized.indexOf(needle, start + 1) >= 0) {
-			const hint = duplicateLineHint(normalized, needle, start);
+			const hint = hasBareCR ? "" : duplicateLineHint(normalized, needle, start);
 			throw new Error(`edits[${i}].oldText is not unique in ${path}${hint}. Include more surrounding context.`);
 		}
 		return { start, end: start + needle.length, newText: toLF(newText) };
