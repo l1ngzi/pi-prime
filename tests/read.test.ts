@@ -284,3 +284,33 @@ test("read walks PNG chunks past the 4100-byte sniff window so APNG with large m
 	await writeFile(join(directory, "apng-many-chunks.png"), apngManyChunks);
 	await assert.rejects(execute({ path: "apng-many-chunks.png" }, ctx), /NUL/);
 });
+
+test("read displays line ranges and EOF on windowed model output while keeping structuredContent clean", async t => {
+	const cwd = await mkdtemp(join(tmpdir(), "pi-prime-read-range-"));
+	t.after(() => rm(cwd, { recursive: true, force: true }));
+	const ctx = { cwd } as ExtensionToolContext;
+
+	// Windowed reads on a CRLF file with BOM and no trailing newline.
+	await writeFile(join(cwd, "win.txt"), "\uFEFFline1\r\nline2\r\nline3");
+	const full = await execute({ path: "win.txt" }, ctx);
+	assert.equal((full.content[0] as { text: string }).text, "\uFEFFline1\r\nline2\r\nline3");
+	assert.equal(full.structuredContent, "\uFEFFline1\r\nline2\r\nline3");
+
+	const sliceMid = await execute({ path: "win.txt", offset: 1, limit: 2 }, ctx);
+	assert.equal(sliceMid.structuredContent, "\uFEFFline1\r\nline2\r\n\n[1 more lines in file. Use offset=3 to continue.]");
+	assert.equal((sliceMid.content[0] as { text: string }).text, "\uFEFFline1\r\nline2\r\n\n[Showing lines 1-2 of 3 (1 more). Use offset=3 to continue.]");
+
+	const sliceEof = await execute({ path: "win.txt", offset: 3, limit: 5 }, ctx);
+	assert.equal(sliceEof.structuredContent, "line3");
+	assert.equal((sliceEof.content[0] as { text: string }).text, "line3\n\n[Showing lines 3-3 of 3 (end of file).]");
+
+	const offsetOnly = await execute({ path: "win.txt", offset: 2 }, ctx);
+	assert.equal(offsetOnly.structuredContent, "line2\r\nline3");
+	assert.equal((offsetOnly.content[0] as { text: string }).text, "line2\r\nline3\n\n[Showing lines 2-3 of 3 (end of file).]");
+
+	// Large file early window does not scan to EOF, yet reports the shown range in display text.
+	await writeFile(join(cwd, "huge.txt"), "one\ntwo\n" + "界".repeat(100_000));
+	const hugeWin = await execute({ path: "huge.txt", offset: 1, limit: 2 }, ctx);
+	assert.equal(hugeWin.structuredContent, "one\ntwo\n\n[More lines in file. Use offset=3 to continue.]");
+	assert.equal((hugeWin.content[0] as { text: string }).text, "one\ntwo\n\n[Showing lines 1-2. More lines in file. Use offset=3 to continue.]");
+});

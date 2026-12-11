@@ -250,3 +250,133 @@ test("edit detects an external atomic save between read and write without clobbe
 		syncBuiltinESMExports();
 	}
 });
+
+test("edit failure diagnostics pinpoint exact duplicate lines and closest read windows without fuzzy writes", async t => {
+	let reader!: ToolDefinition;
+	read({ getSettings: () => ({}), registerTool: definition => { reader = definition as ToolDefinition; } } as ExtensionAPI);
+	const sample = [
+		"\uFEFF// header 😀",
+		"import { fs } from \"node:fs\";",
+		"",
+		"const TERMINAL_STATUSES = new Set([\"completed\", \"failed\", \"budget_exceeded\"]);",
+		"",
+		"function terminalNextStep(name: string, args: string, direct: ReadonlySet<string>, purpose = \"\"): string {",
+		"\treturn `${name}:${args}:${direct.size}:${purpose}`;",
+		"}",
+		"",
+		"export function activeWaiter(job: { waiters: { ctx?: string }[] }) {",
+		"\tfor (let i = job.waiters.length - 1; i >= 0; i--) {",
+		"\t\tif (job.waiters[i]!.ctx) return job.waiters[i];",
+		"\t}",
+		"\treturn job.waiters.at(-1);",
+		"}",
+		"",
+		"use std::fs;",
+		"use std::path::{Path, PathBuf};",
+		"",
+		"const dup = \"alpha\"; const dup2 = \"alpha\";",
+		"const x1 = \"needle\";",
+		"const x2 = \"needle\";",
+		"const x3 = \"needle\";",
+		"const x4 = \"needle\";",
+		"const x5 = \"needle\";",
+		"const x6 = \"needle\";",
+		"const x7 = \"needle\";",
+	].join("\r\n") + "\r\n";
+	const f = await fixture(t, sample);
+
+	// Helper: parse suggested offset/limit and verify read returns the real text on disk.
+	async function assertSuggestedReadContains(errMsg: string, expectedSnippet: string) {
+		const m = /use read with offset=(\d+), limit=(\d+)/.exec(errMsg);
+		assert.ok(m, `expected read window hint in: ${errMsg}`);
+		const res = await reader.execute("read", { path: f.path, offset: Number(m[1]), limit: Number(m[2]) }, undefined, undefined, f.ctx);
+		const text = (res.content[0] as { text: string }).text;
+		assert.ok(text.includes(expectedSnippet), `read window did not include ${JSON.stringify(expectedSnippet)}:\n${text}`);
+	}
+
+	// Tier 1: whitespace/indentation mismatch.
+	await assert.rejects(
+		f.run([{ oldText: "    return `${name}:${args}:${direct.size}:${purpose}`;", newText: "x" }]),
+		(err: Error) => {
+			assert.match(err.message, /Closest match at line 7 \(whitespace differs; use read with offset=4, limit=7\)\./);
+			assert.match(err.message, /This call made no changes/);
+			return true;
+		},
+	);
+
+	// Tier 2: missing enum member on single line, missing default param, wrong body, and deleted middle line (cargo fix).
+	for (const [wrongOld, expectedSnippet, expectedLineRe] of [
+		[
+			"const TERMINAL_STATUSES = new Set([\"completed\", \"failed\"]);",
+			"budget_exceeded",
+			/line 4/,
+		],
+		[
+			"function terminalNextStep(name: string, args: string, direct: ReadonlySet<string>): string {",
+			"purpose = \"\"",
+			/line 6/,
+		],
+		[
+			"export function activeWaiter(job: { waiters: { ctx?: string }[] }) {\n\tfor (let i = job.waiters.length - 1; i >= 0; i--) {\n\t\tif (!job.waiters[i].signal?.aborted) return job.waiters[i];\n\t}\n\treturn undefined;\n}",
+			"job.waiters[i]!.ctx",
+			/lines 10-15/,
+		],
+		[
+			"use std::fs;\nuse std::io::Read;\nuse std::path::{Path, PathBuf};",
+			"use std::path::{Path, PathBuf};",
+			/lines 17-18/,
+		],
+	] as const) {
+		let captured!: Error;
+		await assert.rejects(f.run([{ oldText: wrongOld, newText: "x" }]), (err: Error) => { captured = err; return true; });
+		assert.match(captured.message, /No exact match/);
+		assert.match(captured.message, expectedLineRe);
+		await assertSuggestedReadContains(captured.message, expectedSnippet);
+	}
+
+	// Prior valid edit that would change line counts must NOT shift line numbers reported for a failing second edit.
+	await assert.rejects(
+		f.run([
+			{ oldText: "import { fs } from \"node:fs\";", newText: "a\nb\nc\nd\ne" },
+			{ oldText: "const TERMINAL_STATUSES = new Set([\"completed\", \"failed\"]);", newText: "x" },
+		]),
+		(err: Error) => {
+			assert.match(err.message, /edits\[1\]\.oldText.*line 4/);
+			assert.match(err.message, /This call made no changes/);
+			return true;
+		},
+	);
+
+	// BOM-anchored miss when exact text exists on a later line reports BOM anchor reason cleanly.
+	await assert.rejects(
+		f.run([{ oldText: "\uFEFFuse std::fs;", newText: "x" }]),
+		/Closest match at line 17 \(BOM anchors match to line 1/,
+	);
+
+	// Unrelated missing text omits any line guess.
+	await assert.rejects(
+		f.run([{ oldText: "completelyUnrelatedSymbolXYZ_99999()", newText: "x" }]),
+		(err: Error) => {
+			assert.match(err.message, /No exact match/);
+			assert.doesNotMatch(err.message, /Closest match/);
+			return true;
+		},
+	);
+
+	// Duplicate matches report exact 1-based line numbers (same-line duplicates and >5 overflow count).
+	await assert.rejects(f.run([{ oldText: "\"alpha\"", newText: "\"beta\"" }]), /matches at lines 20, 20/);
+	await assert.rejects(f.run([{ oldText: "\"needle\"", newText: "\"pin\"" }]), /matches at lines 21, 22, 23, 24, 25, \.\.\.; 7 total/);
+
+	// File contents untouched throughout.
+	assert.equal(await f.read(), sample);
+
+	// Bounded work on 25,000-line file with repeated declarations completes quickly.
+	const huge = Array.from({ length: 24_999 }, (_, i) => `export const item_${i} = ${i};`).join("\n") + "\nexport function uniqueTargetFn(alpha: number, beta: number) { return alpha + beta; }\n";
+	const big = await fixture(t, huge);
+	const started = performance.now();
+	await assert.rejects(
+		big.run([{ oldText: "export function uniqueTargetFn(alpha: number) { return alpha; }", newText: "x" }]),
+		/line 25000/,
+	);
+	assert.ok(performance.now() - started < 500, "closest-match locator should stay tightly bounded on 25k-line files");
+});

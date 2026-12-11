@@ -217,23 +217,42 @@ export default function read(pi: ExtensionAPI): void {
 			}
 			const visible = raw.subarray(0, end);
 			if (visible.includes(0)) throw new Error("The requested text contains NUL bytes (binary data or a non-UTF-8 encoding). Use exec_command with an explicit encoding or a binary reader.");
-			let text = result.structuredContent as string;
+			let structuredText = result.structuredContent as string;
+			let displayText = structuredText;
 			if (truncation?.firstLineExceedsLimit) {
-				text = `Line ${line} exceeds the ${truncation.maxBytes}-byte read limit. Use exec_command to select this line and print a bounded character or byte range.`;
+				structuredText = `Line ${line} exceeds the ${truncation.maxBytes}-byte read limit. Use exec_command to select this line and print a bounded character or byte range.`;
+				displayText = structuredText;
 			} else if (truncation?.truncated) {
 				const next = line + truncation.outputLines;
 				const total = hasUnscannedLines ? "" : ` of ${totalLines()}`;
 				const cap = truncation.truncatedBy === "bytes" ? ` (${truncation.maxBytes / 1024}KB limit)` : "";
-				text = `${truncation.content}\n\n[Showing lines ${line}-${next - 1}${total}${cap}. Use offset=${next} to continue.]`;
+				structuredText = `${truncation.content}\n\n[Showing lines ${line}-${next - 1}${total}${cap}. Use offset=${next} to continue.]`;
+				displayText = structuredText;
 			} else if (args.limit !== undefined) {
 				const next = endLine;
-				text = (newlines >= next - 1 ? raw.subarray(0, -1) : raw).toString("utf8");
+				const body = (newlines >= next - 1 ? raw.subarray(0, -1) : raw).toString("utf8");
+				const lastShown = line + shownLines - 1;
 				const actualRemaining = totalLines() + 1 - next;
-				if (hasUnscannedLines) text += `\n\n[More lines in file. Use offset=${next} to continue.]`;
-				else if (actualRemaining > 0) text += `\n\n[${actualRemaining} more lines in file. Use offset=${next} to continue.]`;
+				if (hasUnscannedLines) {
+					structuredText = `${body}\n\n[More lines in file. Use offset=${next} to continue.]`;
+					displayText = `${body}\n\n[Showing lines ${line}-${lastShown}. More lines in file. Use offset=${next} to continue.]`;
+				} else if (actualRemaining > 0) {
+					structuredText = `${body}\n\n[${actualRemaining} more lines in file. Use offset=${next} to continue.]`;
+					displayText = `${body}\n\n[Showing lines ${line}-${lastShown} of ${totalLines()} (${actualRemaining} more). Use offset=${next} to continue.]`;
+				} else {
+					structuredText = body;
+					displayText = `${body}\n\n[Showing lines ${line}-${lastShown} of ${totalLines()} (end of file).]`;
+				}
+			} else if (args.offset !== undefined) {
+				const lastShown = line + shownLines - 1;
+				displayText = `${structuredText}\n\n[Showing lines ${line}-${lastShown} of ${totalLines()} (end of file).]`;
 			}
-			if (!truncation?.firstLineExceedsLimit && !isUtf8(visible)) text += "\n\n[Encoding notice: Invalid UTF-8 bytes in these lines are shown as �. Use exec_command with the source encoding for exact text.]";
-			return { ...result, content: [{ type: "text", text }], structuredContent: text };
+			if (!truncation?.firstLineExceedsLimit && !isUtf8(visible)) {
+				const notice = "\n\n[Encoding notice: Invalid UTF-8 bytes in these lines are shown as \uFFFD. Use exec_command with the source encoding for exact text.]";
+				structuredText += notice;
+				displayText += notice;
+			}
+			return { ...result, content: [{ type: "text", text: displayText }], structuredContent: structuredText };
 		},
 	});
 }

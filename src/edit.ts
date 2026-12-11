@@ -5,6 +5,228 @@ import { decodeUtf8Text, mutateFile, openRegularForRead, resolveFilePath, valida
 export type Edit = EditToolInput["edits"][number];
 const toLF = (text: string) => text.replace(/\r\n?/g, "\n");
 
+const MAX_LOCATE_BYTES = 2_000_000;
+const MAX_LOCATE_FILE_LINES = 25_000;
+const MAX_LOCATE_NEEDLE_LINES = 500;
+const MAX_TIER1_COMPARISONS = 50_000;
+const MAX_TIER2_CANDIDATES = 64;
+const MAX_TIER2_COMPARISONS = 5_000;
+const MAX_DUPLICATE_LINES = 5;
+
+const normWS = (line: string) => line.trim().replace(/\s+/g, " ");
+const extractTokens = (line: string): string[] => line.match(/[A-Za-z0-9_$]{2,}|[\u4e00-\u9fff]+/g) ?? [];
+const isNonTrivialLine = (norm: string) => norm.length >= 4 && /[A-Za-z0-9_$\u4e00-\u9fff]/.test(norm);
+
+function formatLineRange(start: number, end: number): string {
+	return start === end ? `line ${start}` : `lines ${start}-${end}`;
+}
+
+function readWindowHint(start: number, end: number, totalLines: number): string {
+	const offset = Math.max(1, start - 3);
+	const limit = Math.min(totalLines - offset + 1, (end - start + 1) + 6);
+	return `use read with offset=${offset}, limit=${limit}`;
+}
+
+function countNewlines(text: string, from: number, to: number): number {
+	let count = 0;
+	for (let pos = text.indexOf("\n", from); pos >= 0 && pos < to; pos = text.indexOf("\n", pos + 1)) count++;
+	return count;
+}
+
+function duplicateLineHint(normalized: string, needle: string, firstStart: number): string {
+	const lines: number[] = [];
+	let total = 0;
+	let prevPos = 0;
+	let line = 1;
+	for (let pos = firstStart; pos >= 0; pos = normalized.indexOf(needle, pos + 1)) {
+		line += countNewlines(normalized, prevPos, pos);
+		prevPos = pos;
+		total++;
+		if (lines.length < MAX_DUPLICATE_LINES) lines.push(line);
+	}
+	const list = lines.join(", ");
+	return total > MAX_DUPLICATE_LINES
+		? ` (matches at lines ${list}, ...; ${total} total)`
+		: ` (matches at lines ${list})`;
+}
+
+function lineSimilarity(aNorm: string, aToks: readonly string[], bNorm: string, bToks: readonly string[]): number {
+	if (aNorm === bNorm) return 1;
+	if (!aNorm || !bNorm) return 0;
+	if (aToks.length && bToks.length) {
+		const bSet = new Set(bToks);
+		let overlap = 0;
+		for (const tok of aToks) if (bSet.has(tok)) overlap++;
+		return (2 * overlap) / (aToks.length + bToks.length);
+	}
+	const shorter = aNorm.length <= bNorm.length ? aNorm : bNorm;
+	const longer = aNorm.length <= bNorm.length ? bNorm : aNorm;
+	return longer.includes(shorter) ? shorter.length / longer.length : 0;
+}
+
+function locateClosestMatch(normalized: string, needle: string, anchored = false): string {
+	if (normalized.length > MAX_LOCATE_BYTES) return "";
+	const fileLines = normalized.split("\n");
+	const totalFileLines = normalized.endsWith("\n") ? fileLines.length - 1 : fileLines.length;
+	const needleLines = needle.split("\n");
+	if (!totalFileLines || totalFileLines > MAX_LOCATE_FILE_LINES || !needleLines.length || needleLines.length > MAX_LOCATE_NEEDLE_LINES) return "";
+
+	const needleNorm = needleLines.map(normWS);
+	const firstNonEmpty = needleNorm.findIndex(line => line.length > 0);
+	if (firstNonEmpty < 0) return "";
+	const fileNorm = fileLines.map(normWS);
+
+	// Tier 1: exact whitespace-normalized line sequence (strictly bounded comparisons).
+	if (needleLines.length <= fileLines.length) {
+		const exactRanges: [number, number][] = [];
+		const anchor = needleNorm[firstNonEmpty]!;
+		let comparisons = 0;
+		for (let r = 0; r <= fileLines.length - needleLines.length && comparisons < MAX_TIER1_COMPARISONS; r++) {
+			comparisons++;
+			if (fileNorm[r + firstNonEmpty] !== anchor) continue;
+			let ok = true;
+			for (let j = 0; j < needleLines.length; j++) {
+				comparisons++;
+				if (fileNorm[r + j] !== needleNorm[j]) { ok = false; break; }
+			}
+			if (ok) {
+				exactRanges.push([r + 1, r + needleLines.length]);
+				if (exactRanges.length >= 3) break;
+			}
+		}
+		if (exactRanges.length === 1) {
+			const [s, e] = exactRanges[0]!;
+			const exactAtRange = fileLines.slice(s - 1, e).join("\n") === needle;
+			const reason = anchored && exactAtRange ? "BOM anchors match to line 1" : "whitespace differs";
+			return ` Closest match at ${formatLineRange(s, e)} (${reason}; ${readWindowHint(s, e, totalFileLines)}).`;
+		}
+		if (exactRanges.length > 1) {
+			const reason = anchored ? "BOM anchors match to line 1" : "whitespace differs";
+			return ` Closest matches at ${exactRanges.map(([s, e]) => formatLineRange(s, e)).join(", ")} (${reason}).`;
+		}
+	}
+
+	// Tier 2: bounded distinctive-anchor alignment (tolerant of small line insertions/deletions).
+	const nonEmptyIndices: number[] = [];
+	const nonTrivialIndices: number[] = [];
+	for (let i = 0; i < needleNorm.length; i++) {
+		if (!needleNorm[i]) continue;
+		nonEmptyIndices.push(i);
+		if (isNonTrivialLine(needleNorm[i]!)) nonTrivialIndices.push(i);
+	}
+	if (!nonTrivialIndices.length) return "";
+
+	const anchorSet = new Set<number>([nonTrivialIndices[0]!, nonTrivialIndices.at(-1)!]);
+	for (const idx of [...nonTrivialIndices].sort((a, b) => needleNorm[b]!.length - needleNorm[a]!.length)) {
+		anchorSet.add(idx);
+		if (anchorSet.size >= 4) break;
+	}
+	const needleTokens = needleNorm.map(extractTokens);
+	const anchors = [...anchorSet].map(idx => {
+		const text = needleNorm[idx]!;
+		const toks = needleTokens[idx]!;
+		const longestTok = [...toks].sort((a, b) => b.length - a.length)[0] ?? "";
+		return { idx, text, toks, longestTok };
+	});
+
+	const strongCandidates = new Set<number>();
+	const weakCandidates = new Set<number>();
+	const maxStart = Math.max(0, totalFileLines - 1);
+	for (let r = 0; r < totalFileLines && strongCandidates.size < MAX_TIER2_CANDIDATES; r++) {
+		const line = fileNorm[r]!;
+		if (!line) continue;
+		let lineToks: string[] | undefined;
+		for (const anchor of anchors) {
+			let strong = line === anchor.text;
+			if (!strong && anchor.longestTok.length >= 6 && line.includes(anchor.longestTok)) {
+				lineToks ??= extractTokens(line);
+				strong = lineSimilarity(anchor.text, anchor.toks, line, lineToks) >= 0.35;
+			}
+			if (strong) {
+				strongCandidates.add(Math.max(0, Math.min(maxStart, r - anchor.idx)));
+				if (strongCandidates.size >= MAX_TIER2_CANDIDATES) break;
+				continue;
+			}
+			if (weakCandidates.size < MAX_TIER2_CANDIDATES && anchor.toks.length >= 2) {
+				lineToks ??= extractTokens(line);
+				if (lineSimilarity(anchor.text, anchor.toks, line, lineToks) >= 0.5) {
+					weakCandidates.add(Math.max(0, Math.min(maxStart, r - anchor.idx)));
+				}
+			}
+		}
+	}
+	const candidateStarts = new Set<number>(strongCandidates);
+	for (const c of weakCandidates) {
+		if (candidateStarts.size >= MAX_TIER2_CANDIDATES) break;
+		candidateStarts.add(c);
+	}
+	if (!candidateStarts.size) return "";
+
+	const fileTokCache = new Map<number, string[]>();
+	const toksAt = (idx: number) => {
+		let cached = fileTokCache.get(idx);
+		if (!cached) {
+			cached = extractTokens(fileNorm[idx]!);
+			fileTokCache.set(idx, cached);
+		}
+		return cached;
+	};
+
+	const scored: { start: number; end: number; score: number }[] = [];
+	let comparisons = 0;
+	const slack = Math.min(2, Math.max(1, Math.floor(needleLines.length / 2)));
+	for (const candStart of candidateStarts) {
+		if (comparisons >= MAX_TIER2_COMPARISONS) break;
+		let sum = 0;
+		let bestNonTrivial = 0;
+		let minMatched = Infinity;
+		let maxMatched = -1;
+		for (const j of nonEmptyIndices) {
+			if (comparisons >= MAX_TIER2_COMPARISONS) break;
+			const target = candStart + j;
+			const lo = Math.max(0, target - slack);
+			const hi = Math.min(totalFileLines - 1, target + slack);
+			let best = 0;
+			let bestRow = target;
+			for (let d = 0; d <= slack; d++) {
+				for (const r of d === 0 ? [target] : [target - d, target + d]) {
+					if (r < lo || r > hi) continue;
+					comparisons++;
+					const sim = lineSimilarity(needleNorm[j]!, needleTokens[j]!, fileNorm[r]!, toksAt(r));
+					if (sim > best) { best = sim; bestRow = r; }
+					if (best === 1) break;
+				}
+				if (best === 1) break;
+			}
+			sum += best;
+			if (best >= 0.45) {
+				if (bestRow < minMatched) minMatched = bestRow;
+				if (bestRow > maxMatched) maxMatched = bestRow;
+			}
+			if (isNonTrivialLine(needleNorm[j]!) && best > bestNonTrivial) bestNonTrivial = best;
+		}
+		const score = sum / nonEmptyIndices.length;
+		if (score >= 0.45 && bestNonTrivial >= 0.55 && maxMatched >= minMatched) {
+			scored.push({ start: minMatched + 1, end: maxMatched + 1, score });
+		}
+	}
+	if (!scored.length) return "";
+	scored.sort((a, b) => b.score - a.score || a.start - b.start);
+	const topScore = scored[0]!.score;
+	const winners: { start: number; end: number }[] = [];
+	for (const item of scored) {
+		if (item.score < topScore - 0.05) break;
+		if (winners.some(w => Math.abs(w.start - item.start) <= Math.max(2, needleLines.length))) continue;
+		winners.push({ start: item.start, end: item.end });
+		if (winners.length >= 3) break;
+	}
+	if (winners.length === 1) {
+		const { start, end } = winners[0]!;
+		return ` Closest match around ${formatLineRange(start, end)} (${readWindowHint(start, end, totalFileLines)}).`;
+	}
+	return ` Closest matches around ${winners.map(w => formatLineRange(w.start, w.end)).join(", ")}.`;
+}
+
 function replaceExact(original: string, edits: Edit[], path: string, hasBom: boolean): string {
 	const normalized = toLF(original);
 	if (!edits.length) throw new Error("Supply at least one replacement.");
@@ -17,8 +239,14 @@ function replaceExact(original: string, edits: Edit[], path: string, hasBom: boo
 		const needle = toLF(oldText);
 		if (!needle) throw new Error(`edits[${i}].oldText is empty.`);
 		const start = anchored ? 0 : normalized.indexOf(needle);
-		if (start < 0 || (anchored && !normalized.startsWith(needle))) throw new Error(`No exact match for edits[${i}].oldText in ${path}. Read the file again and copy the current text including whitespace.`);
-		if (!anchored && normalized.indexOf(needle, start + 1) >= 0) throw new Error(`edits[${i}].oldText is not unique in ${path}. Include more surrounding context.`);
+		if (start < 0 || (anchored && !normalized.startsWith(needle))) {
+			const hint = locateClosestMatch(normalized, needle, anchored);
+			throw new Error(`No exact match for edits[${i}].oldText in ${path}.${hint} Read the file again and copy the current text including whitespace.`);
+		}
+		if (!anchored && normalized.indexOf(needle, start + 1) >= 0) {
+			const hint = duplicateLineHint(normalized, needle, start);
+			throw new Error(`edits[${i}].oldText is not unique in ${path}${hint}. Include more surrounding context.`);
+		}
 		return { start, end: start + needle.length, newText: toLF(newText) };
 	}).sort((a, b) => a.start - b.start);
 
