@@ -2,7 +2,7 @@ import { AgentSession, type CodemodeExtensionOptions, type ExtensionAPI, type Ex
 
 const primeDefault = Symbol.for("pi-prime.defaultActive");
 
-// Pi 1.5.2–1.9.0 auto-activates extension tools after applying startup modifiers.
+// Pi 1.9.0 auto-activates extension tools after applying startup modifiers.
 // The SDK keeps its per-session --tools modifiers here, outside ExtensionAPI.
 type StartupSelection = Pick<AgentSession, "getToolDefinition" | "settingsManager"> & {
 	_defaultToolModifiers?: string[];
