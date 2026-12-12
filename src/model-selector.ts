@@ -25,7 +25,7 @@ type Item = { key: string; model: Model<Api> } | { key: string; provider: string
 const modelKey = (model: Model<Api>) => `${model.provider}/${model.id}`;
 const modelDisplay = (model: Model<Api>) =>
 	model.label ? `${model.id} [${model.provider}] · ${model.label}` : `${model.id} [${model.provider}]`;
-// Matches Pi 1.9.0's model-search.ts: half a word-boundary match per rank step so lower rank wins among near-equal matches.
+// Match Pi's model-search.ts with half a word-boundary match per rank step so lower rank wins among near-equal matches.
 const RANK_SEARCH_PENALTY = 5;
 
 function errorMessage(cause: unknown): string {

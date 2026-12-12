@@ -231,7 +231,8 @@ export function discoveryContext(
 	};
 	return Object.create(ctx, {
 		executeTool: { value: executeTool },
-		tools: { value: ctx.tools.map(tool => ({ ...tool, description: searchDescription(tool) })) },
+		// Pi 1.10 looks up tools again when a pending namespace becomes ready mid-script.
+		tools: { get: () => ctx.tools.map(tool => ({ ...tool, description: searchDescription(tool) })) },
 	}) as ExtensionToolContext;
 }
 

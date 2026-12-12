@@ -47,13 +47,22 @@ const serializeOutput = `(value, asText = false, safeFallback = true) => {
 }`.replace(/\n\s*/g, " ");
 const identifierPattern = /^[^A-Za-z_$]|[^A-Za-z0-9_$]/gu;
 export const scriptIdentifier = (name: string) => name.replace(identifierPattern, "_") || "_";
-// Exact multi-name queries keep query order. Capability queries use Pi's ranker.
-const searchScope = `(index, knownNames, rank, identifier, parseQuery) => async (query, options) => {
+// Keep explicit lists in query order, looking up only the pending namespaces they name.
+// Capability searches use Pi's ranker without waiting on unrelated connections.
+const searchScope = `(index, knownNames, pending, rank, identifier, parseQuery) => async (query, options) => {
 	if (typeof query !== "string" || (options?.namespace != null && typeof options.namespace !== "string")
 		|| !Number.isInteger(options?.limit ?? 8) || (options?.limit ?? 8) <= 0) return rank(query, options);
-	const candidates = options?.namespace ? index.filter(tool => tool.namespaces?.some(name => identifier(name) === identifier(options.namespace))) : index;
-	const { names, explicit } = parseQuery(query, new Set([...knownNames, ...index.flatMap(tool => [tool.name, tool.id])]));
+	const inScope = namespaces => !options?.namespace || namespaces?.some(name => identifier(name) === identifier(options.namespace));
+	const known = new Set([...knownNames, ...index.flatMap(tool => [tool.name, tool.id])]);
+	const matches = (ns, name) => name.startsWith(identifier(ns[0]) + "__");
+	const { names, explicit } = parseQuery(query, { has: name => known.has(name) || pending.some(ns => matches(ns, name)) });
 	if (!explicit) return rank(query, options);
+	const candidates = index.filter(tool => inScope(tool.namespaces));
+	const wanted = pending.filter(ns => inScope(ns) && names.some(name => matches(ns, name)));
+	await Promise.all(wanted.map(async ns => {
+		const live = await globalThis.describeNamespace(ns[0]);
+		for (const id of live?.tools ?? []) candidates.push({ name: id, id });
+	}));
 	const exact = [...new Set(names.flatMap(term => candidates.filter(tool => tool.name === term || tool.id === term).map(tool => tool.id)))];
 	const unavailable = names.filter(term => !candidates.some(tool => tool.name === term || tool.id === term));
 	const scope = options?.namespace ? "namespace " + JSON.stringify(options.namespace) : "this script";
@@ -93,7 +102,7 @@ const outputScope = `return await (async (__piPrimeSerializeOutput, searchTools)
 	)));
 	try { return __piPrimeSerializeOutput(await (async () => {`.replace(/\n\s*/g, " ");
 
-export function wrapScript(code: string, ctx?: ExtensionToolContext, pi?: ExtensionAPI): string {
+export function wrapScript(code: string, ctx: ExtensionToolContext | undefined, pi: ExtensionAPI): string {
 	if (!code.trim()) return code;
 	// Let the original parser diagnose misplaced headers against the user's input.
 	if (code.split(/\r?\n/).some((line, index) => index > 0 && line.trimStart().startsWith("// @options:"))) return code;
@@ -106,12 +115,13 @@ export function wrapScript(code: string, ctx?: ExtensionToolContext, pi?: Extens
 	const body = hasOptions ? code.slice(newline + 1) : code;
 	// Put user code on its own line, preserving columns and directive prologues.
 	// scriptDiagnostic maps the one generated line back to the original source.
-	const registry = new Map(pi?.getAllTools().map(tool => [tool.name, tool]));
+	const registry = new Map(pi.getAllTools().map(tool => [tool.name, tool]));
+	const pending = pi.getPendingNamespaces().map(({ namespace }) => [namespace.name, ...(namespace.aliases ?? [])]);
 	const index = ctx?.tools.map(tool => {
 		const namespace = registry.get(tool.name)?.namespace;
 		return { name: tool.name, id: scriptIdentifier(tool.name), namespaces: namespace && [namespace.name, ...(namespace.aliases ?? [])] };
 	});
-	const search = index ? `(${searchScope})(${JSON.stringify(index)}, ${JSON.stringify([...registry.keys()])}, globalThis.searchTools, name => name.replace(${identifierPattern}, "_") || "_", ${parseToolQuery.toString()})` : "globalThis.searchTools";
+	const search = index ? `(${searchScope})(${JSON.stringify(index)}, ${JSON.stringify([...registry.keys()])}, ${JSON.stringify(pending)}, globalThis.searchTools, name => name.replace(${identifierPattern}, "_") || "_", ${parseToolQuery.toString()})` : "globalThis.searchTools";
 	return header + outputScope + "\n" + body + '\n})()); } catch (error) { if (storeChanged) globalThis.console.warn("Store changes from this script were not saved; previously saved values remain."); throw error; } })(' + serializeOutput + ", " + search + ");";
 }
 

@@ -204,10 +204,7 @@ export default function read(pi: ExtensionAPI): void {
 					const { handle } = await takeOpened(path);
 					try {
 						const buffer = await handle.readFile();
-						if (isTextFile) {
-							scanText(path, buffer);
-							checkOffset();
-						} else imageBytes = buffer.length;
+						imageBytes = buffer.length;
 						return buffer;
 					} finally { await handle.close(); }
 				},

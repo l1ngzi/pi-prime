@@ -1036,7 +1036,7 @@ test('downstream submit handler synchronously expanding an alias to /model opens
   }
 });
 
-test('Pi 1.9.0 model rank and label sort provider models, display labels, preserve provider on narrow widths, and rank fuzzy search matches', async () => {
+test('Pi model rank and label sort provider models, display labels, preserve provider on narrow widths, and rank fuzzy search matches', async () => {
   const rankedModels = [
     { provider: 'llama', id: 'qwen3.8-draft', name: 'Qwen 3.8 Draft', label: 'draft for main', rank: 5 },
     { provider: 'llama', id: 'qwen3.8-cache', name: 'Qwen 3.8 Cache', label: 'hf cache', rank: 2 },

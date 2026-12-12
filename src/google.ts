@@ -37,7 +37,7 @@ export default async function google(pi: ExtensionAPI): Promise<void> {
 	const runtime = await ModelRuntime.create({ credentials: new InMemoryCredentialStore(), modelsPath: null, refreshOnCreate: false });
 	const provider = runtime.getProvider("google");
 	if (!provider) throw new Error("Built-in Google provider is unavailable.");
-	// Pi 1.9.0+ registers its own "google-interactions" API for google-ai-ultra (:createPerUserQuota OAuth).
+	// Pi registers its own "google-interactions" API for google-ai-ultra (:createPerUserQuota OAuth).
 	// Keep Pi's built-in entry untouched when present; our "google" provider dispatches API-key /interactions directly.
 	if (!getApiProvider(GOOGLE_INTERACTIONS_API)) registerApiProvider({ api: GOOGLE_INTERACTIONS_API, stream, streamSimple });
 	pi.registerProvider({

@@ -8,7 +8,7 @@ const aliases: Readonly<Record<string, string>> = {
 	session_recall: "会话 聊天 历史 记录 原文 压缩 回忆 对话 上下文",
 };
 
-// Property names every LLM tool provider accepts (mirrors Pi 1.9.0's isMcpInputSchemaDeclarable,
+// Property names every LLM tool provider accepts (mirrors Pi's isMcpInputSchemaDeclarable,
 // while properly distinguishing schema-map keywords like $defs/definitions from schema nodes).
 const DECLARABLE_PROPERTY_NAME = /^[a-zA-Z0-9_.-]{1,64}$/;
 const SCHEMA_MAP_KEYWORDS = new Set(["$defs", "definitions", "patternProperties", "dependentSchemas", "dependencies"]);

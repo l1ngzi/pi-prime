@@ -5,8 +5,6 @@ import { execFileSync, spawnSync } from "node:child_process";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import { createJiti } from "jiti";
-import * as sdk from "@earendil-works/pi-coding-agent";
 import { createReadToolDefinition, type ExtensionAPI, type ExtensionToolContext, type ReadToolInput, type ToolDefinition } from "@earendil-works/pi-coding-agent";
 import { validateDevicePath } from "../src/file-contract.ts";
 import read from "../src/read.ts";
@@ -81,19 +79,11 @@ test("forEdit rejects truncated, empty, non-text or lossy selections instead of 
 	await assert.rejects(execute({ path, offset: 3, forEdit: true }, ctx), /beyond end/);
 });
 
-test("Pi 1.5.0 buffered reads validate only visible text and preserve binary images", async t => {
-	const cwd = await mkdtemp(join(tmpdir(), "pi-prime-buffered-read-"));
+test("read validates only visible text and preserves binary images", async t => {
+	const cwd = await mkdtemp(join(tmpdir(), "pi-prime-visible-read-"));
 	t.after(() => rm(cwd, { recursive: true, force: true }));
-	const buffered: typeof createReadToolDefinition = (cwd, options) => createReadToolDefinition(cwd, {
-		...options, operations: options?.operations && { ...options.operations, createReadStream: undefined },
-	});
-	const jiti = createJiti(import.meta.url, { tryNative: false, moduleCache: false, virtualModules: {
-		"@earendil-works/pi-coding-agent": { ...sdk, createReadToolDefinition: buffered },
-	} });
-	const register = await jiti.import<typeof read>(new URL("../src/read.ts", import.meta.url).href, { default: true });
-	let legacy!: ToolDefinition;
-	register({ ...api, getSettings: () => ({ images: { autoResize: false } }), registerTool: definition => { legacy = definition as ToolDefinition; } });
-	const run = (args: ReadToolInput) => legacy.execute("buffered", args, undefined, undefined, { cwd } as ExtensionToolContext);
+	t.mock.method(api, "getSettings", () => ({ images: { autoResize: false } }));
+	const run = (args: ReadToolInput) => execute(args, { cwd } as ExtensionToolContext);
 	const path = join(cwd, "data");
 	for (const bom of ["fffe", "feff"]) {
 		await writeFile(path, Buffer.from(bom + "0061", "hex"));

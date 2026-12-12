@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { test } from "node:test";
+import { test, type TestContext } from "node:test";
 import { stripVTControlCharacters } from "node:util";
 import { existsSync } from "node:fs";
 import { mkdir, mkdtemp, readFile, rm, rmdir, utimes, writeFile } from "node:fs/promises";
@@ -11,6 +11,7 @@ import { createAgentSession, createCodemodeExtension, DefaultResourceLoader, ini
 import { visibleWidth } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
 import codemode from "../src/codemode.ts";
+import { discoveryContext } from "../src/codemode/jobs.ts";
 import terminal from "../src/terminal/index.ts";
 import { archiveText, artifactDirectory, artifactsRoot } from "../src/artifacts.ts";
 import { compactArgumentError, toolErrorHint } from "../src/tool-diagnostics.ts";
@@ -19,10 +20,11 @@ initTheme("dark", false);
 
 let builtin!: ToolDefinition;
 let resolveRenderers!: ToolRendererResolver;
-const pi: Pick<ExtensionAPI, "registerTool" | "registerToolRenderer" | "getAllTools" | "getActiveTools" | "on"> = {
+const pi: Pick<ExtensionAPI, "registerTool" | "registerToolRenderer" | "getAllTools" | "getActiveTools" | "getPendingNamespaces" | "on"> = {
   on: () => () => {},
   registerTool: tool => { builtin = tool as ToolDefinition; },
   registerToolRenderer: resolver => { resolveRenderers = resolver; },
+  getPendingNamespaces: () => [],
   getAllTools: () => [],
   getActiveTools: () => [],
 };
@@ -41,6 +43,19 @@ function render(content: AgentToolResult<unknown>["content"], calls: unknown[], 
 const plain = (view: ToolExecutionComponent, width = 80) => view.render(width).map(line => stripVTControlCharacters(line).trimEnd().replace(/^ /, "")).join("\n");
 const out = (fields: Record<string, unknown>) => JSON.stringify({ wall_time_seconds: 0.42, output: "", original_token_count: 1, ...fields });
 
+test("codemode sees tools registered and withdrawn after the script starts", () => {
+  const recall = { name: "session_recall", description: "Recall earlier messages." };
+  const tools = [recall];
+  const ctx = discoveryContext({ get tools() { return tools.slice(); } } as never,
+    { direct: new Set(), calls: [], completedSessions: new Set() });
+  assert.match(ctx.tools[0].description, /会话/);
+  tools.push({ name: "docs__search", description: "Search the connected server." });
+  assert.deepEqual(ctx.tools.map(tool => tool.name), ["session_recall", "docs__search"]);
+  tools.pop();
+  assert.deepEqual(ctx.tools.map(tool => tool.name), ["session_recall"]);
+  assert.equal(recall.description, "Recall earlier messages.");
+});
+
 test("codemode output defaults leave nested tool parameters and descriptions intact", () => {
   const definitions = new Map<string, ToolDefinition>();
   const handlers = new Map<string, Function>();
@@ -50,6 +65,7 @@ test("codemode output defaults leave nested tool parameters and descriptions int
     registerTool: (definition: ToolDefinition) => definitions.set(definition.name, definition),
     registerToolRenderer() {}, registerCommand() {},
     getSettings: () => ({ codemode: { inlineBudget: 20000 } }),
+    getPendingNamespaces: () => [],
     getAllTools: () => [...definitions.values()].map(tool => ({ ...tool, exposure: tool.exposure ?? "direct" })),
     getActiveTools: () => active, setActiveTools: (names: string[]) => { active = names; },
   } as unknown as ExtensionAPI;
@@ -158,6 +174,7 @@ test("archived tool previews inside codemode keep one complete spill file withou
   const page = "PAGE_BEGIN" + "x".repeat(40000) + "PAGE_END";
   const definitions = new Map<string, ToolDefinition>();
   const api = { on: () => () => {}, registerTool: (tool: ToolDefinition) => definitions.set(tool.name, tool),
+    getPendingNamespaces: () => [],
     registerToolRenderer() {}, getAllTools: () => [...definitions.values()], getActiveTools: () => ["codemode"],
   } as unknown as ExtensionAPI;
   codemode(api);
@@ -421,7 +438,7 @@ test("argument errors keep the failed field and missing-tool hints identify a us
   assert.equal(toolErrorHint("TypeError: not a function", tools, active), undefined);
 });
 
-test("script failures preserve file effects and prior store values; missing lookups fail explicitly", async t => {
+async function scriptSession(t: TestContext, tools: string[], ...fixtures: ((pi: ExtensionAPI) => void)[]) {
   const directory = await mkdtemp(join(tmpdir(), "pi-prime-script-state-"));
   t.after(() => {
     assert.ok(directory.startsWith(join(tmpdir(), "pi-prime-script-state-")));
@@ -429,7 +446,7 @@ test("script failures preserve file effects and prior store values; missing look
   });
   const settingsManager = SettingsManager.inMemory({ extensions: ["-builtin:codemode"] });
   const loader = new DefaultResourceLoader({
-    cwd: directory, agentDir: directory, settingsManager, extensionFactories: [codemode],
+    cwd: directory, agentDir: directory, settingsManager, extensionFactories: [codemode, ...fixtures],
     noSkills: true, noPromptTemplates: true, noThemes: true, noContextFiles: true,
   });
   await loader.reload();
@@ -437,7 +454,7 @@ test("script failures preserve file effects and prior store values; missing look
     baseUrl: "http://127.0.0.1", reasoning: false, input: ["text" as const], contextWindow: 8192, maxTokens: 1024,
     cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 } };
   const { session } = await createAgentSession({ cwd: directory, agentDir: directory, settingsManager,
-    resourceLoader: loader, sessionManager: SessionManager.inMemory(directory), model, tools: ["codemode", "read", "write"] });
+    resourceLoader: loader, sessionManager: SessionManager.inMemory(directory), model, tools });
   t.after(() => session.dispose());
   const errors: unknown[] = [];
   await session.bindExtensions({ onError: error => errors.push(error) });
@@ -465,6 +482,51 @@ test("script failures preserve file effects and prior store values; missing look
     return result;
   };
   const text = (result: Pick<AgentToolResult<unknown>, "content">) => result.content.filter(c => c.type === "text").map(c => c.text).join("\n");
+  return { run, text, directory, errors };
+}
+
+test("a script can call and discover a tool from a pending namespace on its first turn", async t => {
+  const namespace = { name: "lab" };
+  let ready!: () => void;
+  const pending = new Promise<void>(resolve => { ready = resolve; });
+  const { run, text, errors } = await scriptSession(t, ["+codemode", "+begin"], pi => {
+    pi.on("session_start", () => {
+      pi.registerPendingNamespace(namespace, pending);
+      pi.registerPendingNamespace({ name: "unrelated" }, new Promise<void>(() => {}));
+    });
+    pi.registerTool({
+      name: "begin", label: "Begin", description: "Connect the lab.", parameters: Type.Object({}),
+      async execute() {
+        // Register after the script captured its initial tool set.
+        setImmediate(() => {
+          pi.registerTool({
+            name: "lab__ping", namespace, exposure: "codemode", label: "Ping",
+            description: "Return the lab marker.", parameters: Type.Object({}),
+            async execute() { return { content: [{ type: "text", text: "LAB_READY" }], details: undefined }; },
+          });
+          ready();
+        });
+        return { content: [{ type: "text", text: "connecting" }], details: undefined };
+      },
+    });
+  });
+  const result = await run(`await tools.begin({});
+text(await tools.lab.ping({}));
+text(await api("lab__ping"));
+text((await searchTools("begin, lab__ping")).map(t => t.name));
+text((await searchTools("lab__ping begin")).map(t => t.name));
+text((await searchTools("lab__ping", { namespace: "lab" })).map(t => t.name));`);
+  assert.ok(!result.isError, text(result));
+  assert.match(text(result), /LAB_READY/);
+  assert.match(text(result), /Return the lab marker/);
+  assert.ok(text(result).includes('["begin","lab__ping"]'), text(result));
+  assert.ok(text(result).includes('["lab__ping","begin"]'), text(result));
+  assert.ok(text(result).includes('["lab__ping"]'), text(result));
+  assert.deepEqual(errors, []);
+});
+
+test("script failures preserve file effects and prior store values; missing lookups fail explicitly", async t => {
+  const { run, text, directory, errors } = await scriptSession(t, ["codemode", "read", "write"]);
   assert.ok(!(await run('store("checkpoint", "before");')).isError);
   const unsupported = await run('store("__proto__", { value: 1 });');
   assert.equal(unsupported.isError, true);
@@ -656,6 +718,7 @@ test("failed scripts preserve unprinted effects and model calls before the full 
     registerTool(tool: ToolDefinition) { definitions.set(tool.name, tool); },
     registerToolRenderer() {}, registerCommand() {},
     getSettings: () => ({}),
+    getPendingNamespaces: () => [],
     getAllTools: () => [...definitions.values()].map(tool => ({ ...tool, exposure: tool.exposure ?? "direct" })),
     getActiveTools: () => ["codemode", "read", "exec_command", "external_action"],
     setActiveTools() {},
@@ -1445,6 +1508,7 @@ const api = {
   registerToolRenderer() {},
   registerCommand() {},
   getSettings: () => ({}),
+  getPendingNamespaces: () => [],
   getAllTools: () => [holdTool],
   getActiveTools: () => ["codemode", "hold"],
   setActiveTools() {},
@@ -1498,6 +1562,7 @@ test("codemode hardens R2 concurrency edges: active-collector eviction, expired 
     registerCommand() {},
     appendEntry(customType: string, data?: unknown) { appended.push({ customType, data }); },
     getSettings: () => ({}),
+    getPendingNamespaces: () => [],
     getAllTools: () => [],
     getActiveTools: () => {
       if (throwOnActiveTools) throw new Error("boom in getActiveTools");
@@ -1686,7 +1751,7 @@ test("codemode hardens R2 concurrency edges: active-collector eviction, expired 
   secretHold.release();
 });
 
-test("Pi 1.9.0 codemode sections, api() lookup, mid-run fallback, and zero listener leaks", async () => {
+test("codemode sections, api() lookup, mid-run fallback, and zero listener leaks", async () => {
   const definitions = new Map<string, ToolDefinition>();
   const listeners = new Map<string, Function[]>();
   let active = ["codemode", "read", "exec_command"];
@@ -1701,6 +1766,7 @@ test("Pi 1.9.0 codemode sections, api() lookup, mid-run fallback, and zero liste
     registerToolRenderer() {},
     registerCommand() {},
     getSettings: () => ({ codemode: { inlineBudget: 0 } }),
+    getPendingNamespaces: () => [],
     getAllTools: () => [...definitions.values()].map(t => ({ ...t, exposure: t.exposure ?? "direct" })),
     getActiveTools: () => active,
     setActiveTools: (names: string[]) => { active = names; },
@@ -1796,7 +1862,7 @@ test("Pi 1.9.0 codemode sections, api() lookup, mid-run fallback, and zero liste
   } as never)!;
   assert.match(removedPrepared.descriptions!.codemode, /No longer callable this turn: exec_command\./);
 
-  // 4. Executing scripts supports Pi 1.9.0 api() lookup (including Chinese searchDescription aliases) and leaks zero listeners.
+  // 4. Executing scripts supports api() lookup (including Chinese searchDescription aliases) and leaks zero listeners.
   const execCtx = {
     tools: [readTool, execTool, recallTool],
     sessionManager: { getBranch: () => [], getSessionId: () => "test-session" },
@@ -1836,6 +1902,7 @@ test("codemode cleans up waiter and activeCollectors when initial onUpdate throw
     registerToolRenderer() {},
     registerCommand() {},
     getSettings: () => ({}),
+    getPendingNamespaces: () => [],
     getAllTools: () => [],
     getActiveTools: () => ["codemode"],
     setActiveTools() {},

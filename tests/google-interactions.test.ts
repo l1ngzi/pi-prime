@@ -128,7 +128,7 @@ test("bundled Pi loads both Google modules with only the public virtual SDK", as
 	await register();
 	assert.equal(getApiProvider(GOOGLE_INTERACTIONS_API), registered);
 	if (preExisting) {
-		// Pi 1.9.0+ registers its own built-in google-interactions API (:createPerUserQuota for google-ai-ultra).
+		// Pi registers its own built-in google-interactions API (:createPerUserQuota for google-ai-ultra).
 		// pi-prime must leave that global API provider untouched while dispatching "google" API-key calls directly.
 		assert.equal(registered, preExisting);
 		assert.equal((await provider.stream(model, hello, { apiKey: "offline", fetch: mock.fetch }).result()).responseId, "reply");
@@ -1808,7 +1808,7 @@ test("AgentSession discovers a deferred tool, continues with its result, and reo
 	assert.deepEqual(replies.at(-1)!.content, [text("Second answer")]);
 });
 
-test("transient MALFORMED_RESPONSE, internal_error wire codes, and empty completed turns classify as retryable in Pi 1.8.0", async () => {
+test("Pi classifies transient MALFORMED_RESPONSE, internal_error wire codes, and empty completed turns as retryable", async () => {
 	for (const error of [
 		{ code: "MALFORMED_RESPONSE" },
 		{ code: "malformed_response", message: "The model produced a malformed response." },
@@ -2671,7 +2671,7 @@ test("AgentSession persists continuation anchors across process restarts, toolUs
 	await s2.prompt("Resumed after restart");
 	assert.equal(mock2.requests.length, 1);
 	assert.equal(mock2.requests[0].body.previous_interaction_id, "p1-turn-2");
-	// Pi 1.9.1+ emits an incremental <model> system_input patch when resuming on a different model while preserving previous_interaction_id.
+	// Pi emits an incremental <model> system_input patch when resuming on a different model while preserving previous_interaction_id.
 	assert.deepEqual(mock2.requests[0].body.input, [
 		{ type: "system_input", content: [text(`Updated system prompt section "model":\n\n<model>\nYou are powered by the model ${model.name} (id: ${model.id}, provider: ${model.provider}).\n</model>`)] },
 		input("Resumed after restart"),
@@ -2932,7 +2932,7 @@ test("AgentSession persists continuation anchors across process restarts, toolUs
 	assert.equal(stressBody.tools.find((t: any) => t.name === "tool_search")?.description, "desc-59");
 });
 
-test("pi-prime leaves Pi 1.9.0 google-ai-ultra OAuth provider, endpoint, and turn_end isolation intact", async t => {
+test("pi-prime leaves Pi's google-ai-ultra OAuth provider, endpoint, and turn_end isolation intact", async t => {
 	const dir = await tempDir(t);
 	const credentials = new InMemoryCredentialStore();
 	await credentials.modify("google", async () => ({ type: "api_key", key: "api-key-1" }));
@@ -2951,7 +2951,7 @@ test("pi-prime leaves Pi 1.9.0 google-ai-ultra OAuth provider, endpoint, and tur
 
 	// 1. google-ai-ultra stays untouched with Pi's built-in OAuth subscription provider and 4 models.
 	const ultraProvider = runtime.getProvider("google-ai-ultra");
-	assert.ok(ultraProvider, "Pi 1.9.0 must provide google-ai-ultra");
+	assert.ok(ultraProvider, "Pi must provide google-ai-ultra");
 	assert.equal(ultraProvider.auth.oauth?.isSubscription, true);
 	const ultraModel = runtime.getModel("google-ai-ultra", "gemini-4-neon")!;
 	assert.ok(ultraModel);

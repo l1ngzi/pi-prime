@@ -67,6 +67,8 @@ function renderHiddenDirectSection(pi: ExtensionAPI, loadout: ToolLoadout, hidde
 		...pi,
 		getSettings: () => ({} as ReturnType<ExtensionAPI["getSettings"]>),
 		getAllTools: () => tools,
+		// The main section already lists connecting namespaces. Only render missing direct tools here.
+		getPendingNamespaces: () => [],
 		getActiveTools: () => ["codemode", ...tools.map(item => item.name)],
 		registerTool: () => {},
 		on: ((event: string, handler: unknown) => {

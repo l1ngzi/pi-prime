@@ -66,6 +66,7 @@ test("direct discovery and codemode rank held-out capabilities identically", asy
   const direct = setup(tools);
   let script!: ToolDefinition;
   codemode({ on: () => () => {}, registerTool: (tool: ToolDefinition) => { script = tool; },
+    getPendingNamespaces: () => [],
     registerToolRenderer: () => {}, getAllTools: () => tools, getActiveTools: () => ["codemode"],
   } as unknown as ExtensionAPI);
   const ctx = { tools, sessionManager: { getBranch: () => [], getSessionId: () => "test-session" } };
@@ -89,6 +90,7 @@ test("capability queries containing tool names keep all ranked candidates in bot
     const direct = setup(tools, ["tool_search", "read"]);
     let script!: ToolDefinition;
     codemode({ on: () => () => {}, registerTool: (tool: ToolDefinition) => { script = tool; },
+      getPendingNamespaces: () => [],
       registerToolRenderer() {}, getAllTools: () => tools, getActiveTools: () => ["codemode", "read"],
     } as unknown as ExtensionAPI);
     const ctx = { tools, sessionManager: { getBranch: () => [], getSessionId: () => "test-session" } };
@@ -119,6 +121,7 @@ test("name lists with missing or hidden names keep exact matches in direct and s
   ].map(tool => ({ exposure: "deferred", ...tool, parameters: { type: "object", properties: {} } })) as unknown as ToolInfo[];
   let script!: ToolDefinition;
   codemode({ on: () => () => {}, registerTool: (tool: ToolDefinition) => { script = tool; },
+    getPendingNamespaces: () => [],
     registerToolRenderer() {}, getAllTools: () => tools, getActiveTools: () => ["codemode"],
   } as unknown as ExtensionAPI);
   const ctx = { tools: tools.filter(tool => tool.exposure !== "hidden"), sessionManager: { getBranch: () => [], getSessionId: () => "test-session" } };

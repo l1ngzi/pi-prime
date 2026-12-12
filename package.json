@@ -48,12 +48,12 @@
   },
   "peerDependencies": {
     "@earendil-works/pi-ai": "*",
-    "@earendil-works/pi-coding-agent": "^1.9.1",
+    "@earendil-works/pi-coding-agent": "^1.10.0",
     "@earendil-works/pi-tui": "*",
     "typebox": "*"
   },
   "devDependencies": {
-    "@earendil-works/pi-coding-agent": "1.9.1",
+    "@earendil-works/pi-coding-agent": "1.10.0",
     "@types/node": "^24.0.0",
     "@types/ssh2": "^1.15.5",
     "ssh2": "^1.17.0",

@@ -2,23 +2,23 @@ import { AgentSession, type CodemodeExtensionOptions, type ExtensionAPI, type Ex
 
 const primeDefault = Symbol.for("pi-prime.defaultActive");
 
-// Pi 1.9.1+ auto-activates extension tools after applying startup modifiers.
+// Pi auto-activates extension tools after applying startup modifiers.
 // The SDK keeps its per-session --tools modifiers here, outside ExtensionAPI.
 type StartupSelection = Pick<AgentSession, "getToolDefinition" | "settingsManager"> & {
-	_defaultToolModifiers?: string[];
+	_defaultToolModifiers: string[];
 	_isActivatedOnRegistration(name: string): boolean;
 };
 
 export function defaultToolOptions() {
-	const proto = AgentSession?.prototype as unknown as StartupSelection | undefined;
-	const activates = proto?._isActivatedOnRegistration;
-	if (proto && typeof activates === "function" && !(primeDefault in activates)) {
+	const proto = AgentSession.prototype as unknown as StartupSelection;
+	const activates = proto._isActivatedOnRegistration;
+	if (!(primeDefault in activates)) {
 		proto._isActivatedOnRegistration = Object.assign(function (this: StartupSelection, name: string) {
 			if (!activates.call(this, name)) return false;
-			const tool = this.getToolDefinition?.(name);
+			const tool = this.getToolDefinition(name);
 			if (!tool || !(primeDefault in tool)) return true;
-			const defaults = this.settingsManager?.getSettings?.()?.defaultTools;
-			const modifiers = [...(Array.isArray(defaults) ? defaults : []), ...(this._defaultToolModifiers ?? [])];
+			const defaults = this.settingsManager.getSettings().defaultTools;
+			const modifiers = [...(Array.isArray(defaults) ? defaults : []), ...this._defaultToolModifiers];
 			return modifiers.lastIndexOf(`-${name}`) <= modifiers.lastIndexOf(`+${name}`);
 		}, { [primeDefault]: true });
 	}
