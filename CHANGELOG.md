@@ -1,5 +1,10 @@
 # Changelog
 
+## [0.1.26] - 2026-12-12
+
+- Target Pi 1.10.0. pi-prime supports only the latest stable Pi and uses its native streaming path for text reads.
+- Codemode can call tools that finish connecting after a script starts. `api()` and exact-name lists in `searchTools()` can discover them in the same script without waiting for unrelated MCP servers.
+
 ## [0.1.25] - 2026-12-12
 
 - Ambiguous `edit` calls now suggest up to five complete `{ atLine, oldText }` blocks in the error message. Each adds at most two lines of context per side and checks all matches, including those outside the preview. The failed batch leaves the file untouched.
