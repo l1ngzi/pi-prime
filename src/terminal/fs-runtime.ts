@@ -1,6 +1,8 @@
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
+import { existsSync, realpathSync } from "node:fs";
+import { dirname, join } from "node:path";
 import { createInterface } from "node:readline";
-import { resolveBinaryPath } from "./runtime.ts";
+import { resolveBinaryPath, shellPath } from "./runtime.ts";
 
 import type {
   DuOptions,
@@ -37,6 +39,25 @@ type Operation =
 /** Transport failure eligible for Pi's built-in fallback. Operation errors keep their own identity. */
 export class FsBridgeError extends Error {}
 
+// Slim pwsh distributions may omit localized FileSystemProviderStrings.
+// Resolve the resource once per bridge, without spawning a formatter.
+export function powerShellUiLocale(uiLocale: string, shell?: string): string {
+  try {
+    const locale = new Intl.Locale(uiLocale);
+    if (locale.language === "en") return uiLocale;
+    const home = dirname(realpathSync.native(shell ?? shellPath()));
+    const candidates = new Set([locale.baseName]);
+    if (locale.language === "zh") candidates.add("zh-" + locale.maximize().script);
+    candidates.add(locale.language);
+    for (const name of candidates) {
+      if (existsSync(join(home, name, "System.Management.Automation.resources.dll"))) return name;
+    }
+  } catch {
+    // A standalone filesystem bridge can also be used without pwsh.
+  }
+  return "en-US";
+}
+
 interface Pending {
   send(): void;
   resolve(result: unknown): void;
@@ -46,6 +67,7 @@ interface Pending {
 export class FsRuntime {
   shellCulture?: ShellCulture;
   private readonly binary: string;
+  private readonly shell?: string;
   private child?: ChildProcessWithoutNullStreams;
   private closed?: Promise<void>;
   private startupTimer?: NodeJS.Timeout;
@@ -55,8 +77,9 @@ export class FsRuntime {
   private nextId = 0;
   private readonly pending = new Map<number, Pending>();
 
-  constructor(binary = resolveBinaryPath()) {
+  constructor(binary = resolveBinaryPath(), shell?: string) {
     this.binary = binary;
+    this.shell = shell;
   }
   get failed(): boolean {
     return this.failure !== undefined;
@@ -76,6 +99,10 @@ export class FsRuntime {
           if (this.ready || this.stopped) return;
           clearTimeout(this.startupTimer);
           this.shellCulture = msg.shellCulture;
+          if (process.platform === "win32" && this.shellCulture) {
+            this.shellCulture.formatLocale ??= this.shellCulture.uiLocale;
+            this.shellCulture.uiLocale = powerShellUiLocale(this.shellCulture.uiLocale, this.shell);
+          }
           this.ready = true;
           for (const req of this.pending.values()) req.send();
           return;

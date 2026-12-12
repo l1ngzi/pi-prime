@@ -39,6 +39,34 @@ fn bom_crlf_and_regex_anchors_match_in_buffered_and_streaming_files() {
 }
 
 #[test]
+fn ripgrep_matches_cr_before_lf_without_leaking_it_into_display_rows() {
+    let t = Temp::new();
+    let run = AtomicBool::new(false);
+    for prefix in [0, CHUNK_BYTES - b"needle\r".len() - 1] {
+        let mut bytes = vec![b'x'; prefix];
+        bytes.extend_from_slice(b"\nneedle\r\nneedle\nneedle");
+        let path = t.write("mixed", bytes);
+        for (pattern, exact, expected) in [
+            ("needle$", false, vec![3, 4]),
+            (r"\r$", false, vec![2]),
+            ("needle", true, vec![3, 4]),
+            ("needle", false, vec![2, 3, 4]),
+        ] {
+            let opts = ShellGrepOptions {
+                lf_only: true,
+                line_regexp: exact,
+                ..Default::default()
+            };
+            let m = Matcher::new(pattern, &opts).unwrap();
+            let result = scan(&path, "mixed", None, &opts, &m, &run).unwrap();
+            let lines: Vec<_> = result.rows.iter().map(|r| r.line_number).collect();
+            assert_eq!(lines, expected, "{pattern}");
+            assert!(result.rows.iter().all(|r| r.text == "needle"));
+        }
+    }
+}
+
+#[test]
 fn utf16_le_and_be_bom_files_match_across_chunk_boundaries() {
     let t = Temp::new();
     let run = AtomicBool::new(false);
@@ -233,6 +261,7 @@ fn recursive_grep_filters_context_per_file_inversion_and_wire_budget() {
 #[test]
 fn warmed_shell_search_uses_index_and_honors_hidden_and_ignore() {
     let t = Temp::new();
+    t.write(".git/HEAD", "ref: refs/heads/main\n");
     t.write("src/x", "trigram hit");
     t.write("ignored/x", "trigram hit");
     t.write(".hidden/x", "trigram hit");
@@ -242,9 +271,19 @@ fn warmed_shell_search_uses_index_and_honors_hidden_and_ignore() {
         respect_gitignore: true,
         ..Default::default()
     };
+    let ignored = t.0.join("ignored");
+    let run = AtomicBool::new(false);
+    // Explicitly addressing a pruned directory must never look like zero hits.
+    // A depth limit forces the non-indexed path even on very fast machines.
+    let cold = ShellGrepOptions {
+        respect_gitignore: true,
+        max_depth: Some(1),
+        ..Default::default()
+    };
+    assert!(shell_grep(&manager, &ignored, "trigram", &cold, &run).is_err());
     let end = std::time::Instant::now() + std::time::Duration::from_secs(8);
     loop {
-        let r = shell_grep(&manager, &t.0, "trigram", &o, &AtomicBool::new(false)).unwrap();
+        let r = shell_grep(&manager, &t.0, "trigram", &o, &run).unwrap();
         assert_eq!(r.rows.len(), 1);
         assert_eq!(r.rows[0].path, "src/x");
         if r.indexed {
@@ -253,6 +292,7 @@ fn warmed_shell_search_uses_index_and_honors_hidden_and_ignore() {
         assert!(std::time::Instant::now() < end);
         std::thread::yield_now();
     }
+    assert!(shell_grep(&manager, &ignored, "trigram", &o, &run).is_err());
 }
 
 #[test]

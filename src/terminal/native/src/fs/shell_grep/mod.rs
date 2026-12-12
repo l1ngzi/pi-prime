@@ -32,6 +32,8 @@ pub struct ShellGrepOptions {
     pub literal: bool,
     pub word_regexp: bool,
     pub line_regexp: bool,
+    // Default ripgrep treats only LF as the terminator, even on Windows.
+    pub lf_only: bool,
     pub invert_match: bool,
     pub before_context: usize,
     pub after_context: usize,
@@ -61,6 +63,7 @@ impl Default for ShellGrepOptions {
             literal: false,
             word_regexp: false,
             line_regexp: false,
+            lf_only: false,
             invert_match: false,
             before_context: 0,
             after_context: 0,
@@ -126,12 +129,12 @@ impl<'a> Matcher<'a> {
         let buffer = if o.line_regexp || o.invert_match || line_only {
             None
         } else {
-            // CRLF anchors account for the terminator removed from each line. Let
-            // dot include CR as it does inside an isolated line; verify hits there.
+            // The prefilter must use the same terminator as the per-line matcher.
+            // Let dot include CR as it does inside an isolated line; verify hits there.
             Some(
                 builder
                     .multi_line(true)
-                    .crlf(true)
+                    .crlf(!o.lf_only)
                     .dot_matches_new_line(true)
                     .build()?,
             )
@@ -413,7 +416,13 @@ impl LineState<'_> {
         check_cancel(self.cancel)?;
         self.number += 1;
         let line = strip_eol(raw_line);
-        let hit = self.out.count < self.per_file && self.m.matches(line) != self.o.invert_match;
+        // Keep the terminal row free of CRLF even when the regex must see CR.
+        let subject = if self.o.lf_only {
+            raw_line.strip_suffix(b"\n").unwrap_or(raw_line)
+        } else {
+            line
+        };
+        let hit = self.out.count < self.per_file && self.m.matches(subject) != self.o.invert_match;
         if hit {
             self.out.count += 1;
             if self.list && self.o.require_utf8 {

@@ -9,7 +9,7 @@ import { basename, delimiter, dirname, join, resolve } from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { planFastPath, tryExecuteFastPath } from "../src/terminal/fast-path.ts";
-import { FsBridgeError, FsRuntime } from "../src/terminal/fs-runtime.ts";
+import { FsBridgeError, FsRuntime, powerShellUiLocale } from "../src/terminal/fs-runtime.ts";
 import {
   compareSemver,
   ensureMftService,
@@ -350,6 +350,41 @@ test("runtime compares native output and exit codes to a clean real shell on the
       assert.deepEqual([actual.output, actual.exit_code], [baseline.output, baseline.exit_code]);
     });
 });
+test("rg matches the installed binary for CRLF and explicit gitignored roots", async t => {
+  if (!hasBinary("rg")) return t.skip("rg not installed");
+  const cwd = await fixture(t);
+  await mkdir(join(cwd, ".git"));
+  await writeFile(join(cwd, "mixed.txt"), "needle\r\nother\r\nneedle\n");
+  await mkdir(join(cwd, "node_modules", "lib"));
+  await writeFile(join(cwd, "node_modules", "lib", "sample.js"), "unique_marker\n");
+  toggle(t, "RIPGREP_CONFIG_PATH", undefined);
+  toggle(t, "PI_PRIME_FAST_PATH", undefined);
+  const runtime = new TerminalRuntime();
+  t.after(() => runtime.dispose());
+  for (const cmd of [
+    "rg -n unique_marker node_modules",
+    "rg -n unique_marker node_modules/lib",
+    "rg --files node_modules/lib",
+    "rg -n unique_marker .",
+    "rg -n --no-ignore unique_marker node_modules",
+    "rg -n 'needle$' mixed.txt",
+    "rg -n '\\r$' mixed.txt",
+    "rg -n -x needle mixed.txt",
+    "rg -n -F needle mixed.txt",
+    "rg -c 'needle$' mixed.txt",
+    // Repeat one file to exercise the context separator without relying on file order.
+    "rg -n -C1 needle mixed.txt mixed.txt",
+  ]) {
+    await t.test(cmd, async () => {
+      process.env.PI_PRIME_FAST_PATH = "0";
+      const expected = await runtime.exec({ cmd, cwd });
+      delete process.env.PI_PRIME_FAST_PATH;
+      const actual = await runtime.exec({ cmd, cwd });
+      assert.equal(expected.session_id, undefined);
+      assert.deepEqual([actual.exit_code, actual.output], [expected.exit_code, expected.output]);
+    });
+  }
+});
 test("unsupported syntax and path errors fall back; TTY, opt-out, background and early abort preserve launch contracts", async (t) => {
   const cwd = await fixture(t);
   const r = new TerminalRuntime();
@@ -435,6 +470,22 @@ test("PowerShell table, list and Math.Round retain distinct double rounding rule
     ["", "Raw     : 5.43594360351562E-05", "Rounded : 0", "", "", ""].join(EOL),
   );
 });
+test("PowerShell directory headings follow the selected installation's language resources", async t => {
+  const home = await fixture(t);
+  const shell = join(home, "pwsh.exe");
+  await writeFile(shell, "");
+  await mkdir(join(home, "zh-Hans"));
+  assert.equal(powerShellUiLocale("zh-CN", shell), "en-US");
+  for (const language of ["zh-Hans", "fr", "pt-BR"]) {
+    await mkdir(join(home, language), { recursive: true });
+    await writeFile(join(home, language, "System.Management.Automation.resources.dll"), "");
+  }
+  assert.equal(powerShellUiLocale("zh-CN", shell), "zh-Hans");
+  assert.equal(powerShellUiLocale("zh-TW", shell), "en-US");
+  assert.equal(powerShellUiLocale("fr-CA", shell), "fr");
+  assert.equal(powerShellUiLocale("pt-BR", shell), "pt-BR");
+});
+
 test(
   "hot PowerShell object pipelines match the real stdout bytes without spawning a formatter",
   { skip: !win },

@@ -1,9 +1,10 @@
 import { constants, type Stats } from "node:fs";
 import { isUtf8 } from "node:buffer";
-import { access, type FileHandle } from "node:fs/promises";
-import { createReadToolDefinition, DEFAULT_MAX_BYTES, type ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import { access, lstat, type FileHandle } from "node:fs/promises";
+import { pathToFileURL } from "node:url";
+import { createReadToolDefinition, DEFAULT_MAX_BYTES, DEFAULT_MAX_LINES, type ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
-import { hasUtf16Bom, openRegularForRead, validateDevicePath } from "./file-contract.ts";
+import { decodeUtf8Text, hasUtf16Bom, openRegularForRead, resolveFilePath, validateDevicePath, validateWritePath } from "./file-contract.ts";
 
 const resizeOmission = "[Image omitted: could not be resized below the inline image size limit.]";
 const decodeOmission = "[Image omitted: file could not be decoded or processed as a valid image.]";
@@ -89,11 +90,38 @@ function assertPositiveInt(value: number | undefined, name: string): void {
 	}
 }
 
+async function readInputPath(input: string, cwd: string, forEdit = false): Promise<string> {
+	if (!forEdit && !/[\u00a0\u2000-\u200a\u202f\u205f\u3000]/.test(input)) return input;
+	// Pi normalizes pasted spaces before checking existence. A file URL protects
+	// the literal spelling. Only ordinary reads may fall back to pasted aliases.
+	const exact = resolveFilePath(input, cwd);
+	if (forEdit) validateWritePath(exact);
+	else validateDevicePath(exact);
+	try {
+		await lstat(exact);
+	} catch (error) {
+		if (!forEdit && (error as NodeJS.ErrnoException).code === "ENOENT") return input;
+		throw error;
+	}
+	return pathToFileURL(exact).href;
+}
+
+const editLimitError = () => new Error(`forEdit requires a complete selection within the ${DEFAULT_MAX_LINES}-line, ${DEFAULT_MAX_BYTES}-byte read limit. Use a smaller offset/limit window.`);
+
+function editBlock(raw: Buffer, atLine: number, path: string) {
+	const text = decodeUtf8Text(raw, path);
+	if (!text || (atLine === 1 && text === "\uFEFF")) throw new Error("Cannot edit an empty file with oldText. Use write instead.");
+	// Leave the last line ending on disk unless it represents a selected blank line.
+	const body = text.replace(/\r?\n$/, "");
+	const blankLastLine = !body || body.endsWith("\n") || (atLine === 1 && body === "\uFEFF");
+	return { atLine, oldText: blankLastLine ? text : body };
+}
+
 export default function read(pi: ExtensionAPI): void {
 	const builtin = createReadToolDefinition(process.cwd());
 	pi.registerTool({
 		...builtin,
-		description: builtin.description + " Text is decoded as UTF-8; invalid bytes are shown as � with a notice.",
+		description: builtin.description + " Ordinary reads show invalid UTF-8 as � with a notice. forEdit requires lossless UTF-8 text.",
 		promptGuidelines: [
 			...(builtin.promptGuidelines ?? []),
 			"Scope each file read to what the task requires. For a known location, narrow check, or localized change in a large file (such as a search hit, error line, log, or long test suite), read a focused offset/limit range covering the enclosing function or block so unrelated code stays out of context. When understanding a file's overall flow, refactoring structure, or editing multiple areas of a module, read without offset/limit (continuing from the reported offset if truncated) so imports, types, and interacting code are visible together. Batch independent reads across files in the same turn when they do not depend on each other.",
@@ -102,10 +130,16 @@ export default function read(pi: ExtensionAPI): void {
 			...builtin.parameters.properties,
 			offset: Type.Optional(Type.Integer({ minimum: 1, description: "First line to read (1-indexed)." })),
 			limit: Type.Optional(Type.Integer({ minimum: 1, description: "Maximum number of lines to read." })),
+			forEdit: Type.Optional(Type.Boolean({ description: "Return a block { atLine, oldText } without paging notices. Pass { ...block, newText } to edit on the same path. Rejects truncated selections." })),
 		}),
+		outputSchema: Type.Union([
+			builtin.outputSchema ?? Type.String(),
+			Type.Object({ atLine: Type.Integer({ minimum: 1 }), oldText: Type.String({ minLength: 1 }) }),
+		]),
 		async execute(id, args, signal, onUpdate, ctx) {
 			assertPositiveInt(args.offset, "offset");
 			assertPositiveInt(args.limit, "limit");
+			if (args.forEdit !== undefined && typeof args.forEdit !== "boolean") throw new Error("forEdit must be a boolean.");
 			let bytes = 0, newlines = 0, last = -1, isTextFile = false;
 			let imageBytes = 0;
 			let hasUnscannedLines = false;
@@ -119,10 +153,15 @@ export default function read(pi: ExtensionAPI): void {
 				bytes += chunk.length;
 				for (let start = 0; start < chunk.length;) {
 					const newline = chunk.indexOf(10, start), stop = newline < 0 ? chunk.length : newline + 1;
-					if (newlines + 1 >= line && newlines + 1 < endLine && sampleBytes < DEFAULT_MAX_BYTES + 1) {
-						const part = chunk.subarray(start, Math.min(stop, start + DEFAULT_MAX_BYTES + 1 - sampleBytes));
-						sample.push(part);
-						sampleBytes += part.length;
+					if (newlines + 1 >= line && newlines + 1 < endLine) {
+						if (args.forEdit && (newlines + 1 - line >= DEFAULT_MAX_LINES || sampleBytes + stop - start > DEFAULT_MAX_BYTES + 1)) {
+							throw editLimitError();
+						}
+						if (sampleBytes < DEFAULT_MAX_BYTES + 1) {
+							const part = chunk.subarray(start, Math.min(stop, start + DEFAULT_MAX_BYTES + 1 - sampleBytes));
+							sample.push(part);
+							sampleBytes += part.length;
+						}
 					}
 					if (newline >= 0) newlines++;
 					start = stop;
@@ -157,6 +196,7 @@ export default function read(pi: ExtensionAPI): void {
 					const sniff = Buffer.alloc(IMAGE_SNIFF_BYTES);
 					const { bytesRead } = await current.handle.read(sniff, 0, IMAGE_SNIFF_BYTES, 0);
 					const mime = await detectImageMimeTypeFromHandle(sniff.subarray(0, bytesRead), current.handle, current.stats.size);
+					if (args.forEdit && mime) throw new Error("forEdit requires UTF-8 text. This file is an image.");
 					isTextFile = !mime;
 					return mime;
 				},
@@ -192,7 +232,8 @@ export default function read(pi: ExtensionAPI): void {
 			} });
 			let result: Awaited<ReturnType<typeof tool.execute>>;
 			try {
-				result = await tool.execute(id, args, signal, onUpdate, ctx);
+				const path = await readInputPath(args.path, ctx.cwd, args.forEdit);
+				result = await tool.execute(id, { ...args, path }, signal, onUpdate, ctx);
 			} finally {
 				if (opened) {
 					const leftover = opened;
@@ -210,10 +251,15 @@ export default function read(pi: ExtensionAPI): void {
 					structuredContent: typeof result.structuredContent === "string" ? result.structuredContent.replace(resizeOmission, decodeOmission) : result.structuredContent,
 				};
 			}
-			if (!bytes) return { ...result, content: [{ type: "text", text: "[Empty file: 0 bytes]" }], structuredContent: "" };
 			const truncation = result.details?.truncation;
-			const shownLines = truncation?.firstLineExceedsLimit ? 1 : truncation?.outputLines ?? Math.min(args.limit ?? Infinity, totalLines() - line + 1);
 			const raw = Buffer.concat(sample);
+			if (args.forEdit) {
+				if (truncation?.truncated || truncation?.firstLineExceedsLimit) throw editLimitError();
+				const block = editBlock(raw, line, args.path);
+				return { ...result, content: [{ type: "text", text: JSON.stringify(block) }], structuredContent: block };
+			}
+			if (!bytes) return { ...result, content: [{ type: "text", text: "[Empty file: 0 bytes]" }], structuredContent: "" };
+			const shownLines = truncation?.firstLineExceedsLimit ? 1 : truncation?.outputLines ?? Math.min(args.limit ?? Infinity, totalLines() - line + 1);
 			let end = 0;
 			for (let count = 0; count < shownLines && end < raw.length; count++) {
 				const newline = raw.indexOf(10, end);
@@ -230,11 +276,15 @@ export default function read(pi: ExtensionAPI): void {
 				const next = line + truncation.outputLines;
 				const total = hasUnscannedLines ? "" : ` of ${totalLines()}`;
 				const cap = truncation.truncatedBy === "bytes" ? ` (${truncation.maxBytes / 1024}KB limit)` : "";
-				structuredText = `${truncation.content}\n\n[Showing lines ${line}-${next - 1}${total}${cap}. Use offset=${next} to continue.]`;
+				// Pi joins complete lines on LF, leaving the last CR of a CRLF window.
+				const body = truncation.content.replace(/\r$/, "");
+				structuredText = `${body}\n\n[Showing lines ${line}-${next - 1}${total}${cap}. Use offset=${next} to continue.]`;
 				displayText = structuredText;
 			} else if (args.limit !== undefined) {
 				const next = endLine;
-				const body = (newlines >= next - 1 ? raw.subarray(0, -1) : raw).toString("utf8");
+				const body = newlines >= next - 1
+					? raw.subarray(0, raw.at(-2) === 13 ? -2 : -1).toString("utf8")
+					: raw.toString("utf8");
 				const lastShown = line + shownLines - 1;
 				const actualRemaining = totalLines() + 1 - next;
 				if (hasUnscannedLines) {

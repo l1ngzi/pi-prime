@@ -1,8 +1,17 @@
 import { isAbsolute, relative } from "node:path";
-import { createEditToolDefinition, generateDiffString, generateUnifiedPatch, type EditToolDetails, type EditToolInput, type ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import { createEditToolDefinition, generateDiffString, generateUnifiedPatch, type EditToolDetails, type ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import { Type, type Static } from "typebox";
 import { decodeUtf8Text, mutateFile, openRegularForRead, resolveFilePath, validateWritePath, validateWriteText, writeTextFile, type FileIdentity, type FileMutationOutcome } from "./file-contract.ts";
 
-export type Edit = EditToolInput["edits"][number];
+const replacement = Type.Object({
+	oldText: Type.String({ description: "Exact original text, including whitespace." }),
+	newText: Type.String({ description: "Replacement text." }),
+	atLine: Type.Optional(Type.Integer({
+		minimum: 1, maximum: Number.MAX_SAFE_INTEGER,
+		description: "First line of oldText in the original file (1-based). Match complete lines here only. The final newline may be omitted.",
+	})),
+});
+export type Edit = Static<typeof replacement>;
 const toLF = (text: string) => text.replace(/\r\n?/g, "\n");
 
 const MAX_LOCATE_BYTES = 2_000_000;
@@ -13,8 +22,10 @@ const MAX_TIER2_CANDIDATES = 64;
 const MAX_TIER2_COMPARISONS = 5_000;
 const MAX_DUPLICATE_LINES = 5;
 const MAX_DUPLICATE_COUNT = 1_000;
+const MAX_DUPLICATE_BLOCK_BYTES = 384;
 const MAX_TIER2_LINE_CHARS = 4_000;
 const MAX_TIER2_SCAN_CHARS = 1_000_000;
+const MAX_LINE_PREVIEW = 240;
 
 const normWS = (line: string) => line.trim().replace(/\s+/g, " ");
 const extractTokens = (line: string): string[] => line.match(/[A-Za-z0-9_$]{2,}|[\u4e00-\u9fff]+/g) ?? [];
@@ -30,35 +41,70 @@ function readWindowHint(start: number, end: number, totalLines: number): string 
 	return `use read with offset=${offset}, limit=${limit}`;
 }
 
-function duplicateLineHint(normalized: string, needle: string, firstStart: number): string {
-	const lines: number[] = [];
-	let total = 0;
-	let capped = false;
-	let line = 1;
-	let nextNl = normalized.indexOf("\n", 0);
-	const stepAfterLines = Math.max(1, needle.length);
-	for (let pos = firstStart; pos >= 0; ) {
-		total++;
-		if (lines.length < MAX_DUPLICATE_LINES) {
+// Try the fewest extra lines first. At equal cost prefer a preceding label or declaration.
+const CONTEXT_WINDOWS = [[0, 0], [1, 0], [0, 1], [1, 1], [2, 0], [0, 2], [2, 1], [1, 2], [2, 2]] as const;
+
+function duplicateBlocks(original: string, needle: string, hits: number[], hasBom: boolean): string[] {
+	// Allow a trailing LF and one overflow row so a truncated split never looks complete.
+	const raw = original.split("\n", MAX_LOCATE_FILE_LINES + 2);
+	if (raw.at(-1) === "") raw.pop();
+	if (raw.length > MAX_LOCATE_FILE_LINES) return [];
+	const rows = raw.map(row => row.endsWith("\r") ? row.slice(0, -1) : row);
+	const height = needle.replace(/\n$/, "").split("\n").length;
+	const blocks: string[] = [];
+	for (const hit of new Set(hits.slice(0, MAX_DUPLICATE_LINES))) {
+		for (const [above, below] of CONTEXT_WINDOWS) {
+			const start = hit - above, end = hit + height + below;
+			if (start < 0 || end > rows.length) continue;
+			const block = rows.slice(start, end);
+			if (block.reduce((size, row) => size + row.length, 0) > MAX_DUPLICATE_BLOCK_BYTES) continue;
+			// Every copy of the block has a hit at the same relative line. Check even
+			// undisplayed hits, and don't extend a retry over a second matching line.
+			const ambiguous = hits.some(other => {
+				if (other === hit) return false;
+				if (other >= start && other + height <= end) return true;
+				return block.every((row, i) => row === rows[other - above + i]);
+			});
+			if (ambiguous) continue;
+			// Keep original CRLFs, including the final break if it belongs to the
+			// match or represents a blank last line. Never suggest a clipped edit.
+			const keepBreak = !rows[end - 1] || (!below && needle.endsWith("\n"));
+			const body = raw.slice(start, end).join("\n");
+			const oldText = (hasBom && start === 0 ? "\uFEFF" : "") + (keepBreak ? body + "\n" : body.replace(/\r$/, ""));
+			const json = JSON.stringify({ atLine: start + 1, oldText }).replaceAll("\uFEFF", "\\uFEFF");
+			if (Buffer.byteLength(json) > MAX_DUPLICATE_BLOCK_BYTES) continue;
+			blocks.push(json);
+			break;
+		}
+	}
+	return blocks;
+}
+
+function duplicateLineHint(original: string, normalized: string, needle: string, firstStart: number, hasBom: boolean): string {
+	const hits: number[] = [];
+	let line = 0, nextNl = normalized.indexOf("\n");
+	let pos = firstStart, total = 0;
+	// Bound work even for a long needle with many overlapping occurrences.
+	const cap = Math.min(MAX_DUPLICATE_COUNT, Math.max(MAX_DUPLICATE_LINES, Math.floor(MAX_LOCATE_BYTES / needle.length)));
+	const canSuggest = original.length <= MAX_LOCATE_BYTES && needle.length <= MAX_DUPLICATE_BLOCK_BYTES;
+	while (pos >= 0 && total < cap) {
+		if (canSuggest || total < MAX_DUPLICATE_LINES) {
 			while (nextNl >= 0 && nextNl < pos) {
 				line++;
 				nextNl = normalized.indexOf("\n", nextNl + 1);
 			}
-			lines.push(line);
-			pos = normalized.indexOf(needle, pos + 1);
-		} else {
-			if (total >= MAX_DUPLICATE_COUNT) {
-				capped = normalized.indexOf(needle, pos + stepAfterLines) >= 0;
-				break;
-			}
-			pos = normalized.indexOf(needle, pos + stepAfterLines);
+			hits.push(line);
 		}
+		total++;
+		pos = normalized.indexOf(needle, pos + 1);
 	}
-	const list = lines.join(", ");
-	if (capped) return ` (matches at lines ${list}, ...; ${MAX_DUPLICATE_COUNT}+ total)`;
-	return total > MAX_DUPLICATE_LINES
-		? ` (matches at lines ${list}, ...; ${total} total)`
-		: ` (matches at lines ${list})`;
+	const shown = hits.slice(0, MAX_DUPLICATE_LINES).map(hit => hit + 1);
+	const overflow = total > shown.length || pos >= 0 ? `, ...; ${total}${pos >= 0 ? "+" : ""} total` : "";
+	const summary = ` (matches at lines ${shown.join(", ")}${overflow}).`;
+	const blocks = canSuggest && pos < 0 ? duplicateBlocks(original, needle, hits, hasBom) : [];
+	if (!blocks.length) return summary + " Use atLine with complete lines or include more surrounding context.";
+	const missing = blocks.length < new Set(hits).size ? " If the target is missing, read it first." : "";
+	return `${summary}\n${blocks.join("\n")}\nRetry with the intended block. Keep all other text in newText.${missing}`;
 }
 
 function lineSimilarity(aNorm: string, aSet: ReadonlySet<string>, bNorm: string, bSet: ReadonlySet<string>): number {
@@ -242,28 +288,86 @@ function locateClosestMatch(normalized: string, needle: string, anchored = false
 	return ` Closest matches around ${winners.map(w => formatLineRange(w.start, w.end)).join(", ")}.`;
 }
 
+// Resolve only the requested lines, in one forward pass over the original file.
+function lineOffsets(text: string, edits: Edit[], path: string): number[] {
+	const targets: { index: number; line: number }[] = [];
+	for (const [index, { atLine }] of edits.entries()) {
+		if (atLine === undefined) continue;
+		if (!Number.isSafeInteger(atLine) || atLine < 1) throw new Error(`edits[${index}].atLine must be an integer >= 1.`);
+		targets.push({ index, line: atLine });
+	}
+	const offsets: number[] = [];
+	let current = 1, start = 0;
+	for (const { index, line } of targets.sort((a, b) => a.line - b.line)) {
+		while (current < line) {
+			const lf = text.indexOf("\n", start);
+			if (lf < 0 || lf + 1 === text.length) break;
+			start = lf + 1;
+			current++;
+		}
+		if (!text || current !== line) {
+			throw new Error(`edits[${index}].atLine requests line ${line} beyond the end of ${path} (${text ? current : 0} lines total).`);
+		}
+		offsets[index] = start;
+	}
+	return offsets;
+}
+
+function lineMismatch(text: string, start: number, line: number, needle: string): string {
+	// For a block, show the first differing line, even if the opening lines still match.
+	let from = start;
+	for (let i = 0; i < needle.length && text[start + i] === needle[i]; i++) {
+		if (needle[i] !== "\n") continue;
+		from = start + i + 1;
+		line++;
+	}
+	if (from === text.length) return `File ends before line ${line}.`;
+	const current = text.slice(from, from + MAX_LINE_PREVIEW + 1).split("\n", 1)[0]!;
+	const preview = current.length > MAX_LINE_PREVIEW ? current.slice(0, MAX_LINE_PREVIEW) + "…" : current;
+	return `Current line ${line} reads ${JSON.stringify(preview)}.`;
+}
+
 function replaceExact(original: string, edits: Edit[], path: string, hasBom: boolean): string {
 	const hasBareCR = /\r(?!\n)/.test(original);
 	const normalized = toLF(original);
 	if (!edits.length) throw new Error("Supply at least one replacement.");
-	const matches = edits.map(({ oldText, newText }, i) => {
-		const anchored = hasBom && oldText.startsWith("\uFEFF");
+	// read counts LF only. Keep bare CR in the line map without shifting normalized offsets.
+	const byLine = edits.some(edit => edit.atLine !== undefined);
+	const lines = byLine && hasBareCR ? original.replace(/\r\n/g, "\n") : normalized;
+	const offsets = byLine ? lineOffsets(lines, edits, path) : [];
+	const matches = edits.map(({ oldText, newText, atLine }, i) => {
+		// A U+FEFF read from an explicit interior line is literal, even in a BOM file.
+		const includesBom = hasBom && oldText.startsWith("\uFEFF");
+		const anchored = includesBom && (atLine === undefined || atLine === 1);
 		if (anchored) {
 			oldText = oldText.slice(1);
 			newText = newText.replace(/^\uFEFF/, "");
 		}
+		if (!oldText) throw new Error(`edits[${i}].oldText is empty.`);
+		if (atLine !== undefined) {
+			const needle = oldText.replace(/\r\n/g, "\n");
+			const start = offsets[i]!;
+			const end = start + needle.length;
+			// Reject stale prefixes too: "timeout = 30" must not rewrite "timeout = 300".
+			const complete = end === lines.length || lines[end] === "\n" || needle.endsWith("\n");
+			if (!complete || !lines.startsWith(needle, start)) {
+				const hint = lineMismatch(lines, start, atLine, needle);
+				const bomHint = includesBom && atLine > 1 && lines[start] !== "\uFEFF" ? " Only line 1 strips a BOM." : "";
+				throw new Error(`No exact match for edits[${i}].oldText in ${path}. ${hint}${bomHint} Use read with offset=${atLine} to check the block.`);
+			}
+			return { start, end, newText: toLF(newText), atLine };
+		}
 		const needle = toLF(oldText);
-		if (!needle) throw new Error(`edits[${i}].oldText is empty.`);
 		const start = anchored ? 0 : normalized.indexOf(needle);
 		if (start < 0 || (anchored && !normalized.startsWith(needle))) {
 			const hint = hasBareCR ? "" : locateClosestMatch(normalized, needle, anchored);
 			throw new Error(`No exact match for edits[${i}].oldText in ${path}.${hint} Read the file again and copy the current text including whitespace.`);
 		}
 		if (!anchored && normalized.indexOf(needle, start + 1) >= 0) {
-			const hint = hasBareCR ? "" : duplicateLineHint(normalized, needle, start);
-			throw new Error(`edits[${i}].oldText is not unique in ${path}${hint}. Include more surrounding context.`);
+			const hint = hasBareCR ? ". Include more surrounding context." : duplicateLineHint(original, normalized, needle, start, hasBom);
+			throw new Error(`edits[${i}].oldText is not unique in ${path}${hint}`);
 		}
-		return { start, end: start + needle.length, newText: toLF(newText) };
+		return { start, end: start + needle.length, newText: toLF(newText), atLine };
 	}).sort((a, b) => a.start - b.start);
 
 	// Only CRLF changes offsets. Follow the sorted edits once, preserving the original bytes between them.
@@ -282,7 +386,7 @@ function replaceExact(original: string, edits: Edit[], path: string, hasBom: boo
 		parts.push(part);
 	};
 	let cursor = 0, previousEnd = 0;
-	for (const { start, end, newText } of matches) {
+	for (const { start, end, newText, atLine } of matches) {
 		if (start < previousEnd) throw new Error(`The replacements overlap in ${path}. Merge them into one edit.`);
 		const from = rawOffset(start);
 		append(original.slice(cursor, from));
@@ -291,6 +395,15 @@ function replaceExact(original: string, edits: Edit[], path: string, hasBom: boo
 		if (normalized.slice(start, end) === newText) {
 			append(original.slice(from, cursor));
 			continue;
+		}
+		// A line-based transform with the same number of breaks can keep each original EOL.
+		if (atLine !== undefined && newText.includes("\n")) {
+			const endings = original.slice(from, cursor).match(/\r\n?|\n/g);
+			if (endings && endings.length === newText.match(/\n/g)?.length) {
+				let i = 0;
+				append(newText.replace(/\n/g, () => endings[i++]!));
+				continue;
+			}
 		}
 		let lf = original.indexOf("\n", from);
 		if (lf < 0) lf = original.lastIndexOf("\n", from);
@@ -308,11 +421,22 @@ function replaceExact(original: string, edits: Edit[], path: string, hasBom: boo
 
 export default function edit(pi: ExtensionAPI): void {
 	const builtin = createEditToolDefinition(process.cwd());
-	pi.registerTool<typeof builtin.parameters, EditToolDetails & FileMutationOutcome>({
+	const parameters = Type.Object({
+		path: builtin.parameters.properties.path,
+		edits: Type.Array(replacement, { description: "Non-overlapping replacements, all matched against the original file." }),
+	});
+	pi.registerTool<typeof parameters, EditToolDetails & FileMutationOutcome>({
 		...builtin,
+		parameters,
+		description: "Edit a file by exact text replacement. Each oldText must be unique in the file unless atLine pins complete lines to their original position.",
+		promptGuidelines: [
+			"Batch non-overlapping edits to one file. Keep oldText short and exact. For repeated text, include complete lines with enough context to distinguish the target, set edits[].atLine to the block's original 1-based start and preserve its context in newText.",
+		],
 		// Pi's speculative preview accepts fuzzy matches. Show the diff of the actual edit on completion.
 		renderCall(args, theme, ctx) { return builtin.renderCall!(args, theme, { ...ctx, argsComplete: false }); },
-		async execute(_id, { path, edits }, signal, _onUpdate, ctx) {
+		async execute(_id, args, signal, _onUpdate, ctx) {
+			if ("atLine" in args) throw new Error("Put atLine inside the corresponding edits[] item. This call made no changes.");
+			let { path, edits } = args;
 			const absolute = resolveFilePath(path, ctx.cwd);
 			validateWritePath(absolute);
 			for (const { oldText, newText } of edits) {

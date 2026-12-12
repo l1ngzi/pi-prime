@@ -85,11 +85,35 @@ pi install npm:pi-prime
 | 层级 | 真实任务里的直接收益 |
 |---|---|
 | **原生持久终端** | 轻量 Rust ConPTY / PTY 会话跨 `/reload` 存活；常见只读搜索/列举/体积统计与简单外部 CLI 无感走 Rust 快路径（Windows 含只读 `$MFT` + USN 服务），轮询状态刷屏与通过的测试明细自动折叠并完整保留失败栈与落盘日志。 |
-| **无损严格文件 I/O** | 严格 UTF-8 校验与 UTF-16/NUL 二进制拦截，精确编辑完整保留混合换行符与 UTF-8 BOM 并在失配时提示重复或最接近行号区间，统一 `read` 窗口页脚，校验 Windows 保留名，兼容图片 `autoResize`。 |
+| **无损严格文件 I/O** | 精确编辑保留混合换行符与 UTF-8 BOM。遇到重复文本，可用 `edits[].atLine` 指定起始行号（从 1 开始），逐行核对完整内容。支持重复与近似匹配提示、`read` 窗口页脚、UTF-8 校验、UTF-16/NUL 拦截、Windows 保留名检查和图片 `autoResize`。 |
 | **自适应 Code Mode 与 Tool Search** | 无缝接管内置扩展：GPT 系自动走 `codemode: only`，其他模型保留直调工具，默认 12 秒前台等待超预算自动转后台并交回可续取 `job_id` 句柄，附带 QuickJS 源码行号诊断与嵌套调用恢复日志。 |
 | **精简压缩与约束记忆** | 精简交接摘要保留目标、决定与下一步；用户约束按分支持久化，压缩后可通过 `session_recall({constraints:true})`、`{entryId}` 或 BM25 `{query}` 召回。 |
 | **Provider 与 Prompt Cache 可靠性** | 注入 cgroup 感知的 CPU/内存提示；修复 OpenRouter Claude inline tools 与临时 `402` 重试；与 Pi 内置 `google-ai-ultra` 登录完全兼容；API Key 版 Gemini Interactions 跨 `tool_search`、对话中 `system_input`、`/resume` 与断流重连全程保前缀缓存。 |
 | **TUI 体验与实时视觉脱敏** | 升级 `/model`（`Ctrl+L`）支持全局搜索、Pi `rank`/`label` 排序展示、收藏、拖拽排序与按模型持久化 thinking level，底栏实时 `≈ tok/s`；渲染层自动遮蔽密钥/JWT/私钥/凭据，绝不改动模型输入与落盘日志。 |
+
+<details>
+<summary>在 codemode 中直接修改指定行，无需让模型抄写原文</summary>
+
+开启 `forEdit: true` 后，`read` 返回 `{ atLine, oldText }`，不含分页提示。下面的代码只替换第 80 到 199 行里的 `legacyApi`，其他位置的同名文本保持不变。
+
+```js
+const path = "src/example.ts"
+const block = await tools.read({ path, offset: 80, limit: 120, forEdit: true })
+await tools.edit({ path, edits: [{ ...block, newText: block.oldText.replaceAll("legacyApi", "modernApi") }] })
+```
+
+`limit` 表示最多读取的行数，遇到文件末尾就停止。选区超过读取上限或无法按 UTF-8 无损解码时，调用会报错。读写使用同一路径。若选区以空行结尾，替换时注意保留 `oldText` 末尾的换行符。`edit` 写入前会再次核对指定位置的原文。
+
+如果省略 `atLine` 且 `oldText` 命中多处，整批编辑都会取消。错误消息最多给出五个可复用的候选块，每行一个 JSON 对象。例如，两个配置段的超时值相同时，可能会看到下面两个候选。
+
+```jsonl
+{"atLine":1,"oldText":"[download]\ntimeout = 30"}
+{"atLine":3,"oldText":"[login]\ntimeout = 30"}
+```
+
+要改登录超时，选第二块，在 `newText` 里保留 `[login]`。如果重试前两个配置段互换了位置，标题校验会阻止这次写入。`edit` 在前后各两行内寻找能区分目标的最短上下文。没有列出目标或仍有歧义时，先用 `read` 查看附近原文。
+
+</details>
 
 <details>
 <summary>查看六项升级总览分享海报（4:5 英文版画海报）</summary>
@@ -105,7 +129,7 @@ pi install npm:pi-prime
 ## 安装与配置
 
 - **环境要求**：`@earendil-works/pi-coding-agent` `>=1.9.1`（`^1.9.1`） · Node.js `>=22.19.0` · Windows 需 PowerShell 7（`pwsh`），Linux/macOS 需 `bash` *（Rust/Cargo 可选，6 平台预编译产物自带 `SHA256SUMS.txt` 校验）*。
-- **不改配置临时试用**：`pi -e npm:pi-prime` · **固定版本标签**：`pi install git:github.com/l1ngzi/pi-prime@v0.1.24`。
+- **不改配置临时试用**：`pi -e npm:pi-prime` · **固定版本标签**：`pi install git:github.com/l1ngzi/pi-prime@v0.1.25`。
 - **消除内置扩展替换提示**：在 `pi config` 的 **Built-in** 中关闭 `codemode` 和 `tool-search`（或在 `~/.pi/agent/settings.json` 的 `extensions` 中加入 `"-builtin:codemode", "-builtin:tool-search"`）。
 
 <details>

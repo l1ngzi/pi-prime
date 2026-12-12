@@ -190,7 +190,7 @@ export async function grepRows(
       const separator = row.is_match ? ":" : "-";
       if (
         (o.before_context || o.after_context) &&
-        lastPath &&
+        rows.length > 0 &&
         (lastPath !== name || row.line_number !== lastNumber + 1)
       )
         rows.push(scalar("--"));

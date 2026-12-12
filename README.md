@@ -85,11 +85,35 @@ Measured on public GitHub Actions runners (`windows-latest`, `ubuntu-latest`, `m
 | Layer | What changes in real tasks |
 |---|---|
 | **Persistent Terminal** | Native Rust ConPTY / PTY sessions survive `/reload`; common read-only search/list/disk commands and simple external CLIs transparently accelerate through Rust (plus Windows `$MFT` + USN), and polling redraws / passing test suites fold automatically while preserving failures and full logs. |
-| **Lossless File I/O** | Strict UTF-8 validation, UTF-16/NUL binary guards, exact-match edits preserving mixed EOLs and UTF-8 BOMs with duplicate and closest-match line-range hints on misses, consistent `read` window footers, Windows reserved-name checks, and image `autoResize`. |
+| **Lossless File I/O** | Exact edits preserve mixed line endings and UTF-8 BOMs. Use `edits[].atLine` to match complete lines at a specific 1-based position, even when the text repeats. Includes duplicate and closest-match hints, `read` window footers, UTF-8 validation, UTF-16/NUL and Windows reserved-name checks, and image `autoResize`. |
 | **Adaptive Code Mode & Tool Search** | Drop-in replacement for built-in `codemode` & `tool-search`: routes GPT models to `codemode: only`, keeps native tools for other models, bounds foreground waits (12 s default) with resumable background `job_id` handles, and adds QuickJS line-mapped errors and nested-call recovery logs. |
 | **Lean Compaction & Constraint Memory** | Compact handoffs preserve goal, decisions, and next step; user instructions persist per branch and recall via `session_recall({constraints:true})`, `{entryId}`, or BM25 `{query}`. |
 | **Providers & Prompt Caching** | cgroup-aware CPU/memory hints, OpenRouter Claude inline-tool & transient `402` retry fixes, full coexistence with Pi's built-in `google-ai-ultra` sign-in, and API-key Gemini Interactions caching (`tools`/`system_instruction` frozen across `tool_search`, `system_input`, `/resume`, and dropped streams). |
 | **TUI & Live Secret Redaction** | Upgraded `/model` (`Ctrl+L`) with global search, Pi `rank`/`label` support, favorites, reordering, and per-model thinking persistence, live `≈ tok/s` footer, and display-only secret redaction (keys, JWTs, PEMs, credentials) without mutating model inputs or logs. |
+
+<details>
+<summary>Edit a range in codemode without copying the source into the prompt</summary>
+
+With `forEdit: true`, `read` returns `{ atLine, oldText }` without paging notices. This example changes only lines 80–199, even if the same text appears elsewhere.
+
+```js
+const path = "src/example.ts"
+const block = await tools.read({ path, offset: 80, limit: 120, forEdit: true })
+await tools.edit({ path, edits: [{ ...block, newText: block.oldText.replaceAll("legacyApi", "modernApi") }] })
+```
+
+`limit` is a maximum. The range can end at EOF. If the selection exceeds the read limits or cannot be decoded losslessly as UTF-8, the call fails. Use the same path for both calls. If the range ends in a blank line, keep its final newline in the replacement. `edit` checks the original text at that position before writing.
+
+If `oldText` matches multiple locations and you omit `atLine`, the whole batch fails. The error can include up to five reusable blocks, one JSON object per line. Here the section headings distinguish two identical timeout settings.
+
+```jsonl
+{"atLine":1,"oldText":"[download]\ntimeout = 30"}
+{"atLine":3,"oldText":"[login]\ntimeout = 30"}
+```
+
+Choose the intended block and keep its heading in `newText`. If the sections swap before you retry, the heading check catches it. Each block uses the fewest extra lines needed within two lines on each side. If the target is missing or unclear, read the surrounding lines first.
+
+</details>
 
 <details>
 <summary>View 6-upgrade visual overview poster (shareable 4:5 print)</summary>
@@ -105,7 +129,7 @@ Measured on public GitHub Actions runners (`windows-latest`, `ubuntu-latest`, `m
 ## Install & Configuration
 
 - **Requirements**: `@earendil-works/pi-coding-agent` `>=1.9.1` (`^1.9.1`) · Node.js `>=22.19.0` · PowerShell 7 (`pwsh`) on Windows or `bash` on Linux/macOS *(Rust/Cargo optional — prebuilt binaries ship for all 6 platforms with `SHA256SUMS.txt` verification)*.
-- **Try once without editing settings**: `pi -e npm:pi-prime` · **Pin a release tag**: `pi install git:github.com/l1ngzi/pi-prime@v0.1.24`.
+- **Try once without editing settings**: `pi -e npm:pi-prime` · **Pin a release tag**: `pi install git:github.com/l1ngzi/pi-prime@v0.1.25`.
 - **Silence replaced built-in notice**: Disable `codemode` and `tool-search` under **Built-in** in `pi config` (or add `"-builtin:codemode", "-builtin:tool-search"` to `extensions` in `~/.pi/agent/settings.json`).
 
 <details>

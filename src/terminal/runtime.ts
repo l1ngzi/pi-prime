@@ -219,6 +219,7 @@ async function readBoundedLog(logPath: string, maxBytes: number): Promise<string
 
 export class TerminalRuntime {
   private fs?: FsRuntime;
+  private readonly shell: string;
   private readonly fastShutdown = new AbortController();
   private readonly fastRequests = new Set<Promise<TerminalOutput | null>>();
   private readonly child: ChildProcessWithoutNullStreams;
@@ -261,10 +262,10 @@ export class TerminalRuntime {
 
   constructor() {
     const binary = resolveBinaryPath();
-    const shell = shellPath();
+    this.shell = shellPath();
     this.outputDirectory = artifactDirectory("terminal");
     // WSL ps sees one row on pipe stdio. Supply height only, keeping command widths unbounded.
-    this.child = spawn(binary, [shell, this.outputDirectory], {
+    this.child = spawn(binary, [this.shell, this.outputDirectory], {
       stdio: "pipe", windowsHide: true,
       env: { ...process.env, LINES: "30",
         PYTHONUNBUFFERED: process.env.PYTHONUNBUFFERED ?? "1",
@@ -357,7 +358,7 @@ export class TerminalRuntime {
 
   private getFs(): FsRuntime {
     if (this.stopped || this.failure) throw this.failure ?? new Error("terminal session has ended");
-    if (!this.fs || this.fs.failed) this.fs = new FsRuntime();
+    if (!this.fs || this.fs.failed) this.fs = new FsRuntime(undefined, this.shell);
     return this.fs;
   }
 

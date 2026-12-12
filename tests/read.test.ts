@@ -26,9 +26,60 @@ test("the registered read tool guides focused, broad, and independent reads", ()
 	assert.match(scope, /Batch independent reads across files in the same turn/);
 });
 
-async function execute(args: ReadToolInput, ctx: ExtensionToolContext, signal?: AbortSignal) {
+async function execute(args: ReadToolInput & { forEdit?: boolean }, ctx: ExtensionToolContext, signal?: AbortSignal) {
 	return tool.execute("read-test", args, signal, undefined, ctx);
 }
+
+test("forEdit returns only the selected source bytes, including blank lines and literal footer text", async t => {
+	const cwd = await mkdtemp(join(tmpdir(), "pi-prime-read-"));
+	t.after(() => rm(cwd, { recursive: true, force: true }));
+	const ctx = { cwd } as ExtensionToolContext;
+	const path = join(cwd, "source.txt");
+	const raw = "\tfirst 😀\r\n\n[1 more lines in file. Use offset=5 to continue.]";
+	await writeFile(path, "head\n" + raw + "\r\n" + "界".repeat(100_000));
+	const args = { path, offset: 2, limit: 3 };
+	const result = await execute({ ...args, forEdit: true }, ctx);
+	const expected = { atLine: 2, oldText: raw };
+	assert.deepEqual(result.structuredContent, expected);
+	assert.deepEqual(JSON.parse((result.content[0] as { text: string }).text), expected);
+	assert.ok(Check(tool.outputSchema!, expected));
+	assert.ok(Check(tool.outputSchema!, "ordinary text"));
+	assert.ok(Check(tool.outputSchema!, { type: "image", data: "", mimeType: "image/png", note: "" }));
+	assert.equal(Check(tool.parameters, { ...args, forEdit: "true" }), false);
+	assert.deepEqual(await execute({ ...args, forEdit: false }, ctx), await execute(args, ctx));
+
+	await writeFile(path, "\uFEFFone\r\ntwo\nthree\r\n");
+	assert.deepEqual((await execute({ path, forEdit: true }, ctx)).structuredContent, { atLine: 1, oldText: "\uFEFFone\r\ntwo\nthree" });
+	assert.deepEqual((await execute({ path, forEdit: true, offset: 3, limit: 8 }, ctx)).structuredContent, { atLine: 3, oldText: "three" });
+	await writeFile(path, "first\n\r\nlast");
+	assert.deepEqual((await execute({ path, offset: 2, limit: 1, forEdit: true }, ctx)).structuredContent, { atLine: 2, oldText: "\r\n" });
+	assert.deepEqual((await execute({ path, limit: 2, forEdit: true }, ctx)).structuredContent, { atLine: 1, oldText: "first\n\r\n" });
+});
+
+test("forEdit rejects truncated, empty, non-text or lossy selections instead of returning edit arguments", async t => {
+	const cwd = await mkdtemp(join(tmpdir(), "pi-prime-read-"));
+	t.after(() => rm(cwd, { recursive: true, force: true }));
+	const ctx = { cwd } as ExtensionToolContext;
+	const path = join(cwd, "data");
+	for (const [input, reason] of [
+		["", /empty/i],
+		["\uFEFF", /empty/i],
+		["line\n".repeat(2001), /truncat|limit/i],
+		["x".repeat(50 * 1024 + 1), /truncat|limit/i],
+		["first\n" + "x".repeat(50 * 1024), /truncat|limit/i],
+		[Buffer.from([0x61, 0xff]), /UTF-8/],
+		[Buffer.from("\uFEFFabc", "utf16le"), /UTF-16/],
+		["abc\0def", /NUL/],
+		[Buffer.from("474946383961", "hex"), /image/i],
+	] as const) {
+		await writeFile(path, input);
+		await assert.rejects(execute({ path, forEdit: true }, ctx), reason);
+	}
+	const exact = "x".repeat(50 * 1024);
+	await writeFile(path, exact + "\nnext");
+	assert.deepEqual((await execute({ path, limit: 1, forEdit: true }, ctx)).structuredContent, { atLine: 1, oldText: exact });
+	await assert.rejects(execute({ path, offset: 3, forEdit: true }, ctx), /beyond end/);
+});
 
 test("Pi 1.5.0 buffered reads validate only visible text and preserve binary images", async t => {
 	const cwd = await mkdtemp(join(tmpdir(), "pi-prime-buffered-read-"));
@@ -183,11 +234,13 @@ test("read distinguishes empty files, validates paging and counts a final newlin
 	t.after(() => rm(directory, { recursive: true, force: true }));
 	const ctx = { cwd: directory } as ExtensionToolContext;
 	await writeFile(join(directory, "text.txt"), "first\r\nsecond\r\nthird\n");
-	assert.equal((await execute({ path: "text.txt", offset: 2, limit: 1 }, ctx)).structuredContent, "second\r\n\n[1 more lines in file. Use offset=3 to continue.]");
+	assert.equal((await execute({ path: "text.txt", offset: 2, limit: 1 }, ctx)).structuredContent, "second\n\n[1 more lines in file. Use offset=3 to continue.]");
 	assert.equal((await execute({ path: "text.txt", offset: 3, limit: 1 }, ctx)).structuredContent, "third");
 	await assert.rejects(execute({ path: "text.txt", offset: 4 }, ctx), /3 lines total/);
 	await writeFile(join(directory, "many.txt"), "line\n".repeat(3000));
 	assert.match((await execute({ path: "many.txt" }, ctx)).structuredContent as string, /\[Showing lines 1-2000 of 3000\./);
+	await writeFile(join(directory, "many.txt"), "line\r\n".repeat(3000));
+	assert.match((await execute({ path: "many.txt" }, ctx)).structuredContent as string, /line\r\nline\n\n\[Showing lines 1-2000 of 3000\./);
 	for (const args of [{ offset: -5 }, { offset: 0 }, { offset: 1.5 }, { limit: 0 }, { limit: -1 }, { limit: 2.5 }]) {
 		assert.equal(Check(tool.parameters, { path: "text.txt", ...args }), false);
 		await assert.rejects(execute({ path: "text.txt", ...args }, ctx), /integer >= 1/);
@@ -308,8 +361,8 @@ test("read displays line ranges and EOF on windowed model output while keeping s
 	assert.equal(full.structuredContent, "\uFEFFline1\r\nline2\r\nline3");
 
 	const sliceMid = await execute({ path: "win.txt", offset: 1, limit: 2 }, ctx);
-	assert.equal(sliceMid.structuredContent, "\uFEFFline1\r\nline2\r\n\n[1 more lines in file. Use offset=3 to continue.]");
-	assert.equal((sliceMid.content[0] as { text: string }).text, "\uFEFFline1\r\nline2\r\n\n[Showing lines 1-2 of 3 (1 more). Use offset=3 to continue.]");
+	assert.equal(sliceMid.structuredContent, "\uFEFFline1\r\nline2\n\n[1 more lines in file. Use offset=3 to continue.]");
+	assert.equal((sliceMid.content[0] as { text: string }).text, "\uFEFFline1\r\nline2\n\n[Showing lines 1-2 of 3 (1 more). Use offset=3 to continue.]");
 
 	const sliceEof = await execute({ path: "win.txt", offset: 3, limit: 5 }, ctx);
 	assert.equal(sliceEof.structuredContent, "line3");

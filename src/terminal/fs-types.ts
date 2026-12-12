@@ -130,6 +130,7 @@ export interface ShellGrepOptions {
   literal?: boolean;
   word_regexp?: boolean;
   line_regexp?: boolean;
+  lf_only?: boolean;
   invert_match?: boolean;
   before_context?: number;
   after_context?: number;

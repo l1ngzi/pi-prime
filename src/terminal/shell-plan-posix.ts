@@ -179,6 +179,7 @@ export function parseGrep(
     require_utf8: true,
     binary_fallback: !rg,
     decode_bom: rg,
+    lf_only: rg,
   };
   let recurse = rg;
   let pattern: string | undefined;

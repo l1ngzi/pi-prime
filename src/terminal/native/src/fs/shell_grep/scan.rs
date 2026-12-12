@@ -781,13 +781,7 @@ pub fn shell_grep(
     // overlapped directory I/O + file I/O + SIMD, and opportunistic warm sub-repo reuse.
     let dir_excludes = Excludes::new(&o.exclude_dirs)?;
     let initial_rules = if o.respect_gitignore && (!o.require_git || root_in_git) {
-        let Some(rules) = Rules::before(&workspace, &root) else {
-            return Ok(ShellGrepResult {
-                backend: platform::DIRECTORY_BACKEND.into(),
-                ..Default::default()
-            });
-        };
-        Some(rules)
+        Some(Rules::for_search(&workspace, &root)?)
     } else {
         None
     };

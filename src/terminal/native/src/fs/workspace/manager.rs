@@ -122,11 +122,13 @@ impl WorkspaceManager {
                 .any(|p| p.starts_with(search) || search.starts_with(p)),
             "Workspace requires shell traversal"
         );
-        let entries = ws
-            .tree
-            .lock()
-            .unwrap()
-            .select(search, plan, skip_hidden, &filter, cancel)?;
+        let tree = ws.tree.lock().unwrap();
+        // A subtree omitted by the workspace walk has no postings. Recheck
+        // its own traversal rules instead of claiming a definitive empty result.
+        if search != ws.root && !tree.paths.contains_key(&order_key(search)) {
+            return Ok(None);
+        }
+        let entries = tree.select(search, plan, skip_hidden, &filter, cancel)?;
         Ok(Some((entries, state.backend)))
     }
 

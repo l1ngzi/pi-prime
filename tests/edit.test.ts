@@ -4,10 +4,12 @@ import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
+import { Check } from "typebox/value";
 import { createWriteToolDefinition, type ExtensionAPI, type ExtensionToolContext, type ToolDefinition } from "@earendil-works/pi-coding-agent";
 import { mutateFile } from "../src/file-contract.ts";
 import edit, { type Edit } from "../src/edit.ts";
 import read from "../src/read.ts";
+import write from "../src/write.ts";
 
 let tool!: ToolDefinition;
 await edit({ registerTool: definition => { tool = definition as ToolDefinition; } } as ExtensionAPI);
@@ -41,6 +43,252 @@ test("an unchanged replacement spanning mixed line endings keeps its original by
 	const result = await f.run([{ oldText: "one\ntwo\nthree", newText: "one\ntwo\nthree" }]);
 	assert.equal((result.details as { changed: boolean }).changed, false);
 	assert.equal(await f.read(), "one\r\ntwo\nthree");
+});
+
+test("atLine edits the requested duplicate and never follows stale text to another line", async t => {
+	const config = (login: number) => `[download]\ntimeout = 30\n[login]\ntimeout = ${login}\n`;
+	const f = await fixture(t, config(30));
+	const edit = { oldText: "timeout = 30", newText: "timeout = 60" };
+	await assert.rejects(f.run([edit]), /matches at lines 2, 4/);
+	const target = { ...edit, atLine: 4 };
+	await f.run([target]);
+	assert.equal(await f.read(), config(60));
+
+	// Another writer changed the requested line. Even a shared prefix is stale.
+	for (const current of [45, 300]) {
+		await writeFile(f.path, config(current));
+		await assert.rejects(f.run([target]), (error: Error) => {
+			assert.match(error.message, /edits\[0\].*line 4.*This call made no changes/s);
+			assert.ok(error.message.includes("timeout = " + current));
+			return true;
+		});
+		assert.equal(await f.read(), config(current));
+	}
+});
+
+async function duplicateBlocks(f: Awaited<ReturnType<typeof fixture>>, oldText: string) {
+	const before = await f.read();
+	let message = "";
+	await assert.rejects(f.run([{ oldText, newText: "replacement" }]), (error: Error) => {
+		message = error.message;
+		assert.match(message, /not unique.*This call made no changes/s);
+		return true;
+	});
+	assert.equal(await f.read(), before);
+	return message.split("\n").filter(line => line.startsWith('{"atLine":')).map(line =>
+		JSON.parse(line) as { atLine: number; oldText: string });
+}
+
+test("duplicate edit suggests the shortest distinguishing blocks and rejects a reordered section on retry", async t => {
+	const before = "[download]\ntimeout = 30\n[login]\ntimeout = 30\n";
+	const f = await fixture(t, before);
+	const blocks = await duplicateBlocks(f, "timeout = 30");
+	assert.deepEqual(blocks, [
+		{ atLine: 1, oldText: "[download]\ntimeout = 30" },
+		{ atLine: 3, oldText: "[login]\ntimeout = 30" },
+	]);
+	const login = blocks[1];
+	const retry = { ...login, newText: login.oldText.replace("30", "60") };
+	const swapped = "[login]\ntimeout = 30\n[download]\ntimeout = 30\n";
+	await writeFile(f.path, swapped);
+	await assert.rejects(f.run([retry]), /line 3.*download.*This call made no changes/s);
+	assert.equal(await f.read(), swapped);
+	await writeFile(f.path, before.replace("30", "45"));
+	await f.run([retry]);
+	assert.equal(await f.read(), "[download]\ntimeout = 45\n[login]\ntimeout = 60\n");
+});
+
+test("duplicate edit uses whole lines for substrings and checks matches beyond the first five", async t => {
+	const f = await fixture(t, "a\nx = 1\nb\nx = 2\nc\nx = 3\nd\nx = 4\ne\nx = 5\nf\nx = 1");
+	assert.deepEqual(await duplicateBlocks(f, "x = "), [
+		{ atLine: 1, oldText: "a\nx = 1" },
+		{ atLine: 4, oldText: "x = 2" },
+		{ atLine: 6, oldText: "x = 3" },
+		{ atLine: 8, oldText: "x = 4" },
+		{ atLine: 10, oldText: "x = 5" },
+	]);
+});
+
+test("duplicate edit can distinguish a block by its suffix, both sides or a label two lines up", async t => {
+	const f = await fixture(t, "A\nvalue\nsame\nB\nvalue\nsame\nA\nvalue\nother\n");
+	assert.deepEqual(await duplicateBlocks(f, "value"), [
+		{ atLine: 1, oldText: "A\nvalue\nsame" },
+		{ atLine: 4, oldText: "B\nvalue" },
+		{ atLine: 8, oldText: "value\nother" },
+	]);
+	const shared = "\n// shared\nvalue\nsame\nend\n";
+	await writeFile(f.path, "first" + shared + "second" + shared);
+	assert.deepEqual(await duplicateBlocks(f, "value"), [
+		{ atLine: 1, oldText: "first\n// shared\nvalue" },
+		{ atLine: 6, oldText: "second\n// shared\nvalue" },
+	]);
+});
+
+test("multiline retry blocks round-trip the BOM, mixed line endings and a matched blank line", async t => {
+	const first = "\uFEFF[first]\r\n\tmode = \"slow\"\n\r\n";
+	const second = "[second]\n\tmode = \"slow\"\r\n\n";
+	const f = await fixture(t, first + second);
+	const blocks = await duplicateBlocks(f, 'mode = "slow"\n\n');
+	assert.deepEqual(blocks, [{ atLine: 1, oldText: first }, { atLine: 4, oldText: second }]);
+	await f.run(blocks.map(block => ({ ...block, newText: block.oldText.replace("slow", "fast") })));
+	assert.equal(await f.read(), (first + second).replaceAll("slow", "fast"));
+});
+
+test("duplicate edit shows a repeated line once and counts overlapping occurrences", async t => {
+	const f = await fixture(t, "prefix aaaaaaaaa suffix");
+	await assert.rejects(f.run([{ oldText: "aaa", newText: "b" }]), /lines 1, 1, 1, 1, 1, \.\.\.; 7 total/);
+	assert.deepEqual(await duplicateBlocks(f, "aaa"), [{ atLine: 1, oldText: "prefix aaaaaaaaa suffix" }]);
+});
+
+test("duplicate edit omits ambiguous, truncated and unbounded candidates", async t => {
+	const f = await fixture(t, "");
+	for (const original of [
+		"before\nlabel\nneedle\ntail\nafter\n".repeat(2),
+		"needle\nneedle\n",
+		"needle\rneedle\r",
+		"needle " + "字".repeat(150) + "\nneedle " + '"'.repeat(200),
+		"needle A\nneedle B\n" + "\n".repeat(25_000) + "needle A",
+		"needle A\nneedle B\n" + "needle\n".repeat(1_000),
+	]) {
+		await writeFile(f.path, original);
+		assert.deepEqual(await duplicateBlocks(f, "needle"), []);
+	}
+});
+
+test("atLine uses original read coordinates across a mixed batch and preserves BOM and line endings", async t => {
+	const f = await fixture(t, "\uFEFFstart\r\nsame\nblock\nsame\r\nblock\r\nend");
+	await f.run([
+		{ atLine: 1, oldText: "\uFEFFstart", newText: "start\nextra" },
+		{ atLine: 4, oldText: "same\nblock", newText: "new\nblock" },
+		{ oldText: "end", newText: "END" },
+		{ atLine: 2, oldText: "same", newText: "first" },
+	]);
+	assert.equal(await f.read(), "\uFEFFstart\r\nextra\r\nfirst\nblock\nnew\r\nblock\r\nEND");
+});
+
+test("a bad atLine rejects the entire batch, including valid earlier edits", async t => {
+	const original = "\uFEFFfirst\r\nsecond\nthird\n";
+	const f = await fixture(t, original);
+	const first = { oldText: "first", newText: "changed" };
+	for (const [edit, reason] of [
+		[{ atLine: 2, oldText: "third" }, /line 2.*second/],
+		[{ atLine: 2, oldText: "second\nold" }, /line 3.*third/],
+		[{ atLine: 3, oldText: "third\nmissing" }, /ends before line 4/],
+		[{ atLine: 4, oldText: "third" }, /line 4.*3 lines/i],
+		[{ atLine: 2, oldText: "\uFEFFsecond" }, /BOM/],
+		[{ atLine: 1, oldText: "first\nsecond" }, /overlap/],
+	] as const) {
+		await assert.rejects(f.run([first, { ...edit, newText: "wrong" }]), reason);
+		assert.equal(await f.read(), original);
+	}
+});
+
+test("atLine follows read's LF boundaries and bounds the reported line on a miss", async t => {
+	const original = "one\rtwo\r\n\tthree\r\n" + "x".repeat(50_000) + "\nlast";
+	const f = await fixture(t, original);
+	await assert.rejects(f.run([{ atLine: 3, oldText: "x", newText: "y" }]), (err: Error) => {
+		assert.match(err.message, /line 3.*…/);
+		assert.ok(err.message.length < 600);
+		return true;
+	});
+	await assert.rejects(f.run([{ atLine: 2, oldText: "three", newText: "changed" }]), /line 2.*\\tthree/);
+	await f.run([{ atLine: 2, oldText: "\tthree\n", newText: "\tupdated\n" }]);
+	assert.equal(await f.read(), original.replace("three", "updated"));
+});
+
+test("atLine is optional and validated by both the schema and direct execution", async t => {
+	const f = await fixture(t, "line");
+	const edit = { oldText: "line", newText: "wrong" };
+	const valid = (e: Edit) => Check(tool.parameters, { path: f.path, edits: [e] });
+	assert.ok(valid(edit) && valid({ ...edit, atLine: 1 }));
+	for (const atLine of [0, -1, 1.5, Number.MAX_SAFE_INTEGER + 1, null, "1"]) {
+		const invalid = { ...edit, atLine } as Edit;
+		assert.equal(valid(invalid), false);
+		await assert.rejects(f.run([invalid]), /atLine/);
+	}
+	await assert.rejects(tool.execute("edit", { path: f.path, atLine: 2, edits: [edit] }, undefined, undefined, f.ctx), /atLine/);
+	assert.equal(await f.read(), "line");
+});
+
+test("read, edit and write distinguish literal Unicode spaces from ASCII filenames", async t => {
+	const { ctx } = await fixture(t, "");
+	const tools = new Map<string, ToolDefinition>();
+	const api = { getSettings: () => ({}), registerTool(definition: ToolDefinition) { tools.set(definition.name, definition); } } as ExtensionAPI;
+	read(api);
+	write(api);
+	const run = (name: string, path: string, args = {}) =>
+		tools.get(name)!.execute(name, { path, ...args }, undefined, undefined, ctx);
+	const ascii = join(ctx.cwd, "报告 备份.txt");
+	await writeFile(ascii, "ASCII");
+	for (const space of ["\u3000", "\u00a0", "\u202f"]) {
+		const path = "报告" + space + "备份.txt";
+		const literal = join(ctx.cwd, path);
+		await writeFile(literal, "literal");
+		assert.equal((await run("read", "@" + path)).structuredContent, "literal");
+		await tool.execute("edit", { path, edits: [{ oldText: "literal", newText: "edited" }] }, undefined, undefined, ctx);
+		assert.equal(await readFile(literal, "utf8"), "edited");
+		await run("write", path, { content: "replaced" });
+		assert.equal(await readFile(literal, "utf8"), "replaced");
+		assert.equal(await readFile(ascii, "utf8"), "ASCII");
+	}
+
+	// A pasted alias can still be read, but must never redirect an edit or a new file.
+	const missing = "报告\u2009备份.txt";
+	assert.equal((await run("read", missing)).structuredContent, "ASCII");
+	await assert.rejects(run("read", missing, { forEdit: true }), /ENOENT/);
+	await assert.rejects(tool.execute("edit", { path: missing, edits: [{ oldText: "ASCII", newText: "oops" }] }, undefined, undefined, ctx), /ENOENT/);
+	await run("write", missing, { content: "new" });
+	assert.equal(await readFile(join(ctx.cwd, missing), "utf8"), "new");
+	assert.equal(await readFile(ascii, "utf8"), "ASCII");
+});
+
+async function readBlock(f: Awaited<ReturnType<typeof fixture>>, offset: number, limit: number) {
+	let reader!: ToolDefinition;
+	read({ getSettings: () => ({}), registerTool: definition => { reader = definition as ToolDefinition; } } as ExtensionAPI);
+	const result = await reader.execute("read", { path: f.path, offset, limit, forEdit: true }, undefined, undefined, f.ctx);
+	return result.structuredContent as Pick<Edit, "atLine" | "oldText">;
+}
+
+test("forEdit passes a clean window to edit at both EOF and the middle of the file", async t => {
+	for (const eol of ["\n", "\r\n"]) {
+		for (const tail of ["", "next\n"]) {
+			const f = await fixture(t, "version=1" + eol + tail);
+			const block = await readBlock(f, 1, 1);
+			assert.deepEqual(block, { atLine: 1, oldText: "version=1" });
+			await f.run([{ ...block, newText: "version=2" }]);
+			assert.equal(await f.read(), "version=2" + eol + tail);
+		}
+	}
+});
+
+test("forEdit protects a repeated block against a change between read and edit", async t => {
+	const config = (login: number) => `[download]\r\ntimeout = 30\r\n[login]\r\ntimeout = ${login}\r\nretries = 3\r\n`;
+	const f = await fixture(t, config(30));
+	const block = await readBlock(f, 4, 1);
+	assert.deepEqual(block, { atLine: 4, oldText: "timeout = 30" });
+	const replacement = { ...block, newText: block.oldText.replace("30", "60") };
+	await f.run([replacement]);
+	assert.equal(await f.read(), config(60));
+	await writeFile(f.path, config(45));
+	await assert.rejects(f.run([replacement]), /line 4.*timeout = 45/);
+	assert.equal(await f.read(), config(45));
+});
+
+test("forEdit round-trips literal interior U+FEFF, blank lines and a footer-like source line", async t => {
+	const before = "\uFEFFone\r\n\uFEFFlegacyApi()\r\n\n[More lines in file. Use offset=5 to continue.]\n\r\nlast";
+	const f = await fixture(t, before);
+	const block = await readBlock(f, 2, 4);
+	await f.run([{ ...block, newText: block.oldText.replace("legacyApi", "modernApi") }]);
+	assert.equal(await f.read(), before.replace("legacyApi", "modernApi"));
+});
+
+test("forEdit replaceAll preserves each line ending in a mixed 120-line range", async t => {
+	const lines = Array.from({ length: 240 }, (_, i) => `legacyApi(${i})${i % 2 ? "\r\n" : "\n"}`);
+	const f = await fixture(t, lines.join(""));
+	const block = await readBlock(f, 80, 120);
+	await f.run([{ ...block, newText: block.oldText.replaceAll("legacyApi", "modernApi") }]);
+	const expected = lines.map((s, i) => i >= 79 && i < 199 ? s.replace("legacyApi", "modernApi") : s);
+	assert.equal(await f.read(), expected.join(""));
 });
 
 test("edits copied from read can include the BOM on a first line or a whole file", async t => {

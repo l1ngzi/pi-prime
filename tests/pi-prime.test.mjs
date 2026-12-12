@@ -42,9 +42,21 @@ test('fresh Pi sessions use the model-specific tool surface and honor explicit s
     const requests = [];
     const codemodeSections = [];
     const script = `
-      await tools.write({ path: "probe.txt", content: "before" });
-      await tools.edit({ path: "probe.txt", edits: [{ oldText: "before", newText: "after" }] });
-      text(await tools.read({ path: "probe.txt" }));`;
+      await tools.write({ path: "probe.txt", content: "before\\nbefore\\ntail" });
+      const block = await tools.read({ path: "probe.txt", offset: 2, limit: 1, forEdit: true });
+      await tools.edit({ path: "probe.txt", edits: [{ ...block, newText: block.oldText.replace("before", "after") }] });
+      text(await tools.read({ path: "probe.txt" }));
+
+      const path = "sections.ini";
+      await tools.write({ path, content: "[download]\\ntimeout = 30\\n[login]\\ntimeout = 30\\n" });
+      try {
+        await tools.edit({ path, edits: [{ oldText: "timeout = 30", newText: "timeout = 60" }] });
+      } catch (error) {
+        const blocks = error.message.split("\\n").filter(line => line.startsWith('{"atLine":')).map(JSON.parse);
+        const login = blocks.find(block => block.oldText.startsWith("[login]\\n"));
+        if (!login) throw error;
+        await tools.edit({ path, edits: [{ ...login, newText: login.oldText.replace("30", "60") }] });
+      }`;
     session.agent.streamFunction = (_model, context) => {
       requests.push(getCurrentTools(context.messages));
       codemodeSections.push(context.messages
@@ -72,6 +84,13 @@ test('fresh Pi sessions use the model-specific tool surface and honor explicit s
       assert.equal(declared.has(name), !only, name);
       if (codemode) assert.equal(new RegExp(`### \`${name}\``).test(codemodeSurface), only, name);
     }
+    if (only) {
+      assert.match(codemodeSurface, /atLine/);
+      assert.match(codemodeSurface, /forEdit/);
+    } else {
+      assert.ok(requests[0].find(tool => tool.name === 'edit').parameters.properties.edits.items.properties.atLine);
+      assert.ok(requests[0].find(tool => tool.name === 'read').parameters.properties.forEdit);
+    }
     if (codemode && !only && declared.has('exec_command')) {
       assert.match(declared.get('exec_command'), /Codemode: `tools\.exec_command\(args\)` resolves to/);
     }
@@ -80,7 +99,8 @@ test('fresh Pi sessions use the model-specific tool surface and honor explicit s
       const result = session.messages.find(message => message.role === 'toolResult');
       assert.equal(result.isError, false);
       assert.match(JSON.stringify(result.content), /after/);
-      assert.equal(await readFile(join(cwd, 'probe.txt'), 'utf8'), 'after');
+      assert.equal(await readFile(join(cwd, 'probe.txt'), 'utf8'), 'before\nafter\ntail');
+      assert.equal(await readFile(join(cwd, 'sections.ini'), 'utf8'), '[download]\ntimeout = 30\n[login]\ntimeout = 60\n');
     }
   }
   for (const [model, tools] of [[gpt], [claude], [gpt, ['-codemode']], [gpt, ['-tool_search']], [gpt, ['read']]]) {

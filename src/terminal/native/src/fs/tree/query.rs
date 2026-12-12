@@ -1058,10 +1058,7 @@ pub fn tree_query(
         let workspace = super::super::workspace::workspace_root(&root);
         let rules =
             if opts.respect_gitignore && (!opts.require_git || workspace.join(".git").exists()) {
-                let Some(rules) = Rules::before(&workspace, &root) else {
-                    return query.finish_with_cancel(platform::DIRECTORY_BACKEND, cancel);
-                };
-                Some(rules)
+                Some(Rules::for_search(&workspace, &root)?)
             } else {
                 None
             };

@@ -1,5 +1,16 @@
 # Changelog
 
+## [0.1.25] - 2026-12-12
+
+- Ambiguous `edit` calls now suggest up to five complete `{ atLine, oldText }` blocks in the error message. Each adds at most two lines of context per side and checks all matches, including those outside the preview. The failed batch leaves the file untouched.
+- `read` accepts `forEdit: true` to return `{ atLine, oldText }` for use in `edit` on the same path. It reads the literal filename, keeps source whitespace and skips paging notices. Empty files, images, invalid text and truncated selections fail instead of producing a partial replacement.
+- Optional `edits[].atLine` matches one or more complete lines at a 1-based position in the original file. Include indentation. The final newline is optional. A mismatch reports the first differing line and cancels the whole batch. Replacements with the same number of line breaks preserve each original line ending. Without `atLine`, `oldText` still needs a unique exact match.
+- `read`, `edit`, and `write` distinguish Unicode spaces from ordinary spaces in filenames. Only ordinary reads try Pi's pasted-path aliases when the literal name is missing.
+- Limited and truncated `read` results now remove the entire final CRLF at a window boundary. Copying the last line into `edit` preserves the file's original line ending.
+- Accelerated `rg` searches now match `$`, `\r$`, and `-x` like default ripgrep on CRLF files and preserve context separators across explicit targets.
+- Explicit searches of directories excluded by ignore rules now run the original command, including after the workspace index warms up.
+- Accelerated PowerShell directory listings use the language resources available in the selected installation and keep the user's date and number formatting.
+
 ## [0.1.24] - 2026-12-12
 
 - **Full-repo Rust & TypeScript pruning and readability refactor (`src/`, `src/terminal/native/src/`, `tsconfig.json`)**:

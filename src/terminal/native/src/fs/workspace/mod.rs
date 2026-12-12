@@ -138,6 +138,13 @@ impl Rules {
             .is_some_and(|m| m.is_ignore())
     }
 
+    // An explicit search root can be valid even when an ancestor walk would
+    // prune it. Let the requested CLI apply its own override and descendant rules.
+    pub(in crate::fs) fn for_search(workspace: &Path, root: &Path) -> Result<Self> {
+        Self::before(workspace, root)
+            .ok_or_else(|| anyhow::anyhow!("Ignored search root requires the original binary"))
+    }
+
     // Load the same chain that walking here from the workspace root would use,
     // including pruning of ignored parents (a child negation cannot revive one).
     pub(super) fn before(root: &Path, path: &Path) -> Option<Self> {

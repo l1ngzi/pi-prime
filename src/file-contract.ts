@@ -7,7 +7,8 @@ import { withFileMutationQueue } from "@earendil-works/pi-coding-agent";
 
 /** Paths accepted by Pi file tools, including @paths and Windows shell drive paths. */
 export function resolveFilePath(input: string, cwd: string): string {
-	let path = input.replace(/^@/, "").replace(/[\u00a0\u2000-\u200a\u202f\u205f\u3000]/g, " ");
+	// Unicode spaces are valid filename characters. Only reads may try a pasted alias.
+	let path = input.replace(/^@/, "");
 	if (process.platform === "win32" && !path.includes("\\")) {
 		path = path.replace(/^\/(?:mnt\/|cygdrive\/)?([a-z])(?:\/|$)/i, "$1:/");
 	}
