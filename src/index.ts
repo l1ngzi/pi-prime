@@ -25,12 +25,16 @@ export default async function piPrime(pi: ExtensionAPI): Promise<void> {
 	tuiRedaction(pi);
 	compact(pi);
 	const catalog = providerCatalog();
-	await openRouter(pi, catalog).catch(error => {
-		console.warn("[pi-prime] OpenRouter transport enhancements could not initialize. Pi's provider remains available:", error);
-	});
-	await google(pi, catalog).catch(error => {
-		console.warn("[pi-prime] Google Interactions API provider could not initialize. Pi's provider remains available:", error);
-	});
+	try {
+		await openRouter(pi, catalog).catch(error => {
+			console.warn("[pi-prime] OpenRouter transport enhancements could not initialize. Pi's provider remains available:", error);
+		});
+		await google(pi, catalog).catch(error => {
+			console.warn("[pi-prime] Google Interactions API provider could not initialize. Pi's provider remains available:", error);
+		});
+	} finally {
+		await catalog.then(runtime => runtime.dispose?.()).catch(() => {});
+	}
 	tps(pi);
 	primeTools(pi);
 	spawnAgent(pi);

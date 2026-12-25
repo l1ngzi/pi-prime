@@ -12,7 +12,7 @@ import {
 	type OpenBlock, type OpenToolBlock,
 } from "./reconcile.ts";
 import {
-	geminiMajorVersion, stepText,
+	isGemini3OrLater, stepText,
 	type ChatModel, type HydrationSummary, type Snapshot, type StreamEvent, type TokenUsage,
 } from "./types.ts";
 
@@ -117,7 +117,7 @@ export class InteractionStream {
 		for (const state of this.blocks.values()) {
 			if (state.kind === "tool" && !state.closed && (!state.wireId || !state.block.name || !this.hasCompleteArgs(state))) return true;
 			if (state.kind === "text" && !state.closed && !state.block.text) return true;
-			if (state.kind === "thinking" && !state.block.thinkingSignature && (geminiMajorVersion(this.model) ?? 0) >= 3) return true;
+			if (state.kind === "thinking" && !state.block.thinkingSignature && isGemini3OrLater(this.model)) return true;
 		}
 		if (this.output.rawStopReason === "requires_action" && !this.output.content.some(block => block.type === "toolCall")) return true;
 		if (this.output.rawStopReason === "completed" && !hasVisibleAssistantOutput(this.output)) return true;

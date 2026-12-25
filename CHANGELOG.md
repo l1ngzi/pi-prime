@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.1.39] - 2026-12-26
+
+- **Pi 1.11–1.12 compatibility** — Require `@earendil-works/pi-coding-agent` `^1.11.0`, keep leading `@` and Unicode-space paths intact in `read` image results, advertise `chatApis` and handle versionless Gemini 3+/4+ models (`gemini-helium`, `gemini-flash-latest`) in Google Interactions, dispose temporary model catalogs, route unloaded deferred tools in `directCallError` to both `tool_search` and `codemode`, and default `POWERSHELL_TELEMETRY_OPTOUT=1` on Windows.
+- **Terminal output buffering & ANSI rendering** — Decode split CSI/OSC sequences across chunks and preserve OSC state across native mid-stream truncation (including multiline OSC 52 and CSI-aborted titles), strip ConPTY blank screen fills without burning output budget, apply inline ANSI edits and erasures in linear time, and use reusable head/tail buffers so dense CR progress updates never stall cancellation or the event loop.
+- **Terminal contention, input safety & Code Mode receipts** — Report structured `read_in_progress`, `input_sent`, and `preempted` states on busy waits, early yields, and post-exit writes; honor `interrupt: false` vetoes and reject mixed `Ctrl+C` payloads; keep `max_output_tokens: 0` TTY prompts settling promptly without tripping on standalone BEL; retain a 64 KiB rolling tail in capped logs and flush pending per-pipe UTF-8 tails on close; and preserve busy and unsent-input outcomes in Code Mode receipts and terminal cards.
+- **Exact `read(forEdit)` & Windows TTY fixes** — Enforce exact paths atomically in `read(forEdit)` with no alias fallback, restore detached-host Windows TTY `Ctrl+C` isolation, and fix standalone `\n` submission after `\r` on Windows TTYs.
+
 ## [0.1.38] - 2026-12-18
 
 - Install the native terminal through npm platform selection. Windows, Linux and macOS on x64 and ARM64 receive one matching helper even when npm blocks install scripts.

@@ -15,7 +15,7 @@ import { createJiti } from "jiti";
 import { Type } from "typebox";
 import {
 	clearGoogleInteractionState, GOOGLE_INTERACTION_ENTRY_TYPE, GOOGLE_INTERACTIONS_API, restoreGoogleInteractionHistory,
-	stream, streamSimple, takePublishedGoogleInteraction, type GoogleInteractionsOptions,
+	stream, streamSimple, takePublishedGoogleInteraction, withGoogleThinkingDefaults, type GoogleInteractionsOptions,
 } from "../src/google-interactions-api.ts";
 import google, { toInteractionsModel } from "../src/google.ts";
 import toolSearch from "../src/tool-search.ts";
@@ -119,6 +119,7 @@ test("bundled Pi loads both Google modules with only the public virtual SDK", as
 	assert.equal(provider.id, "google");
 	assert.equal(provider.baseUrl, model.baseUrl);
 	assert.ok(provider.auth.apiKey);
+	assert.ok(provider.chatApis?.includes(GOOGLE_INTERACTIONS_API));
 	assert.deepEqual(provider.getModels().map(m => m.id), getModels("google").map(m => m.id));
 	assert.ok(provider.getModels().every(m => m.api === GOOGLE_INTERACTIONS_API));
 	const mock = transport();
@@ -270,6 +271,57 @@ test("wire steps retain only verified same-origin or same-model thoughts, coales
 		missing(ids[0]), missing("valid-call"), input("next"), unsigned, call("orphan", "read"), missing("orphan"),
 	]);
 	assert.deepEqual((await payload({ messages })).input, body.input);
+});
+
+test("versionless Gemini 3+/4+ models (gemini-helium, gemini-flash-latest) preserve thought signatures and thinking defaults", async () => {
+	const unsigned = { type: "thought", signature: "skip_thought_signature_validator" };
+	const messages: Message[] = [
+		user("switch model"),
+		assistant([toolCall("foreign-1")], { provider: "other", api: "anthropic-messages", model: "claude-opus-5-6" }),
+		receipt("foreign-1", [text("ok")]),
+		user("continue"),
+	];
+	for (const target of [
+		catalog("gemini-helium"),
+		{ ...catalog("gemini-helium"), compat: undefined },
+		catalog("gemini-flash-latest"),
+	]) {
+		const body = await payload({ messages }, target);
+		assert.deepEqual(body.input.slice(1, 3), [unsigned, { type: "function_call", id: "foreign-1", name: "read", arguments: {} }]);
+	}
+	const withoutThinkingMap = (id: string): Model<Api> => {
+		const { thinkingLevelMap: _, ...rest } = catalog(id);
+		return rest;
+	};
+	assert.equal(withGoogleThinkingDefaults(withoutThinkingMap("gemini-flash-latest")).thinkingLevelMap?.minimal, null);
+	assert.equal(withGoogleThinkingDefaults(withoutThinkingMap("gemini-flash-lite-latest")).thinkingLevelMap?.minimal, "minimal");
+	assert.equal(withGoogleThinkingDefaults(withoutThinkingMap("gemini-helium")).thinkingLevelMap?.xhigh, "xhigh");
+	assert.equal(withGoogleThinkingDefaults(withoutThinkingMap("gemini-helium")).thinkingLevelMap?.minimal, "minimal");
+
+	// compat.supportsStrictMode must not override Gemini thought-signature rules on replay or snapshots.
+	const g25Strict = { ...catalog("gemini-2.5-flash"), compat: { supportsStrictMode: true } };
+	const g38NonStrict = { ...catalog("gemini-3.8-flash"), compat: { supportsStrictMode: false } };
+	assert.deepEqual((await payload({ messages }, g25Strict)).input.slice(1, 2), [
+		{ type: "function_call", id: "foreign-1", name: "read", arguments: {} },
+	]);
+	assert.deepEqual((await payload({ messages }, g38NonStrict)).input.slice(1, 3), [
+		unsigned, { type: "function_call", id: "foreign-1", name: "read", arguments: {} },
+	]);
+	const unsignedSnapshot = (id: string) => wire((r, n) => n === 1
+		? sse({ ...created(id), event_id: "e0" },
+			start(0, { type: "thought", summary: [text("plan")] }), stop(0),
+			start(1, output("OK")), stop(1),
+			completed(id, [{ type: "thought", summary: [text("plan")] }, output("OK")]))
+		: Response.json({ id, status: "completed", steps: [{ type: "thought", signature: "c2ln", summary: [text("plan")] }, output("OK")] }));
+	const g25Snap = unsignedSnapshot("snap-25");
+	const g25Res = await stream(g25Strict, hello, { apiKey: "offline", sessionId: "strict-25", fetch: g25Snap.fetch }).result();
+	assert.equal(g25Res.stopReason, "stop");
+	assert.equal(g25Snap.requests.filter(r => r.method === "GET").length, 0);
+	const g38Snap = unsignedSnapshot("snap-38");
+	const g38Res = await stream(g38NonStrict, hello, { apiKey: "offline", sessionId: "strict-38", fetch: g38Snap.fetch }).result();
+	assert.equal(g38Res.stopReason, "stop");
+	assert.equal(g38Snap.requests.filter(r => r.method === "GET").length, 1);
+	assert.equal((g38Res.content[0] as { thinkingSignature?: string }).thinkingSignature, "c2ln");
 });
 
 test("null content, non-vision placeholders and deferred sibling tool images follow the target model", async () => {

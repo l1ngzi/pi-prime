@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import crypto, { randomUUID } from "node:crypto";
 import { readFile, rm, writeFile } from "node:fs/promises";
 import { syncBuiltinESMExports } from "node:module";
@@ -10,6 +11,50 @@ import { DEFAULT_WAIT_MS, TerminalRuntime, type TerminalOutput } from "../src/te
 import { createTerminalWorkspace, delay, node, shell, windows } from "./terminal-helpers.ts";
 
 const { cwd, start, terminalTools } = await createTerminalWorkspace();
+
+test("a tiny visible budget never exposes the hidden title or ConPTY setup", async t => {
+  const runtime = new TerminalRuntime();
+  t.after(() => runtime.dispose());
+  for (const tty of [false, true]) {
+    const cmd = node("console.log('\\x1b]0;'+'hidden-title'.repeat(50)+'\\x07OK')");
+    const result = await runtime.exec({ cwd, cmd, tty, max_output_tokens: 1, yield_time_ms: 5000 });
+    assert.equal(result.exit_code, 0);
+    assert.equal(result.output, "OK\n");
+    assert.equal(result.truncated, undefined);
+  }
+});
+
+test("interleaved pipe writes preserve complete UTF-8 characters in output and log", async t => {
+  const runtime = new TerminalRuntime();
+  t.after(() => runtime.dispose());
+  const cmd = node("const b=Buffer.from('中🧪');process.stdout.write(b.subarray(0,1));" +
+    "setTimeout(()=>process.stderr.write('progress\\n'),100);setTimeout(()=>process.stdout.write(b.subarray(1)),250)");
+  const { session_id } = await runtime.exec({ cwd, cmd, yield_time_ms: 0 });
+  assert.ok(session_id);
+  const ready = await runtime.write({ session_id, yield_time_ms: 5000, max_output_tokens: 3 });
+  assert.equal(ready.exit_code, 0);
+  assert.ok(ready.full_output_path);
+  const data = await readFile(ready.full_output_path, "utf8");
+  assert.equal(data.replace("progress\n", ""), "中🧪");
+  assert.ok(data.includes("progress\n"));
+  assert.doesNotMatch(ready.output, /\uFFFD/);
+});
+
+test("a zero-budget drain of an oversized managed log preserves the final diagnostic and marks the gap", async t => {
+  const runtime = new TerminalRuntime();
+  t.after(() => runtime.dispose());
+  const cmd = node("process.stdout.write('汉🙂'.repeat(2516583));console.log('FINAL_OUTPUT')");
+  const result = await runtime.exec({ cwd, cmd, yield_time_ms: 15000, max_output_tokens: 0 });
+  assert.equal(result.exit_code, 0);
+  assert.equal(result.output, "");
+  assert.ok(result.log_truncated && result.full_output_path);
+  const data = await readFile(result.full_output_path);
+  assert.ok(data.length <= 16 * 1024 * 1024);
+  const log = new TextDecoder("utf-8", { fatal: true }).decode(data);
+  assert.ok(log.startsWith("汉🙂"));
+  assert.equal(log.split("... terminal log truncated ...").length, 2);
+  assert.ok(log.endsWith("FINAL_OUTPUT\n"));
+});
 
 test("Windows terminal preserves columns separated by tabs", { skip: !windows }, async t => {
   const runtime = new TerminalRuntime();
@@ -229,10 +274,39 @@ test("TTY survives cancelled wait; native line endings and Unicode input are inc
     const finished = await runtime.write({ session_id: initial.session_id });
     assert.equal(finished.exit_code, 0);
     assert.equal(finished.output, "");
-    await assert.rejects(runtime.write({ session_id: initial.session_id, chars: "more\n" }), /exited with code 0/);
+    const late = await runtime.write({ session_id: initial.session_id, chars: "more\n" });
+    assert.equal(late.input_sent, false);
+    assert.equal(late.exit_code, 0);
+    assert.equal(late.output, "");
     const spacing = await runtime.exec({ cwd, tty: true, yield_time_ms: 10_000, cmd: shell('[Console]::Write("`n`n  indented`n")', "printf '\\n\\n  indented\\n'") });
     assert.equal(spacing.output, "\n\n  indented\n");
   } finally { await runtime.dispose(); }
+});
+
+test("a Windows TTY restores processed Ctrl+C when Pi runs in a detached process group", { skip: !windows }, () => {
+  const cmd = node(`
+    process.once('SIGINT', () => { console.log('HANDLED'); process.exit(0) });
+    console.log('READY');
+    setTimeout(() => console.log('MISSED'), 3000);
+  `);
+  const probe = `
+    import { TerminalRuntime } from ${JSON.stringify(new URL("../src/terminal/runtime.ts", import.meta.url).href)};
+    const rt = new TerminalRuntime();
+    try {
+      const {session_id} = await rt.exec({cwd:${JSON.stringify(cwd)}, cmd:${JSON.stringify(cmd)}, tty:true, yield_time_ms:0});
+      const ready = await rt.write({session_id});
+      if (!ready.output.includes("READY")) throw new Error(ready.output);
+      const result = await rt.write({session_id, interrupt:true, yield_time_ms:5000});
+      console.log(JSON.stringify(result));
+    } finally { await rt.dispose(); }
+  `;
+  const options = { input: probe, detached: true, windowsHide: true, encoding: "utf8" as const, timeout: 20000 };
+  const child = spawnSync(process.execPath, ["--import", "tsx", "--input-type=module", "-"], options);
+  assert.equal(child.status, 0, child.stderr);
+  const reply = JSON.parse(child.stdout);
+  assert.equal(reply.interrupt_sent, true);
+  assert.match(reply.output, /HANDLED/);
+  assert.doesNotMatch(reply.output, /MISSED/);
 });
 
 test("a TTY can handle Ctrl+C and apply input even when the response wait is cancelled", async t => {
@@ -258,10 +332,26 @@ test("a TTY can handle Ctrl+C and apply input even when the response wait is can
   const controller = new AbortController();
   const cancelled = await runtime.write({ session_id, chars: "x", signal: controller.signal, update: () => controller.abort() });
   assert.equal(cancelled.cancelled, true);
+  assert.equal(cancelled.input_sent, true);
   assert.equal(cancelled.session_id, session_id);
   const final = await runtime.write({ session_id, yield_time_ms: 5000 });
   assert.equal(final.exit_code, 0);
   assert.match(interrupt.output + cancelled.output + final.output, /HANDLED\s+APPLIED/);
+});
+
+test("readline can edit TTY input with backspace and arrow keys while pipes stay plain", async t => {
+  const runtime = new TerminalRuntime();
+  t.after(() => runtime.dispose());
+  const shell = await runtime.exec({ cwd, cmd: node("console.log(process.env.TERM)") });
+  assert.equal(shell.output.trim(), "dumb");
+  const cmd = node(`
+    const rl = require("node:readline").createInterface({ input: process.stdin, output: process.stdout });
+    rl.question("READY> ", answer => { console.log("ANSWER=" + answer); rl.close(); });
+  `);
+  const { session_id } = await start(runtime, cmd, true);
+  const reply = await runtime.write({ session_id, chars: "ace\x7f\x1b[Db\r", yield_time_ms: 5000 });
+  assert.equal(reply.exit_code, 0);
+  assert.match(reply.output, /ANSWER=abc/);
 });
 
 test("a backpressured TTY reports pending bytes and remains usable until a large write drains", { timeout: 30_000 }, async t => {
@@ -343,6 +433,7 @@ test("TTY waits respect the deadline and report pending input even if cancelled 
   const cancelled = await runtime.write({ session_id, chars: "x", signal: cancelOnWrite.signal });
   assert.equal(cancelled.cancelled, true);
   assert.equal(cancelled.stdin_pending_bytes, 1024);
+  assert.equal(cancelled.input_sent, true);
 });
 
 test("cancelled queued writer cannot unlock an active collector", async () => {
@@ -410,6 +501,39 @@ test("default TTY settles promptly; explicit zero drains or starts without waiti
   } finally { await runtime.dispose(); }
 });
 
+test("a zero display budget still settles on a real TTY prompt and consumes the bytes", { timeout: 15_000 }, async t => {
+  const runtime = new TerminalRuntime();
+  t.after(() => runtime.dispose());
+  const cmd = node(`
+    const input = process.stdin;
+    input.setRawMode(true);
+    process.stdout.write("\\x1b[2J\\x1b[H");
+    setTimeout(() => process.stdout.write("step one> "), 250);
+    input.once("data", () => {
+      setTimeout(() => process.stdout.write("step two> "), 90);
+      input.once("data", () => { console.log("completed"); input.pause(); });
+    });
+  `);
+  const job = await runtime.exec({ cmd, cwd, tty: true, max_output_tokens: 0 });
+  const session_id = job.session_id;
+  assert.ok(session_id);
+  assert.ok(job.wall_time_seconds < 4, "a discarded prompt must not wait for the ten-second deadline");
+  assert.equal(job.output, "");
+  assert.equal(job.truncated, true);
+  assert.ok(job.full_output_path);
+  assert.match(await readFile(job.full_output_path, "utf8"), /step one>/);
+  const first = await runtime.write({ session_id, chars: "a", yield_time_ms: 0 });
+  assert.equal(first.input_sent, true);
+  const poll = await runtime.write({ session_id, max_output_tokens: 0 });
+  assert.equal(poll.output, "");
+  assert.equal(poll.truncated, true);
+  assert.ok(poll.wall_time_seconds < 0.9);
+  const end = await runtime.write({ session_id, chars: "b", yield_time_ms: 2500 });
+  assert.match(end.output, /completed/);
+  assert.doesNotMatch(end.output, /step (one|two)/);
+  assert.equal(end.exit_code, 0);
+});
+
 test("input yields pure polls; Ctrl+C also preempts responses; cancelled tickets do not stick", async t => {
   const runtime = new TerminalRuntime();
   try {
@@ -421,6 +545,10 @@ test("input yields pure polls; Ctrl+C also preempts responses; cancelled tickets
     const inputLatency = performance.now() - typing;
     assert.ok(inputLatency < 1500, "input must not wait behind an older 5-second poll");
     assert.equal(waiting.session_id, terminal.session_id);
+    assert.equal(waiting.preempted, true);
+    assert.equal(waiting.input_sent, undefined);
+    assert.equal(waiting.cancelled, undefined);
+    assert.equal(response.preempted, undefined);
     assert.ok(response.output.includes("OUT=first"));
     assert.equal(response.exit_code, 0);
     const initial = await start(runtime, node("console.log('READY');setTimeout(()=>{},20000)"), false);
@@ -452,6 +580,30 @@ test("input yields pure polls; Ctrl+C also preempts responses; cancelled tickets
   } finally { await runtime.dispose(); }
 });
 
+test("explicit interrupt=false vetoes ETX before touching a pipe or TTY, omitted still supports Ctrl+C", async t => {
+  const run = terminalTools(t);
+  for (const tty of [false, true]) {
+    const cmd = node("console.log('alive');setTimeout(()=>console.log('normal exit'),850)");
+    const job = (await run("exec_command", { cmd, tty, yield_time_ms: 0 })).structuredContent as TerminalOutput;
+    const session_id = job.session_id;
+    for (const chars of ["\x03", "abc\x03\n"]) {
+      await assert.rejects(run("terminal_io", { session_id, chars, interrupt: false }), /interrupt=false.*No input was sent/);
+    }
+    for (const chars of ["\x03\n", "run\x03", "\x03\x03"]) {
+      await assert.rejects(run("terminal_io", { session_id, chars }), /Ctrl\+C separately.*No input was sent/);
+    }
+    const end = (await run("terminal_io", { session_id, yield_time_ms: 4000 })).structuredContent as TerminalOutput;
+    assert.equal(end.exit_code, 0);
+    assert.match(end.output, /normal exit/);
+    assert.equal(end.termination_reason, undefined);
+  }
+  const cmd = node("setTimeout(()=>console.log('late'),5000)");
+  const job = (await run("exec_command", { cmd, yield_time_ms: 0 })).structuredContent as TerminalOutput;
+  const stopped = (await run("terminal_io", { session_id: job.session_id, chars: "\x03", yield_time_ms: 2500 })).structuredContent as TerminalOutput;
+  assert.equal(stopped.interrupt_sent, true);
+  assert.equal(stopped.termination_reason, "ctrl_c");
+});
+
 test("closed stdin treats escaped Ctrl+C as text and points to the interrupt flag", async () => {
   const runtime = new TerminalRuntime();
   try {
@@ -467,7 +619,10 @@ test("closed stdin treats escaped Ctrl+C as text and points to the interrupt fla
     assert.equal(stopped.session_id, undefined);
     assert.equal(stopped.interrupt_sent, true);
     assert.equal(stopped.termination_reason, "ctrl_c");
-    await assert.rejects(runtime.write({ session_id: terminal.session_id, chars: "\\u0003" }), /exited/);
+    const late = await runtime.write({ session_id: terminal.session_id, chars: "\\u0003" });
+    assert.equal(late.exit_code, stopped.exit_code);
+    assert.equal(late.input_sent, false);
+    assert.equal(late.interrupt_sent, undefined);
   } finally { await runtime.dispose(); }
 });
 
@@ -550,6 +705,39 @@ test("Ctrl+C after exit collects unread output without claiming an interrupt", a
       assert.equal(repeated.interrupt_sent, undefined);
     }
   } finally { await runtime.dispose(); }
+});
+
+test("late input collects the unconsumed diagnostic and explicitly reports no submission", async t => {
+  const runtime = new TerminalRuntime();
+  t.after(() => runtime.dispose());
+  for (const tty of [false, true]) {
+    const { session_id } = await runtime.exec({ cwd, tty, yield_time_ms: 0,
+      cmd: shell("Start-Sleep -Milliseconds 150; 'FINAL_DIAG'; exit 28", "sleep .15; echo FINAL_DIAG; exit 28") });
+    assert.ok(session_id);
+    const deadline = performance.now() + 5000;
+    while (runtime.sessions.get(session_id)?.exitCode === null && performance.now() < deadline) await delay(10);
+    const result = await runtime.write({ session_id, chars: "followup\n" });
+    assert.equal(result.exit_code, 28);
+    assert.equal(result.input_sent, false);
+    assert.equal(result.output.trim(), "FINAL_DIAG");
+    const repeat = await runtime.write({ session_id, chars: "followup\n" });
+    assert.equal(repeat.input_sent, false);
+    assert.equal(repeat.exit_code, 28);
+    assert.equal(repeat.output, "");
+    assert.equal((await runtime.write({ session_id })).output, "");
+  }
+});
+
+test("a standalone Enter submits the empty answer after a CR-terminated answer", { skip: !windows }, async t => {
+  const runtime = new TerminalRuntime();
+  t.after(() => runtime.dispose());
+  const cmd = "[Console]::WriteLine('READY'); foreach($n in 1..2){ $v=[Console]::ReadLine(); [Console]::WriteLine(\"ACK$n=[$v]\") }";
+  const { session_id } = await start(runtime, cmd, true);
+  const first = await runtime.write({ session_id, chars: "first\r" });
+  assert.match(first.output, /ACK1=\[first\]/);
+  const second = await runtime.write({ session_id, chars: "\n", yield_time_ms: 2500 });
+  assert.match(second.output, /ACK2=\[\]/);
+  assert.equal(second.exit_code, 0);
 });
 
 test("pipe redraws count raw bytes and retain the raw log on truncation", async t => {
@@ -669,12 +857,18 @@ test("quiet exec and terminal_io emit live heartbeats while zero-yield stays sil
   await runtime.close(bg.session_id);
 
   // PYTHONUNBUFFERED defaults to "1" and respects an explicit empty override.
+  // On Windows, POWERSHELL_TELEMETRY_OPTOUT also defaults to "1".
   const defaultEnv = await runtime.exec({
     cwd,
-    cmd: shell("Write-Output \"PY=$($env:PYTHONUNBUFFERED)\"", "printf 'PY=%s\\n' \"$PYTHONUNBUFFERED\""),
+    cmd: shell("Write-Output \"PY=$($env:PYTHONUNBUFFERED) PS=$($env:POWERSHELL_TELEMETRY_OPTOUT)\"", "printf 'PY=%s\\n' \"$PYTHONUNBUFFERED\""),
   });
   assert.equal(defaultEnv.exit_code, 0);
-  assert.equal(defaultEnv.output.trim(), `PY=${process.env.PYTHONUNBUFFERED ?? "1"}`);
+  assert.equal(
+    defaultEnv.output.trim(),
+    windows
+      ? `PY=${process.env.PYTHONUNBUFFERED ?? "1"} PS=${process.env.POWERSHELL_TELEMETRY_OPTOUT ?? "1"}`
+      : `PY=${process.env.PYTHONUNBUFFERED ?? "1"}`,
+  );
 
   const previous = process.env.PYTHONUNBUFFERED;
   process.env.PYTHONUNBUFFERED = "";
@@ -705,6 +899,7 @@ test("terminal write lock waits respect monotonic yield_time_ms without stealing
     assert.ok(performance.now() - zeroAt < 250, "zero-wait pure poll must not queue behind an active collector");
     assert.equal(zeroPoll.session_id, started.session_id);
     assert.equal(zeroPoll.output, "");
+    assert.equal(zeroPoll.read_in_progress, true);
 
     const timedAt = performance.now();
     const timedPoll = await runtime.write({ session_id: started.session_id, yield_time_ms: 120 });
@@ -712,28 +907,40 @@ test("terminal write lock waits respect monotonic yield_time_ms without stealing
     assert.ok(timedElapsed >= 90 && timedElapsed < 450, `bounded poll should yield near 120ms, got ${timedElapsed.toFixed(0)}ms`);
     assert.equal(timedPoll.session_id, started.session_id);
     assert.equal(timedPoll.output, "");
+    assert.equal(timedPoll.read_in_progress, true);
 
     const finished = await holder;
     assert.equal(finished.exit_code, 0);
     assert.match(finished.output, /FINAL_DATA/, "timed-out lock waiters must not consume bytes after returning");
 
-    // 2. A chars write with explicit yield_time_ms behind a long chars holder times out cleanly without sending input.
+    // 2. Omitted and explicit input waits share the same deadline, including contention.
     const ttySession = await start(runtime, shell(
       "[Console]::WriteLine('READY'); for($i=0;$i -lt 2;$i++){ $line=[Console]::ReadLine(); if($line -eq 'HOLD'){ Start-Sleep -Milliseconds 900 }; [Console]::WriteLine(\"ECHO=$line\") }",
       "printf 'READY\\n'; for i in 0 1; do IFS= read -r line; if [[ $line == HOLD ]]; then sleep .9; fi; printf 'ECHO=%s\\n' \"$line\"; done",
     ), true);
     const firstWrite = runtime.write({ session_id: ttySession.session_id, chars: "HOLD\n", yield_time_ms: 1500 });
     await delay(50);
+    const zeroWrite = performance.now();
+    const busy = await runtime.write({ session_id: ttySession.session_id, chars: "DROPPED_ZERO\n", yield_time_ms: 0 });
+    assert.equal(busy.input_sent, false);
+    assert.equal(busy.read_in_progress, true);
+    assert.ok(performance.now() - zeroWrite < 250);
     const secondAt = performance.now();
-    await assert.rejects(
-      runtime.write({ session_id: ttySession.session_id, chars: "DROPPED\n", yield_time_ms: 150 }),
-      /Timed out waiting for terminal session \d+; no input was sent\./,
-    );
-    assert.ok(performance.now() - secondAt < 500, "chars lock wait must respect explicit yield_time_ms");
+    const expired = await Promise.all([150, undefined, 250].map(yield_time_ms =>
+      runtime.write({ session_id: ttySession.session_id, chars: "DROPPED_" + yield_time_ms + "\n", yield_time_ms })));
+    assert.ok(performance.now() - secondAt < 650, "chars lock wait must respect the input deadline");
+    for (const reply of expired) {
+      assert.equal(reply.input_sent, false);
+      assert.equal(reply.read_in_progress, true);
+      assert.equal(reply.session_id, ttySession.session_id);
+      assert.equal(reply.output, "");
+    }
     const firstOut = await firstWrite;
+    assert.equal(firstOut.input_sent, true);
     assert.match(firstOut.output, /ECHO=HOLD/);
     assert.doesNotMatch(firstOut.output, /DROPPED/);
     const followup = await runtime.write({ session_id: ttySession.session_id, chars: "SENT\n", yield_time_ms: 2000 });
+    assert.equal(followup.input_sent, true);
     assert.equal(followup.exit_code, 0);
     assert.match(followup.output, /ECHO=SENT/);
     assert.doesNotMatch(followup.output, /DROPPED/, "timed-out chars write must never be sent later");
@@ -814,10 +1021,13 @@ test("exec acquires initial lock before update callback and write re-checks mono
     // Stall past both 10ms deadlines and release the lock synchronously before setTimeout callbacks can run.
     Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 60);
     releaseLock();
-    await assert.rejects(pendingChars, /Timed out waiting for terminal session 902; no input was sent\./);
+    const expired = await pendingChars;
+    assert.equal(expired.input_sent, false);
+    assert.equal(expired.read_in_progress, true);
     const pollResult = await pendingPoll;
     assert.equal(pollResult.session_id, 902);
     assert.equal(pollResult.output, "");
+    assert.equal(pollResult.read_in_progress, true);
     assert.deepEqual(sentChars, [], "expired chars write must not dispatch native write after lock handoff");
     assert.equal(collectCount, 0, "expired pure poll must not enter collect after lock handoff");
   }
@@ -875,4 +1085,104 @@ test("exec acquires initial lock before update callback and write re-checks mono
       closeMock.mock.restore();
     }
   }
+});
+
+test("mid-poll native truncation restores pending OSC state on tail without hiding normal tail text", async t => {
+  for (const [tailOsc, tailText, expected] of [
+    ["\x1b]", "secret-title\x07TAIL", "TAIL"],
+    ["\x1b]\x1b", "\\AFTER", "AFTER"],
+    [null, "VISIBLE_TAIL", "VISIBLE_TAIL"],
+  ] as const) {
+    const runtime = new TerminalRuntime();
+    t.after(() => runtime.dispose());
+    await runtime.ready;
+    let polled = false;
+    Object.assign(runtime, {
+      async request({ op }: { op: string }) {
+        if (op === "spawn" || op === "close") return;
+        assert.equal(op, "poll");
+        if (polled) {
+          return { head: "", tail: "", original_bytes: 0, omitted_bytes: 0, tail_osc: null, exit_code: 0, output_closed: true, log_available: false, failure: null };
+        }
+        polled = true;
+        const head = Buffer.from(tailOsc ? "HEAD\x1b]0;hidden" : "HEAD\x1b]0;hidden\x07");
+        const tail = Buffer.from(tailText);
+        return {
+          head: head.toString("base64"),
+          tail: tail.toString("base64"),
+          original_bytes: head.length + 1024 + tail.length,
+          omitted_bytes: 1024,
+          tail_osc: tailOsc,
+          exit_code: 0,
+          output_closed: true,
+          log_available: false,
+          failure: null,
+        };
+      },
+    });
+    const out = await runtime.exec({ cwd, cmd: "mock-osc-truncate" });
+    assert.equal(out.exit_code, 0);
+    assert.match(out.output, /^HEAD.*output truncated/s);
+    assert.ok(out.output.endsWith(expected), `expected tail ${JSON.stringify(expected)}, got ${JSON.stringify(out.output)}`);
+    assert.ok(!out.output.includes("secret-title"), out.output);
+    assert.ok(!out.output.includes("hidden"), out.output);
+  }
+});
+
+test("standalone BEL does not trip the default TTY quiet settle before a real prompt arrives", async t => {
+  for (const max_output_tokens of [1024, 0]) {
+    const runtime = new TerminalRuntime();
+    t.after(() => runtime.dispose());
+    const cmd = node(`
+      process.stdin.setRawMode(true);
+      process.stdout.write("\\x07");
+      setTimeout(() => process.stdout.write("Ready> "), 260);
+      process.stdin.once("data", () => { console.log("DONE"); process.stdin.pause(); });
+    `);
+    const started = performance.now();
+    const job = await runtime.exec({ cmd, cwd, tty: true, max_output_tokens });
+    const elapsed = performance.now() - started;
+    assert.ok(job.session_id);
+    assert.ok(elapsed >= 250, `BEL tripped quiet settle early at ${elapsed.toFixed(0)}ms`);
+    assert.ok(elapsed < 4000, `prompt should still settle promptly, got ${elapsed.toFixed(0)}ms`);
+    if (max_output_tokens > 0) assert.match(job.output, /Ready>/);
+    else assert.equal(job.truncated, true);
+    const done = await runtime.write({ session_id: job.session_id, chars: "x", yield_time_ms: 2500 });
+    assert.equal(done.exit_code, 0);
+    assert.match(done.output, /DONE/);
+  }
+});
+
+test("dense TTY CR redraws after a large committed prefix do not starve cancellation", async t => {
+  const runtime = new TerminalRuntime();
+  t.after(() => runtime.dispose());
+  await runtime.ready;
+  const payload = Buffer.from("X".repeat(500_000) + "\n" + "\r50%".repeat(16_384));
+  let polled = false;
+  Object.assign(runtime, {
+    async request({ op }: { op: string }) {
+      if (op === "spawn" || op === "close") return;
+      assert.equal(op, "poll");
+      const first = !polled;
+      polled = true;
+      return {
+        head: first ? payload.subarray(0, 524_288).toString("base64") : "",
+        tail: first ? payload.subarray(524_288).toString("base64") : "",
+        original_bytes: first ? payload.length : 0,
+        omitted_bytes: 0,
+        tail_osc: null,
+        exit_code: null,
+        output_closed: false,
+        log_available: false,
+        failure: null,
+      };
+    },
+  });
+  const ac = new AbortController();
+  const started = performance.now();
+  setTimeout(() => ac.abort(), 30);
+  const res = await runtime.exec({ cwd, cmd: "dense-cr", tty: true, yield_time_ms: 2000, signal: ac.signal });
+  const elapsed = performance.now() - started;
+  assert.equal(res.cancelled, true);
+  assert.ok(elapsed < 500, `dense CR redraws starved event-loop abort for ${elapsed.toFixed(0)}ms`);
 });

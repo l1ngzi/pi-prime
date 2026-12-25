@@ -598,6 +598,39 @@ test("argument errors keep the failed field and missing-tool hints identify a us
   assert.equal(toolErrorHint("TypeError: not a function", tools, active), undefined);
 });
 
+test("codemode directCallError guides declarable deferred tools to tool_search when active", () => {
+  let registered!: ToolDefinition;
+  const active = ["codemode", "tool_search", "exec_command"];
+  codemode({
+    getSettings: () => ({}),
+    getActiveTools: () => active,
+    getAllTools: () => [],
+    getPendingNamespaces: () => [],
+    setActiveTools: () => {},
+    on: () => () => {},
+    registerTool: (def: ToolDefinition) => { if (def.name === "codemode") registered = def; },
+    registerToolRenderer: () => {},
+    registerCommand: () => {},
+  } as unknown as ExtensionAPI);
+  assert.ok(registered.directCallError);
+  const declarable = { name: "web_fetch", description: "", parameters: Type.Object({ url: Type.String() }) };
+  const undeclarable = { name: "mcp__mongo__aggregate", description: "", parameters: { type: "object", $defs: { a: { type: "string" } }, properties: { q: { $ref: "#/$defs/a" } } } };
+  const loadout = {
+    declared: [{ name: "codemode", description: "", parameters: Type.Object({}) }],
+    callable: [declarable, undeclarable],
+    registered: [declarable, undeclarable],
+    getExposure: (name: string) => name === "web_fetch" ? "deferred" : "codemode",
+    getNamespace: () => undefined,
+    getPromptGuidelines: () => [],
+  } as unknown as Parameters<NonNullable<ToolDefinition["directCallError"]>>[1];
+  const deferredMsg = registered.directCallError!("web_fetch", loadout)!;
+  assert.match(deferredMsg, /tool_search\(\{query:"web_fetch"\}\)/);
+  assert.match(deferredMsg, /api\("web_fetch"\)/);
+  const codemodeOnlyMsg = registered.directCallError!("mcp__mongo__aggregate", loadout)!;
+  assert.match(codemodeOnlyMsg, /await tools\.mcp__mongo__aggregate/);
+  assert.doesNotMatch(codemodeOnlyMsg, /tool_search/);
+});
+
 async function scriptSession(t: TestContext, tools: string[], ...fixtures: ((pi: ExtensionAPI) => void)[]) {
   const directory = await mkdtemp(join(tmpdir(), "pi-prime-script-state-"));
   t.after(() => {

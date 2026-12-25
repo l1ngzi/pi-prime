@@ -1,7 +1,6 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import { isUtf8 } from "node:buffer";
-import { lstat, type FileHandle } from "node:fs/promises";
-import { pathToFileURL } from "node:url";
+import type { FileHandle } from "node:fs/promises";
 import { createReadToolDefinition, DEFAULT_MAX_BYTES, DEFAULT_MAX_LINES, type ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import type { EditHistory } from "./edit-history.ts";
@@ -101,21 +100,15 @@ function assertPositiveInt(value: number | undefined, name: string): void {
 }
 
 async function readInputPath(input: string, cwd: string, forEdit: boolean, reserve: (path: string) => Promise<void>): Promise<string> {
-	// Pi 1.10 strips a leading @. Make the relative path explicit, including on alias fallback.
-	if (input.startsWith("@")) input = "./" + input;
+	// Pi 1.11+ preserves leading @ and tries literal Unicode spaces before aliases.
+	// Only normalize mixed-case file:// schemes here; forEdit enforces the exact path
+	// atomically in operations.access without a separate stat TOCTOU window.
 	input = normalizeFileUrlScheme(input);
-	if (!forEdit && !/[\u00a0\u2000-\u200a\u202f\u205f\u3000]/.test(input)) return input;
-	// Wait for a pending creation before deciding whether Pi may try a pasted alias.
+	if (!forEdit) return input;
 	const exact = resolveFilePath(input, cwd);
-	if (forEdit) validateWritePath(exact);
+	validateWritePath(exact);
 	await reserve(exact);
-	try {
-		await lstat(exact);
-	} catch (error) {
-		if (!forEdit && (error as NodeJS.ErrnoException).code === "ENOENT") return input;
-		throw error;
-	}
-	return pathToFileURL(exact).href;
+	return exact;
 }
 
 const editLimitError = () => new Error(`forEdit requires a complete selection within the ${DEFAULT_MAX_LINES}-line, ${DEFAULT_MAX_BYTES}-byte read limit. Use a smaller offset/limit window.`);
@@ -190,6 +183,7 @@ export default function read(pi: ExtensionAPI, history?: () => EditHistory): voi
 			// Pi calls access once, then detects the MIME type and reads the same file.
 			let opened: Awaited<ReturnType<typeof openRegularForRead>> | undefined;
 			let lease: ReturnType<typeof beginFileRead> | undefined;
+			let exactForEdit: string | undefined;
 			async function reserve(path: string) {
 				signal?.throwIfAborted();
 				if (lease?.path === path) return;
@@ -202,6 +196,10 @@ export default function read(pi: ExtensionAPI, history?: () => EditHistory): voi
 			}
 			const tool = createReadToolDefinition(ctx.cwd, { autoResizeImages: pi.getSettings().images?.autoResize, operations: {
 				async access(path) {
+					// Never let an external unlink between stat and open redirect forEdit to an alias.
+					if (exactForEdit && path !== exactForEdit) {
+						throw Object.assign(new Error(`ENOENT: no such file or directory, open '${exactForEdit}'`), { code: "ENOENT" });
+					}
 					await reserve(path);
 					const file = await openRegularForRead(path, "read");
 					// Pi can return on abort while the open is still in flight.
@@ -243,6 +241,7 @@ export default function read(pi: ExtensionAPI, history?: () => EditHistory): voi
 			let result: Awaited<ReturnType<typeof tool.execute>>;
 			try {
 				const path = await readInputPath(args.path, ctx.cwd, args.forEdit ?? false, reserve);
+				if (args.forEdit) exactForEdit = path;
 				result = await tool.execute(id, { ...args, path }, signal, onUpdate, ctx);
 			} finally {
 				lease?.release();

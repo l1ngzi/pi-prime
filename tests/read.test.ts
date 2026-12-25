@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import type { EventEmitter } from "node:events";
 import { Check } from "typebox/value";
-import { link, mkdtemp, open, rm, symlink, writeFile } from "node:fs/promises";
+import { link, mkdtemp, open, rm, symlink, unlink, writeFile } from "node:fs/promises";
 import { execFileSync, spawnSync } from "node:child_process";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -111,6 +111,21 @@ test("literal reads wait for creation before checking existence or trying a past
 	release();
 	await Promise.all(writes);
 	assert.deepEqual((await reads).map(r => r.structuredContent), [{ atLine: 1, oldText: "new" }, "new"]);
+
+	// If the literal file is deleted while forEdit waits on its lease, forEdit must reject
+	// with ENOENT rather than falling back to the plain-space alias.
+	let releaseDelete!: () => void;
+	const deleting = new Promise<void>(resolve => { releaseDelete = resolve; });
+	t.after(releaseDelete);
+	const removeWrite = mutateFile(join(cwd, pasted), async () => {
+		await deleting;
+		await unlink(join(cwd, pasted));
+	});
+	const queuedForEdit = execute({ path: pasted, forEdit: true }, ctx);
+	releaseDelete();
+	await removeWrite;
+	await assert.rejects(queuedForEdit, /ENOENT/);
+	assert.equal((await execute({ path: pasted }, ctx)).structuredContent, "old");
 });
 
 test("forEdit returns only the selected source bytes, including blank lines and literal footer text", async t => {
@@ -286,9 +301,16 @@ test("an undecodable PNG below the encoded byte limit reports a decode failure",
 		const result = await execute({ path }, { cwd, model } as ExtensionToolContext);
 		const message = maxBytes === 32 ? "[Image omitted: could not be resized below the inline image size limit.]"
 			: "[Image omitted: file could not be decoded or processed as a valid image.]";
-		const text = `Read image file [image/png]\n${message}`;
+		const text = `Read image file ${path} [image/png]\n${message}`;
 		assert.deepEqual(result.content, [{ type: "text", text }]);
 		assert.equal(result.structuredContent, text);
+	}
+	// Pi 1.11+ preserves leading @ and literal Unicode spaces without path rewriting.
+	const pixel = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGMQMgkDAAD4AJ3MaiF4AAAAAElFTkSuQmCC", "base64");
+	for (const name of ["@icon.png", "会議\u3000メモ.png"]) {
+		await writeFile(join(cwd, name), pixel);
+		const img = await execute({ path: name }, { cwd, model: { input: ["image"] } } as ExtensionToolContext);
+		assert.equal((img.content[0] as { text: string }).text, `Read image file ${name} [image/png]`);
 	}
 });
 

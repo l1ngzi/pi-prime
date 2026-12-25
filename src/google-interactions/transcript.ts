@@ -7,7 +7,7 @@ import {
 import { budgetLevel, thinkingLevel, toolParameters, toWireFunctionTool } from "./schema.ts";
 import { isRecord, lruSet } from "../utils.ts";
 import {
-	cleanText, geminiMajorVersion, isAgentModel, subcontent, wireText,
+	cleanText, geminiMajorVersion, isAgentModel, isGemini3OrLater, subcontent, wireText,
 	type ChatModel, type FeatureCaps, type FunctionResultItem, type GoogleInteractionsThinkingLevel,
 	type PlannedTranscript, type RequestOptions, type Step, type WireFunctionTool,
 	type WireImage, type WireText, type WireTool,
@@ -72,7 +72,7 @@ export function assistantSteps(model: ChatModel, targetOrigin: string, message: 
 			case "toolCall":
 				// Follow Pi's Interactions adapter when replaying unsigned tool calls,
 				// including calls imported by a model switch in the middle of a turn.
-				if (!signed && (geminiMajorVersion(model) ?? 0) >= 3) {
+				if (!signed && isGemini3OrLater(model)) {
 					steps.push({ type: "thought", signature: "skip_thought_signature_validator" });
 					signed = true;
 				}
@@ -202,7 +202,7 @@ export function planTranscript(model: ChatModel, targetOrigin: string, rawMessag
 	caps: FeatureCaps): PlannedTranscript {
 	const messages: Message[] = rawMessages.map(message =>
 		message.content == null ? { ...message, content: message.role === "system" ? "" : [] } as Message : message);
-	const strictSupported = (model.compat as GoogleCompat | undefined)?.supportsStrictMode ?? (geminiMajorVersion(model) ?? 0) >= 3;
+	const strictSupported = (model.compat as GoogleCompat | undefined)?.supportsStrictMode ?? isGemini3OrLater(model);
 	const effectiveTools = getCurrentTools(messages);
 	let effectiveValidated = false;
 	for (const tool of effectiveTools) {

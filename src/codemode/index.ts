@@ -7,7 +7,7 @@ import {
 } from "@earendil-works/pi-coding-agent";
 import { Container, Text, type Component } from "@earendil-works/pi-tui";
 import { closestToolNames, compactArgumentError, scriptDiagnostic, toolErrorHint } from "../tool-diagnostics.ts";
-import { signatureLookup } from "../tool-discovery.ts";
+import { isDeclarableInputSchema, signatureLookup } from "../tool-discovery.ts";
 import { configureToolMode, defaultToolOptions } from "../tool-mode.ts";
 import { addUsage, lruSet } from "../utils.ts";
 import {
@@ -77,6 +77,11 @@ function reconcileCompletedSessions(receipt: Receipt): void {
 	for (const call of receipt.calls) {
 		if (call.running && call.sessionId !== undefined && receipt.completedSessions.has(call.sessionId)) {
 			call.running = false;
+			if (call.terminal?.read_in_progress) continue;
+			if (call.terminal?.input_sent === false) {
+				call.summary = "process exited before input was sent.";
+				continue;
+			}
 			call.summary = undefined;
 		}
 	}
@@ -665,6 +670,16 @@ export default function codemode(pi: ExtensionAPI): void {
 				description: scriptDescription(tool.description),
 				prepareLoadout(loadout) {
 					return prepareCodemodeLoadout(pi, tool, loadout, mode.mode, sectionWrittenTools);
+				},
+				directCallError(name, loadout) {
+					const fallback = tool.directCallError?.(name, loadout);
+					if (!fallback) return undefined;
+					const target = loadout.callable.find(item => item.name === name);
+					if (target && mode.mode !== "only" && pi.getActiveTools().includes("tool_search")
+						&& loadout.getExposure(name) === "deferred" && isDeclarableInputSchema(target.parameters)) {
+						return `Tool ${name} is not loaded as a direct tool call: load it with tool_search({query:${JSON.stringify(name)}}) or call it in codemode after inspecting its signature with ${signatureLookup(name)}.`;
+					}
+					return fallback;
 				},
 				promptGuidelines: undefined,
 				async execute(id, params, signal, onUpdate, ctx) {

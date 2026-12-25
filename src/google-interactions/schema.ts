@@ -102,10 +102,13 @@ function defaultThinkingLevelMap(modelId: string): Partial<Record<ModelThinkingL
 		const noMinimal = /gemini(?:-live)?-3(?:\.\d+-pro|\.(?:[7-9]|\d{2,})-flash)(?:$|[^a-z0-9])/i.test(modelId);
 		return { off: null, minimal: noMinimal ? null : "minimal", low: "low", medium: "medium", high: "high", xhigh: null, max: null };
 	}
-	if (/gemini-pro-latest(?:$|[^a-z0-9])/i.test(modelId)) {
+	if (/gemini-helium(?:$|[^a-z0-9])/i.test(modelId)) {
+		return { off: null, minimal: "minimal", low: "low", medium: "medium", high: "high", xhigh: "xhigh", max: null };
+	}
+	if (/gemini-(?:pro|flash)-latest(?:$|[^a-z0-9])/i.test(modelId)) {
 		return { off: null, minimal: null, low: "low", medium: "medium", high: "high", xhigh: null, max: null };
 	}
-	if (/gemini-flash(?:-lite)?-latest(?:$|[^a-z0-9])/i.test(modelId)) {
+	if (/gemini-flash-lite-latest(?:$|[^a-z0-9])/i.test(modelId)) {
 		return { off: null, minimal: "minimal", low: "low", medium: "medium", high: "high", xhigh: null, max: null };
 	}
 	if (/gemini-2\.5-/i.test(modelId)) {

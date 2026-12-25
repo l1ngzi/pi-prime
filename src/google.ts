@@ -42,6 +42,7 @@ export default async function google(pi: ExtensionAPI, catalog = providerCatalog
 	if (!getApiProvider(GOOGLE_INTERACTIONS_API)) registerApiProvider({ api: GOOGLE_INTERACTIONS_API, stream, streamSimple });
 	pi.registerProvider({
 		...provider,
+		chatApis: [...new Set([...(provider.chatApis ?? []), GOOGLE_INTERACTIONS_API])],
 		getModels: () => provider.getModels().map(model => toInteractionsModel(model)),
 		getAllModels: () => (provider.getAllModels?.() ?? provider.getModels()).map(toInteractionsModel),
 		stream(model, context, options) {

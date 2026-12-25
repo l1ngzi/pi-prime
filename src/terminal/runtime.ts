@@ -6,7 +6,7 @@ import { createRequire } from "node:module";
 import { basename, delimiter, dirname, isAbsolute, join, resolve } from "node:path";
 import { createInterface } from "node:readline";
 import { fileURLToPath } from "node:url";
-import { MAX_OUTPUT_BYTES, OutputBuffer, plainText } from "./output.ts";
+import { hasVisibleTerminalText, MAX_OUTPUT_BYTES, OutputBuffer, plainText, TerminalDecoder, TTY_PAUSE_MS, type TerminalOutput } from "./output.ts";
 import { startDetached } from "./detached.ts";
 import { planDirectExec, type DirectExecPlan } from "./direct-exec.ts";
 import { FsRuntime } from "./fs-runtime.ts";
@@ -104,6 +104,7 @@ type Request =
 interface Poll {
   head: string;
   tail: string;
+  tail_osc?: string | null;
   omitted_bytes: number;
   original_bytes: number;
   pending_stdin_bytes?: number;
@@ -114,22 +115,7 @@ interface Poll {
   log_truncated?: boolean;
 }
 
-export type TerminalOutput = {
-  wall_time_seconds: number;
-  output: string;
-  source_context?: string;
-  session_id?: number;
-  detached_pid?: number;
-  stdin_pending_bytes?: number;
-  exit_code?: number;
-  original_token_count: number;
-  truncated?: boolean;
-  full_output_path?: string;
-  log_truncated?: boolean;
-  cancelled?: boolean;
-  interrupt_sent?: boolean;
-  termination_reason?: "ctrl_c";
-};
+export type { TerminalOutput } from "./output.ts";
 
 type TerminalSessionInfo = {
   session_id: number;
@@ -160,7 +146,7 @@ interface Session {
   logPath: string;
   keepLog: boolean;
   logTruncated?: boolean;
-  decoder: TextDecoder;
+  decoder: TerminalDecoder;
   waiters: Set<() => void>;
 }
 
@@ -285,6 +271,7 @@ export class TerminalRuntime {
       ...process.env, LINES: "30",
       PYTHONUNBUFFERED: process.env.PYTHONUNBUFFERED ?? "1",
       ...(WINDOWS ? {
+        POWERSHELL_TELEMETRY_OPTOUT: process.env.POWERSHELL_TELEMETRY_OPTOUT ?? "1",
         WSLENV: [process.env.WSLENV, "LINES/u"].filter(Boolean).join(":"),
         // Python 3.13's Windows pyrepl loses non-BMP input. Limit this workaround
         // to terminal children and respect an explicitly selected REPL.
@@ -430,7 +417,7 @@ export class TerminalRuntime {
         exitCode: null,
         logPath: join(this.outputDirectory, `${id}.log`),
         keepLog: false,
-        decoder: new TextDecoder(),
+        decoder: new TerminalDecoder(),
         waiters: new Set(),
       };
       this.sessions.set(id, session);
@@ -500,6 +487,7 @@ export class TerminalRuntime {
       settleOutput: boolean;
       polling: boolean;
       interruptSent?: boolean;
+      inputSent?: boolean;
       update?: (output: TerminalOutput) => void;
     },
   ): Promise<TerminalOutput> {
@@ -512,6 +500,14 @@ export class TerminalRuntime {
     );
     const deadline = performance.now() + yieldMs;
     let quietDeadline: number | undefined;
+    // A display budget can discard a prompt or add a truncation marker.
+    // Track visible text independently so max_output_tokens=0 still settles.
+    let printedVisible = false;
+    const append = (bytes: Buffer) => {
+      const text = session.decoder.decode(bytes);
+      if (text) printedVisible ||= hasVisibleTerminalText(text);
+      output.append(Buffer.from(text));
+    };
     let pendingStdinBytes = 0;
     let lastOutputUpdate = -Infinity;
     let lastHeartbeat = performance.now();
@@ -555,6 +551,7 @@ export class TerminalRuntime {
         original_token_count: Math.ceil(output.originalBytes / 4),
       };
       if (output.truncated) details.truncated = true;
+      if (options.inputSent !== undefined) details.input_sent = options.inputSent;
       if (session.keepLog && logAvailable) details.full_output_path = session.logPath;
       if (session.keepLog && session.logTruncated) details.log_truncated = true;
       if (cancelled) details.cancelled = true;
@@ -609,18 +606,18 @@ export class TerminalRuntime {
         const inputDrained = pendingStdinBytes > 0 && !poll.pending_stdin_bytes;
         pendingStdinBytes = poll.pending_stdin_bytes ?? 0;
         logAvailable = poll.log_available;
-        session.logTruncated ||= poll.log_truncated;
+        session.logTruncated = poll.log_truncated;
         const head = Buffer.from(poll.head, "base64");
         const tail = Buffer.from(poll.tail, "base64");
         output.originalBytes += poll.original_bytes;
-        output.append(Buffer.from(session.decoder.decode(head, { stream: true })));
+        append(head);
         if (poll.omitted_bytes) {
           output.omit(poll.omitted_bytes);
-          session.decoder = new TextDecoder();
+          session.decoder = new TerminalDecoder(poll.tail_osc ?? "");
           let start = 0;
           while (start < tail.length && (tail[start] & 0xc0) === 0x80) start++;
-          output.append(Buffer.from(session.decoder.decode(tail.subarray(start), { stream: true })));
-        } else output.append(Buffer.from(session.decoder.decode(tail, { stream: true })));
+          append(tail.subarray(start));
+        } else append(tail);
         session.exitCode = poll.exit_code ?? session.exitCode;
         if (poll.failure) {
           pollFailures.push(poll.failure);
@@ -640,7 +637,7 @@ export class TerminalRuntime {
         // Screen controls alone are not a prompt. Settle only visible TTY output;
         // an explicit yield window still collects slow or multi-burst responses.
         if (pendingStdinBytes > 0) quietDeadline = undefined;
-        else if (settleOutput && (poll.original_bytes > 0 || inputDrained) && output.text.trim()) quietDeadline = now + 100;
+        else if (settleOutput && (poll.original_bytes > 0 || inputDrained) && printedVisible) quietDeadline = now + TTY_PAUSE_MS;
         updatePending ||= poll.original_bytes > 0;
         if (update) {
           if (updatePending && now - lastOutputUpdate >= 100) {
@@ -653,7 +650,12 @@ export class TerminalRuntime {
           }
         }
         if (session.closing) continue;
-        if (now >= deadline || now >= (quietDeadline ?? Infinity) || session.pendingInterrupts > 0 || (polling && session.pendingInputs > 0) || signal?.aborted) return await finalize({ cancelled: signal?.aborted });
+        if (now >= deadline || now >= (quietDeadline ?? Infinity) || signal?.aborted) return await finalize({ cancelled: signal?.aborted });
+        if (session.pendingInterrupts > 0 || (polling && session.pendingInputs > 0)) {
+          const partial = await finalize();
+          partial.preempted = true;
+          return partial;
+        }
         // Re-arm when the poll introduces an earlier exit, quiet or update deadline.
         if (waitUntil > Math.min(session.exitDeadline ?? Infinity, quietDeadline ?? Infinity, nextUpdateDeadline())) continue;
         await wait.promise;
@@ -772,7 +774,15 @@ export class TerminalRuntime {
     if (options.interrupt && options.chars) {
       throw new Error("Use interrupt=true without chars, or supply chars for input.");
     }
+    // The native pipe backend treats a single ETX as termination, and
+    // a TTY can interpret an embedded ETX as Ctrl+C before the app sees it.
+    if (options.interrupt === false && options.chars?.includes("\x03")) {
+      throw new Error("interrupt=false conflicts with a Ctrl+C character in chars. No input was sent. To interrupt, use interrupt=true without chars.");
+    }
     const chars = options.interrupt ? "\u0003" : (options.chars ?? "");
+    if (chars.length > 1 && chars.includes("\x03")) {
+      throw new Error("Send Ctrl+C separately with interrupt=true. No input was sent.");
+    }
     validateUnicode(chars, "chars");
     const session = this.sessions.get(options.session_id);
     if (!session) return this.completedResult(options.session_id, started, chars);
@@ -780,12 +790,15 @@ export class TerminalRuntime {
     const defaultWait = DEFAULT_IO_WAIT_MS[chars ? "input" : session.tty ? "tty" : "pipe"];
     const yieldMs = Math.min(MAX_WAIT_MS, Math.max(0, options.yield_time_ms ?? defaultWait));
     const deadline = started + yieldMs;
-    // A zero-wait pure poll yields immediately when another caller already owns this session's lock,
-    // without queuing behind a long collector or draining bytes after its budget expired.
-    if (!chars && yieldMs === 0 && this.locks.has(session.id)) {
-      return emptyRunningOutput(session.id, started);
-    }
     const interrupt = chars === "\u0003";
+    const busy = (): TerminalOutput => ({
+      ...emptyRunningOutput(session.id, started),
+      read_in_progress: true,
+      ...(chars && !interrupt && { input_sent: false }),
+    });
+    // A zero-wait input must never be sent later to a different prompt.
+    // Ctrl+C keeps its preemptive path even while another call owns the lock.
+    if (yieldMs === 0 && !interrupt && this.locks.has(session.id)) return busy();
     let pendingInput = chars.length > 0;
     // Input yields older pure polls; Ctrl+C also yields command-response waits.
     // Ticket counts preserve other queued inputs when one caller cancels.
@@ -806,11 +819,8 @@ export class TerminalRuntime {
     let lockSignal = options.signal;
     if (contended) {
       const lockTimeout = new AbortController();
-      const lockBudgetMs = chars && (options.yield_time_ms === undefined || options.yield_time_ms === 0)
-        ? DEFAULT_WAIT_MS
-        : Math.max(0, deadline - performance.now());
-      lockDeadline = performance.now() + lockBudgetMs;
-      lockTimer = setTimeout(() => lockTimeout.abort(LOCK_WAIT_TIMEOUT), lockBudgetMs);
+      lockDeadline = interrupt && yieldMs === 0 ? started + DEFAULT_WAIT_MS : deadline;
+      lockTimer = setTimeout(() => lockTimeout.abort(LOCK_WAIT_TIMEOUT), Math.max(0, lockDeadline - performance.now()));
       lockSignal = options.signal ? AbortSignal.any([options.signal, lockTimeout.signal]) : lockTimeout.signal;
     }
     try {
@@ -828,21 +838,23 @@ export class TerminalRuntime {
         session.lastUsed = performance.now();
         try {
           let interruptSent = false;
+          let inputSent: boolean | undefined;
           if (chars) {
             const written = await this.request<boolean>({ op: "write", session_id: session.id, chars });
+            if (!interrupt) inputSent = written;
             interruptSent = interrupt && written;
             // Only pipe Ctrl+C confirms process-tree termination. A TTY may handle it and continue.
             if (interruptSent && !session.tty) session.terminationReason = "ctrl_c";
           }
-          const collectDeadline = !chars || options.yield_time_ms !== undefined ? deadline : performance.now() + yieldMs;
-          if (collectDeadline > performance.now()) {
+          if (deadline > performance.now()) {
             options.update?.(emptyRunningOutput(session.id, started, interruptSent));
           }
-          const collectMs = Math.max(0, collectDeadline - performance.now());
+          const collectMs = Math.max(0, deadline - performance.now());
           return await this.collect(session, started, collectMs, options.max_output_tokens, options.signal, {
             settleOutput: session.tty && options.yield_time_ms === undefined,
             polling: !chars,
             interruptSent,
+            inputSent,
             update: options.update,
           });
         } finally {
@@ -852,9 +864,9 @@ export class TerminalRuntime {
       });
     } catch (error) {
       if (error === LOCK_WAIT_TIMEOUT && !options.signal?.aborted) {
-        if (chars) throw new Error(`Timed out waiting for terminal session ${session.id}; no input was sent.`);
         if (this.sessions.get(session.id) !== session) return this.completedResult(session.id, started, chars);
-        return emptyRunningOutput(session.id, started);
+        if (interrupt) throw new Error(`Timed out waiting for terminal session ${session.id}. Ctrl+C was not sent.`);
+        return busy();
       }
       throw error;
     } finally {
@@ -866,15 +878,15 @@ export class TerminalRuntime {
   private completedResult(id: number, started: number, chars = ""): TerminalOutput {
     const completed = this.completed.get(id);
     if (!completed) throw this.unknownSession(id);
-    const status = completed.exitCode === null ? "was closed" : `exited with code ${completed.exitCode}`;
-    if (completed.exitCode === null || (chars && chars !== "\u0003")) {
-      throw new Error(`Terminal session ${id} ${status}. Start a new command with exec_command.`);
+    if (completed.exitCode === null) {
+      throw new Error(`Terminal session ${id} was closed. Start a new command with exec_command.`);
     }
     return {
       wall_time_seconds: wallSeconds(started),
       output: "",
       exit_code: completed.exitCode,
       original_token_count: 0,
+      ...(chars && chars !== "\u0003" && { input_sent: false }),
       ...(completed.terminationReason ? { termination_reason: completed.terminationReason } : {}),
       ...(completed.fullOutputPath ? { full_output_path: completed.fullOutputPath } : {}),
       ...(completed.logTruncated ? { log_truncated: true } : {}),

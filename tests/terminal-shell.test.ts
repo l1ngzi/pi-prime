@@ -205,7 +205,9 @@ for (const missing of ["helper", "shell", "helper and shell"]) {
 test("head/tail budgets keep UTF-8 and line boundaries and support zero output", () => {
   const output = new OutputBuffer(101);
   output.append(Buffer.from("HEAD 中文😀" + "数据😀".repeat(100) + " 中文😀TAIL"));
-  assert.equal(output.retainedBytes, 101);
+  // Both ends stop before a split code point. The marker counts too.
+  assert.equal(output.retainedBytes, 96);
+  assert.equal(Buffer.byteLength(output.text), output.retainedBytes);
   assert.equal(output.truncated, true);
   assert.match(output.text, /^HEAD.*output truncated.*TAIL$/s);
   assert.ok(!output.text.includes("�"));

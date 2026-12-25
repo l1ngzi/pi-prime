@@ -7,6 +7,7 @@ import { stripVTControlCharacters } from "node:util";
 import { Type } from "typebox";
 import { createAgentSession, createCodemodeExtension, DefaultResourceLoader, initTheme, SessionManager, SettingsManager, ToolExecutionComponent, type AgentToolResult } from "@earendil-works/pi-coding-agent";
 import { artifactsRoot } from "../src/artifacts.ts";
+import { nestedOutcome } from "../src/codemode/receipt.ts";
 import edit from "../src/edit.ts";
 import { editSession } from "../src/edit-history.ts";
 import read from "../src/read.ts";
@@ -16,6 +17,17 @@ import { alive, createTerminalWorkspace, node, shell, windows } from "./terminal
 
 const { cwd } = await createTerminalWorkspace();
 process.env.PI_CODING_AGENT_DIR = join(cwd, "agent");
+
+test("Code Mode distinguishes a partial log from clipped output after a failed command", () => {
+  for (const log_truncated of [false, true]) {
+    const terminal = { output: "", original_token_count: 100, wall_time_seconds: 1, exit_code: 7,
+      truncated: true, full_output_path: "job.log", log_truncated };
+    const label = nestedOutcome("terminal_io", {
+      result: { content: [], details: terminal, structuredContent: terminal }, isError: true,
+    }, new Set());
+    assert.equal(label, "command exited with code 7. " + (log_truncated ? "Partial log" : "Full output") + ": job.log");
+  }
+});
 
 test("failed commands and their final poll attach project excerpts through Pi's read hooks", async () => {
   const agentDir = join(cwd, "agent-check");
@@ -277,6 +289,16 @@ test("pi-prime integration preserves running terminals and referenced logs acros
     const silentDetach = await codemode.execute("silent-detach", { code: 'await tools.exec_command({cmd:"exit 0",detach:true});' });
     assert.match(JSON.stringify(silentDetach.content), /detached PID \d+\. Live log/);
     assert.doesNotMatch(JSON.stringify(silentDetach.content), /exit undefined|terminal_io/);
+    const live = await codemode.execute("poll-several-times", { code: `
+      const { session_id } = await tools.exec_command({cmd:${JSON.stringify(node("console.log('READY');setInterval(()=>{},1000)"))},yield_time_ms:0});
+      for(let i=0;i<4;i++) await tools.terminal_io({session_id,yield_time_ms:100});
+      return { id:session_id, reads:4 };
+    ` });
+    assert.equal(live.isError, undefined, JSON.stringify(live.content));
+    const liveId = JSON.parse((live.content[1] as {text:string}).text).id;
+    assert.ok(liveId);
+    await sessionsTool.execute("close-test-polls", { action:"close", session_id:liveId });
+    assert.equal(JSON.stringify(live.content).match(/process still running/g)?.length, 1);
     for (const exitCode of [0, 7]) {
       const finished = await codemode.execute("poll-to-exit-" + exitCode, { code:
         "const job = await tools.exec_command(" + JSON.stringify({ cmd: "exit " + exitCode, yield_time_ms: 0 }) + ");\n" +

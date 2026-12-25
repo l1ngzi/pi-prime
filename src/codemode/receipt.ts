@@ -175,11 +175,21 @@ export const READ_ONLY_TOOLS = new Set(["read", "session_recall", "tool_search"]
 /** One recovery receipt per call; a normal poll's consumed output survives a later script error. */
 export async function nestedReport(calls: readonly NestedCall[], failed: boolean, visible: string): Promise<string | undefined> {
 	const shown = (text: string) => Boolean(text) && (visible.includes(text) || visible.includes(JSON.stringify(text).slice(1, -1)));
+	// Ordinary success receipts describe live jobs. Keep one current pointer
+	// per job, but never merge recovery, interruption or late outcomes.
+	const latest = new Map<number, NestedCall>();
+	const routine = (call: NestedCall) => call.running && call.status === "ok" && !call.late &&
+		call.terminal?.session_id && !call.terminal.cancelled && !call.terminal.preempted && !call.terminal.interrupt_sent &&
+		!call.terminal.stdin_pending_bytes && !call.terminal.read_in_progress && call.terminal.input_sent !== false;
+	if (!failed) {
+		for (const call of calls) if (routine(call)) latest.set(call.terminal!.session_id!, call);
+	}
 	const records = calls.flatMap((call, index) => {
 		const recover = failed || call.late;
-		if (!recover && call.status && !call.running && !call.terminal?.detached_pid) return [];
+		if (!recover && call.status && !call.running && !call.terminal?.detached_pid && call.terminal?.input_sent !== false) return [];
 		const id = call.id ?? String(index + 1);
 		const terminalShown = Boolean(call.terminal && shown(JSON.stringify(call.terminal)));
+		if (!recover && call.terminal?.session_id && routine(call) && latest.get(call.terminal.session_id) !== call) return [];
 		if (!recover && (!call.summary || shown(call.summary) || terminalShown)) return [];
 		if (call.status === "ok" && !call.summary && !call.terminal && READ_ONLY_TOOLS.has(call.name)) return [];
 		const state = call.running && call.terminal?.cancelled ? "wait stopped" : call.status ?? "outcome unknown";
@@ -190,7 +200,10 @@ export async function nestedReport(calls: readonly NestedCall[], failed: boolean
 			summary = summary?.replace(/ (?:Full output|Partial log): .+$/, "");
 		}
 		const label = `- ${call.name} [${id}] (${state})${summary ? `: ${summary}` : ""}`;
-		if (!recover || !call.terminal || terminalShown || (!call.terminal.output && !call.terminal.full_output_path)) return [label];
+		const hasState = Boolean(call.terminal && (call.terminal.output || call.terminal.full_output_path
+			|| call.terminal.input_sent !== undefined || call.terminal.read_in_progress
+			|| call.terminal.preempted || call.terminal.interrupt_sent || call.terminal.stdin_pending_bytes));
+		if (!recover || !call.terminal || terminalShown || !hasState) return [label];
 		const { output, ...status } = call.terminal;
 		const omitOutput = Boolean(output && shown(output));
 		return [`${label}\n${JSON.stringify(status)}${output && !omitOutput ? `\n${output}` : ""}`];
@@ -221,14 +234,24 @@ export function nestedOutcome(name: string, outcome: Pick<NestedOutcome, "result
 		if (terminal.detached_pid !== undefined) {
 			return `detached PID ${terminal.detached_pid}. Live log: ${terminal.full_output_path}`;
 		}
+		const log = terminal.full_output_path ? ` ${terminal.log_truncated ? "Partial log" : "Full output"}: ${terminal.full_output_path}` : "";
 		if (terminal.session_id !== undefined) {
-			const state = terminal.cancelled ? "wait stopped; process may still be running" : "process still running";
+			if (terminal.read_in_progress) return `Another call is collecting output from #${terminal.session_id}. ${terminal.input_sent === false ? "No input was sent." : "This call did not read it."}`;
+			if (terminal.input_sent === false) {
+				const poll = terminalNextStep("terminal_io", `{session_id:${terminal.session_id}}`, direct);
+				return `process exited before input was sent; output is still draining. ${poll}${log}`;
+			}
+			const state = terminal.cancelled ? "wait stopped; process may still be running" : terminal.preempted ? "wait yielded to pending input" : "process still running";
+			const input = terminal.input_sent && (terminal.cancelled || terminal.preempted) ? " The terminal accepted the input. Do not resend it." : "";
 			const poll = terminalNextStep("terminal_io", `{session_id:${terminal.session_id}}`, direct);
 			const close = terminal.cancelled ? " " + terminalNextStep("terminal_sessions", `{action:"close",session_id:${terminal.session_id}}`, direct, " if you no longer need this session") : "";
-			return `${state}. ${poll}${close}${terminal.full_output_path ? ` ${terminal.log_truncated ? "Partial log" : "Full output"}: ${terminal.full_output_path}` : ""}`;
+			return `${state}.${input} ${poll}${close}${log}`;
+		}
+		if (terminal.input_sent === false) {
+			return `process exited with code ${terminal.exit_code} before input was sent.${log}`;
 		}
 		if (terminal.exit_code === 0) return;
-		return `command ${terminal.termination_reason === "ctrl_c" ? "interrupted, " : ""}exited with code ${terminal.exit_code}${terminal.full_output_path ? `. Full output: ${terminal.full_output_path}` : ""}`;
+		return `command ${terminal.termination_reason === "ctrl_c" ? "interrupted, " : ""}exited with code ${terminal.exit_code}${log ? "." + log : ""}`;
 	}
 	if (!outcome.isError) return;
 	const message = outcome.result.content.find(part => part.type === "text")?.text.trim();

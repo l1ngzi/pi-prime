@@ -208,7 +208,7 @@ Recovery covers scripts using only `read`, `edit` and `write`. It stops on an un
 
 ## Installation & Updates
 
-**New in 0.1.38** — One command installs the native terminal, even with npm install scripts disabled. npm selects the helper for your operating system and CPU.
+**New in 0.1.39** — Full Pi 1.11–1.12 compatibility (including `gemini-helium`, `directCallError`, and clean Unicode/`@` image paths) alongside faster, safer interactive terminal rendering, structured contention/unsent-input receipts, and atomic `read(forEdit)`.
 
 **Windows upgrades from before 0.1.34** — If a previous version installed the filesystem service, run `/terminal fs uninstall` in that version before updating. The update leaves existing services untouched.
 

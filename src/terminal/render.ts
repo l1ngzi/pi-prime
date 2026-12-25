@@ -92,6 +92,8 @@ export function statusLine(output: TerminalOutput, theme: Theme, options?: { liv
   let status: string;
   if (output.detached_pid !== undefined) {
     status = theme.fg("success", `↗ detached · PID ${output.detached_pid}`);
+  } else if (output.read_in_progress && output.session_id !== undefined) {
+    status = theme.fg(sessionColor(output.session_id), `${glyph} #${output.session_id} busy`);
   } else if (output.session_id !== undefined) {
     status = theme.fg(sessionColor(output.session_id), `${glyph} #${output.session_id} running`);
   } else if (output.termination_reason === "ctrl_c") {
@@ -107,10 +109,15 @@ export function statusLine(output: TerminalOutput, theme: Theme, options?: { liv
     : seconds(output.wall_time_seconds);
   const hasVisibleOutput = Boolean(output.output.trim());
   let line = status + theme.fg("dim", ` · ${elapsed}`);
-  if (live && output.session_id !== undefined && !hasVisibleOutput && !output.truncated && !output.stdin_pending_bytes && !output.interrupt_sent) {
+  if (output.read_in_progress) {
+    line += theme.fg("dim", " · another call is collecting output · nothing read");
+  } else if (live && output.session_id !== undefined && !hasVisibleOutput && !output.truncated && !output.stdin_pending_bytes && !output.interrupt_sent) {
     line += theme.fg("dim", " · waiting for output…");
   }
   if (output.interrupt_sent && !output.termination_reason) line += theme.fg("dim", " · Ctrl+C sent");
+  if (output.input_sent === false) line += theme.fg("warning", " · input not sent");
+  if (output.input_sent) line += theme.fg("dim", " · terminal accepted input");
+  if (output.preempted) line += theme.fg("dim", " · wait yielded to pending input");
   if (output.cancelled) line += theme.fg("dim", " · wait cancelled");
   if (output.stdin_pending_bytes) line += theme.fg("dim", ` · ${output.stdin_pending_bytes} stdin bytes pending`);
   if (output.truncated) line += theme.fg("dim", ` · truncated (~${(output.original_token_count / 1000).toFixed(1)}k tokens)`);
@@ -192,7 +199,7 @@ export const execRenderers = {
 export const ioRenderers = {
   renderShell: "self" as const,
   renderCall(args: Args | undefined, theme: Theme, context: Context): Component {
-    const action = args?.interrupt || args?.chars === "\x03" ? "interrupt" : args?.chars ? "send input" : "collect output";
+    const action = args?.interrupt || (args?.interrupt !== false && args?.chars === "\x03") ? "interrupt" : args?.chars ? "send input" : "collect output";
     const wait = args?.yield_time_ms ? ` · up to ${seconds(args.yield_time_ms / 1000)}` : "";
     const title = sessionTag(theme, args?.session_id) + theme.fg("muted", ` ${args?.chars ? "›" : "⋯"} ${action}`) + theme.fg("dim", wait);
     return call(new Text(title, 0, 0), theme, context);
@@ -200,7 +207,12 @@ export const ioRenderers = {
   renderResult(result: AgentToolResult<unknown>, options: ToolRenderResultOptions, theme: Theme, context: Context): Component {
     const output = result.details;
     const input = context.args?.chars ?? "";
-    if (!input && !options.isPartial && !context.isError && isOutput(output) && output.session_id !== undefined && !output.output.trim() && !output.stdin_pending_bytes && !output.interrupt_sent && !output.cancelled && !output.truncated && !output.full_output_path) {
+    if (isOutput(output) && output.read_in_progress && output.session_id !== undefined) {
+      context.state.call?.clear();
+      const note = output.input_sent === false ? theme.fg("warning", " · input not sent") : "";
+      return new Text(sessionTag(theme, output.session_id) + theme.fg("dim", " · another call is collecting output") + note, 1, 0);
+    }
+    if (!input && !options.isPartial && !context.isError && isOutput(output) && output.session_id !== undefined && !output.output.trim() && !output.stdin_pending_bytes && !output.interrupt_sent && !output.cancelled && !output.preempted && !output.truncated && !output.full_output_path) {
       context.state.call?.clear();
       return new Text(sessionTag(theme, output.session_id) + theme.fg("dim", ` ⋯ no new output · ${seconds(output.wall_time_seconds)} · running`), 1, 0);
     }

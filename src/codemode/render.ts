@@ -49,7 +49,7 @@ export function formatNestedCall(call: Call, theme: Theme): Call {
 	if (call.name === "terminal_io") {
 		const { session_id, chars, interrupt } = parseArgs(call.args);
 		if (typeof session_id === "number" && Number.isSafeInteger(session_id) && session_id > 0) {
-			const args = interrupt || chars === "\x03" ? "^C interrupt"
+			const args = interrupt || (interrupt !== false && chars === "\x03") ? "^C interrupt"
 				: typeof chars === "string" && chars ? `› ${stripVTControlCharacters(formatKeys(chars, theme, true)).trimEnd()}`
 				: "⋯ collect output";
 			return { ...call, name: sessionTag(theme, session_id), args };

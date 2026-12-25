@@ -3,7 +3,7 @@ import {
 	type AssistantMessage, type TextContent, type ThinkingContent, type ToolCall,
 } from "@earendil-works/pi-ai";
 import { isRecord } from "../utils.ts";
-import { canonicalJson, geminiMajorVersion, stepText, type ChatModel, type Snapshot } from "./types.ts";
+import { canonicalJson, isGemini3OrLater, stepText, type ChatModel, type Snapshot } from "./types.ts";
 
 type OpenThinkingBlock = { index: number; closed?: boolean; kind: "thinking"; block: ThinkingContent };
 type OpenTextBlock = { index: number; closed?: boolean; kind: "text"; block: TextContent };
@@ -399,7 +399,7 @@ export function checkSnapshotReadiness(
 	if (effectiveStatus === "requires_action" && !callSteps.length) {
 		return "reported requires_action without any function call";
 	}
-	const needsSig = (geminiMajorVersion(model) ?? 0) >= 3;
+	const needsSig = isGemini3OrLater(model);
 	if (!blocks.size) {
 		for (const step of callSteps) {
 			if (!step.id || !step.name) return "snapshot omitted function call identity";

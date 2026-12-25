@@ -29,6 +29,7 @@ use tokio::task::JoinHandle;
 pub(super) struct State {
     pub(super) pending: output::Output,
     pub(super) pending_stdin_bytes: usize,
+    pub(super) pipe_pending: Vec<Vec<u8>>,
     pub(super) script: ScriptFile,
     pub(super) log: output::BoundedUtf8Log<File>,
     pub(super) exit_code: Option<i32>,
@@ -49,13 +50,46 @@ impl State {
         }
     }
 
+    fn push_locked(&mut self, bytes: &[u8]) -> bool {
+        if bytes.is_empty() {
+            return false;
+        }
+        let notify = self.pending.original_bytes == 0;
+        self.write_log_chunk(bytes);
+        self.pending.push(bytes);
+        notify
+    }
+
+    fn flush_pipe(&mut self, slot: usize) -> bool {
+        let trailing = std::mem::take(&mut self.pipe_pending[slot]);
+        self.push_locked(&trailing)
+    }
+
     pub(super) fn push(state: &Arc<Mutex<Self>>, id: u64, bytes: &[u8]) {
+        let notify = state.lock().unwrap().push_locked(bytes);
+        if notify {
+            wake(id);
+        }
+    }
+
+    pub(super) fn push_pipe_chunk(state: &Arc<Mutex<Self>>, id: u64, slot: usize, chunk: &[u8]) {
         let notify = {
             let mut state = state.lock().unwrap();
-            let notify = state.pending.original_bytes == 0;
-            state.write_log_chunk(bytes);
-            state.pending.push(bytes);
-            notify && !bytes.is_empty()
+            let mut combined = std::mem::take(&mut state.pipe_pending[slot]);
+            let notify = if combined.is_empty() {
+                let complete = output::utf8_floor_boundary(chunk, chunk.len());
+                let notify = state.push_locked(&chunk[..complete]);
+                combined.extend_from_slice(&chunk[complete..]);
+                notify
+            } else {
+                combined.extend_from_slice(chunk);
+                let complete = output::utf8_floor_boundary(&combined, combined.len());
+                let notify = state.push_locked(&combined[..complete]);
+                combined.drain(..complete);
+                notify
+            };
+            state.pipe_pending[slot] = combined;
+            notify
         };
         if notify {
             wake(id);
@@ -65,6 +99,19 @@ impl State {
     pub(super) fn reader_closed(state: &Arc<Mutex<Self>>, id: u64) {
         {
             let mut state = state.lock().unwrap();
+            state.readers -= 1;
+            if state.readers == 0 {
+                state.pending.finish();
+                state.finish_log();
+            }
+        }
+        wake(id);
+    }
+
+    pub(super) fn reader_closed_slot(state: &Arc<Mutex<Self>>, id: u64, slot: usize) {
+        {
+            let mut state = state.lock().unwrap();
+            state.flush_pipe(slot);
             state.readers -= 1;
             if state.readers == 0 {
                 state.pending.finish();
@@ -149,42 +196,46 @@ pub(super) struct Session {
     pub(super) readers: Vec<JoinHandle<()>>,
 }
 
+const LOG_TAIL_RESERVE: usize = 64 * 1024;
+
 impl Session {
     pub(super) fn write(&mut self, chars: &str) -> Result<bool> {
-        if self.state.lock().unwrap().exit_code.is_some() {
-            // A late interrupt is a no-op; the caller can still collect unread output.
-            if chars == "\u{3}" {
-                return Ok(false);
-            }
-            bail!("process has already exited");
+        let mut state = self.state.lock().unwrap();
+        if state.exit_code.is_some() {
+            // No input was sent. The caller can still drain the final diagnostic.
+            return Ok(false);
         }
         match &mut self.backend {
             Backend::Tty(tty) => {
                 let bytes = chars.as_bytes().to_vec();
-                let mut state = self.state.lock().unwrap();
                 state.pending_stdin_bytes += bytes.len();
                 if let Err(error) = tty.writer.try_send(bytes) {
                     state.pending_stdin_bytes -= chars.len();
                     return Err(error.into());
                 }
+                Ok(true)
             }
-            Backend::Pipe(job) if chars == "\u{3}" => return Ok(job.terminate()?),
+            Backend::Pipe(job) if chars == "\u{3}" => {
+                drop(state);
+                Ok(job.terminate()?)
+            }
             Backend::Pipe(_) => {
                 bail!(
                     "stdin is closed. Use interrupt=true to stop this session, or start with tty=true for interactive input."
                 )
             }
         }
-        Ok(true)
     }
 
     pub(super) fn poll(&self) -> Value {
         let mut state = self.state.lock().unwrap();
         let pending = state.pending.take();
+        let tail_osc = pending.tail_osc();
         let tail: Vec<u8> = pending.tail.into_iter().collect();
         json!({
             "head": output::encode_base64(&pending.head),
             "tail": output::encode_base64(&tail),
+            "tail_osc": tail_osc,
             "omitted_bytes": pending.omitted_bytes,
             "original_bytes": pending.original_bytes,
             "pending_stdin_bytes": state.pending_stdin_bytes,
@@ -217,6 +268,10 @@ impl Session {
             reader.abort();
         }
         let mut state = self.state.lock().unwrap();
+        for slot in 0..state.pipe_pending.len() {
+            state.flush_pipe(slot);
+        }
+        state.pending.finish();
         state.finish_log();
         state.script.remove();
         Ok(json!({"termination_requested": termination_requested, "exit_code": exit_code}))
@@ -236,16 +291,22 @@ pub(super) fn read_pipe<R: AsyncRead + Unpin + Send + 'static>(
     state: Arc<Mutex<State>>,
     id: u64,
 ) -> JoinHandle<()> {
+    // Store partial UTF-8 bytes inside State so Session::close can flush them
+    // even when aborting a reader whose pipe is still held open by a descendant.
+    let slot = {
+        let mut state = state.lock().unwrap();
+        state.pipe_pending.push(Vec::new());
+        state.pipe_pending.len() - 1
+    };
     tokio::spawn(async move {
         let mut buffer = [0u8; 8192];
-        loop {
-            match reader.read(&mut buffer).await {
-                Ok(0) => break,
-                Ok(count) => State::push(&state, id, &buffer[..count]),
-                Err(_) => break,
+        while let Ok(count) = reader.read(&mut buffer).await {
+            if count == 0 {
+                break;
             }
+            State::push_pipe_chunk(&state, id, slot, &buffer[..count]);
         }
-        State::reader_closed(&state, id);
+        State::reader_closed_slot(&state, id, slot);
     })
 }
 
@@ -306,7 +367,7 @@ fn finish_pipe_session(
     let state = Arc::new(Mutex::new(State {
         script,
         pending: output::Output::new(true),
-        log: output::BoundedUtf8Log::new(log.take(), MAX_LOG_BYTES),
+        log: output::BoundedUtf8Log::with_tail_reserve(log.take(), MAX_LOG_BYTES, LOG_TAIL_RESERVE),
         readers: if discard_stderr { 1 } else { 2 },
         ..State::default()
     }));
@@ -493,12 +554,16 @@ fn is_valid_direct_spec(spec: &direct::DirectExec) -> bool {
             .all(|(k, v)| is_direct_env_allowed(k, v.as_deref()))
 }
 
-pub(super) const NONINTERACTIVE_ENV: [(&str, &str); 4] = [
-    ("TERM", "dumb"),
-    ("NO_COLOR", "1"),
-    ("PAGER", "cat"),
-    ("GIT_PAGER", "cat"),
-];
+// Readline disables cursor editing with TERM=dumb even on a real PTY.
+// Keep pipes plain and avoid automatic pagers and colors in both modes.
+pub(super) fn shell_env(tty: bool) -> [(&'static str, &'static str); 4] {
+    [
+        ("TERM", if tty { "xterm" } else { "dumb" }),
+        ("NO_COLOR", "1"),
+        ("PAGER", "cat"),
+        ("GIT_PAGER", "cat"),
+    ]
+}
 
 pub(super) fn try_spawn_direct(
     shell: &Path,
@@ -580,7 +645,7 @@ pub(super) fn try_spawn_direct(
             .arg(&meta_json)
             .args(&spec.args)
             .current_dir(orig_cwd);
-        command.envs(NONINTERACTIVE_ENV);
+        command.envs(shell_env(false));
         return spawn_pipe_session(command, id, false, false, ScriptFile::default(), log).map(Some);
     }
 
@@ -596,7 +661,7 @@ pub(super) fn try_spawn_direct(
     }
 
     command.current_dir(&direct_cwd);
-    command.envs(NONINTERACTIVE_ENV);
+    command.envs(shell_env(false));
     for (k, v) in &spec.env {
         match v {
             Some(val) => {
@@ -663,7 +728,7 @@ fn spawn_pty_child(
     command.env_remove("BASH_ENV");
     command.args(args);
     command.cwd(spawn_cwd);
-    for (key, value) in NONINTERACTIVE_ENV {
+    for (key, value) in shell_env(true) {
         command.env(key, value);
     }
     let child = pair.slave.spawn_command(command)?;
@@ -683,6 +748,11 @@ fn start_tty_io(
         let writer_task = tokio::task::spawn_blocking(move || {
             let mut normalizer = windows_input::WindowsTtyInputNormalizer::default();
             while let Some(bytes) = stdin.rx.blocking_recv() {
+                // A standalone Enter is a key press, even after the caller
+                // submitted a previous answer with CR. Do this before chunking.
+                if bytes == b"\n" {
+                    normalizer = windows_input::WindowsTtyInputNormalizer::default();
+                }
                 for chunk in bytes.chunks(1024) {
                     if writer.write_all(&normalizer.normalize(chunk)).is_err()
                         || writer.flush().is_err()
@@ -743,7 +813,7 @@ fn spawn_tty_session(
     let state = Arc::new(Mutex::new(State {
         script,
         pending: output::Output::new(false),
-        log: output::BoundedUtf8Log::new(log.take(), MAX_LOG_BYTES),
+        log: output::BoundedUtf8Log::with_tail_reserve(log.take(), MAX_LOG_BYTES, LOG_TAIL_RESERVE),
         readers: 1,
         ..State::default()
     }));
@@ -827,7 +897,7 @@ fn spawn_shell_pipe_session(
         command
     };
     command.args(args).current_dir(spawn_cwd);
-    command.envs(NONINTERACTIVE_ENV);
+    command.envs(shell_env(false));
     spawn_pipe_session(command, id, false, false, script, log)
 }
 

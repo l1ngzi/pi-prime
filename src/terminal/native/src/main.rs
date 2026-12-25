@@ -307,6 +307,7 @@ fn clear_std_handle_inherit() -> Result<()> {
 
 #[cfg(windows)]
 fn init_utf8_console_shim() {
+    use std::io::IsTerminal;
     const CP_UTF8: u32 = 65001;
     // Both ConPTY and CREATE_NO_WINDOW consoles initialize their code page from the host system
     // OEMCP (e.g. 437 on English Windows, 936 on Chinese Windows). Switch the attached console
@@ -320,16 +321,25 @@ fn init_utf8_console_shim() {
         winapi::um::wincon::SetConsoleCP(CP_UTF8);
         winapi::um::wincon::SetConsoleOutputCP(CP_UTF8);
         SetConsoleCtrlHandler(Some(ignore_console_interrupt), 1);
+        // A detached host can pass down the ignore-Ctrl+C flag. Restore
+        // normal delivery for the new terminal's process tree. The custom
+        // handler above continues to protect only this waiting shim.
+        if std::io::stdin().is_terminal() {
+            SetConsoleCtrlHandler(None, 0);
+        }
     }
     let _ = clear_std_handle_inherit();
 }
 
 #[cfg(windows)]
 fn run_conpty_utf8_exec(shell: &OsStr, args: &[OsString]) -> ! {
+    use std::io::IsTerminal;
     init_utf8_console_shim();
+    // Pipe sessions also use this shim on non-UTF-8 Windows installations.
+    let tty = std::io::stdin().is_terminal();
     match std::process::Command::new(shell)
         .args(args)
-        .envs(session::NONINTERACTIVE_ENV)
+        .envs(session::shell_env(tty))
         .status()
     {
         Ok(status) => std::process::exit(status.code().unwrap_or(1)),
@@ -540,6 +550,52 @@ mod tests {
         assert_eq!(state.lock().unwrap().pending.head, b"\r");
     }
 
+    #[tokio::test]
+    async fn closing_session_flushes_pending_pipe_utf8_tail_once() -> Result<()> {
+        use tokio::io::AsyncWriteExt;
+        let path =
+            std::env::temp_dir().join(format!("pi-prime-pipe-tail-{}.log", std::process::id()));
+        let log_file = File::create(&path)?;
+        let state = Arc::new(Mutex::new(State {
+            pending: output::Output::new(true),
+            log: output::BoundedUtf8Log::new(Some(log_file), MAX_LOG_BYTES),
+            exit_code: Some(0),
+            readers: 1,
+            ..State::default()
+        }));
+        let (mut writer, reader) = tokio::io::duplex(64);
+        let handle = read_pipe(reader, Arc::clone(&state), 9);
+        writer.write_all(b"prefix\xe9").await?;
+        // Keep `writer` open to simulate a background descendant still holding stdout.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while state.lock().unwrap().pipe_pending[0].is_empty() {
+            assert!(std::time::Instant::now() < deadline);
+            tokio::task::yield_now().await;
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        let mut session = Session {
+            state: Arc::clone(&state),
+            backend: Backend::Pipe(Arc::new({
+                #[cfg(windows)]
+                {
+                    win::JobObject::create()?
+                }
+                #[cfg(unix)]
+                {
+                    unix::ProcessGroup::new(i32::MAX as u32)?
+                }
+            })),
+            readers: vec![handle],
+        };
+        session.close()?;
+        drop(writer);
+        let bytes = std::fs::read(&path)?;
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(bytes, b"prefix\xe9");
+        assert!(!state.lock().unwrap().log.truncated());
+        Ok(())
+    }
+
     #[test]
     fn error_bound_counts_unicode_characters() {
         let short = "中😀".repeat(MAX_ERROR_CHARS / 2);
@@ -620,6 +676,9 @@ mod tests {
         drop(stdin);
         assert!(session.write("closed").is_err());
         assert_eq!(session.poll()["pending_stdin_bytes"], 0);
+        session.state.lock().unwrap().exit_code = Some(28);
+        assert!(!session.write("late")?);
+        assert_eq!(session.poll()["exit_code"], 28);
         Ok(())
     }
 

@@ -157,8 +157,8 @@ impl Console {
 
         let mut pi: PROCESS_INFORMATION = unsafe { mem::zeroed() };
 
-        // Inherit the bridge environment. The UTF-8 shim applies the same
-        // non-interactive settings as pipe sessions before launching the shell.
+        // Inherit the bridge environment. The UTF-8 shim applies the TTY
+        // settings before launching the shell.
         let res = unsafe {
             CreateProcessW(
                 exe.as_ptr(),

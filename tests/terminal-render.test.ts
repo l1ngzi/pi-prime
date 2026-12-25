@@ -4,7 +4,8 @@ import { stripVTControlCharacters } from "node:util";
 import { initTheme, ToolExecutionComponent } from "@earendil-works/pi-coding-agent";
 import { visibleWidth } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
-import { execRenderers, ioRenderers } from "../src/terminal/render.ts";
+import { execRenderers, ioRenderers, statusLine } from "../src/terminal/render.ts";
+import { formatNestedCall, formatOutput } from "../src/codemode/render.ts";
 import type { TerminalOutput } from "../src/terminal/runtime.ts";
 
 const { createToolHtmlRenderer } = await import(new URL("../node_modules/@earendil-works/pi-coding-agent/dist/core/export-html/tool-renderer.js", import.meta.url).href);
@@ -202,4 +203,24 @@ test("live terminal cards animate spinner, show wait budget, avoid invisible-tok
   const secondIdx = narrowLines.findIndex(line => line.includes("  second"));
   assert.ok(firstIdx >= 0 && secondIdx === firstIdx + 1, JSON.stringify(narrowLines));
   fits(padded);
+});
+
+test("busy read_in_progress contention renders clearly in statusLine and Code Mode terminal cards", () => {
+  const busyPoll: TerminalOutput = {
+    wall_time_seconds: 0.2, output: "", session_id: 7, read_in_progress: true, original_token_count: 0,
+  };
+  const busyWrite: TerminalOutput = { ...busyPoll, input_sent: false };
+  const line = stripVTControlCharacters(statusLine(busyWrite, themeModule.theme));
+  assert.match(line, /#7 busy · 0\.2s · another call is collecting output · nothing read · input not sent/);
+  assert.doesNotMatch(line, /#7 running/);
+
+  const singleCard = stripVTControlCharacters(formatOutput(JSON.stringify(busyPoll), themeModule.theme));
+  assert.match(singleCard, /#7 busy · 0\.2s · another call is collecting output · nothing read/);
+  const arrayCards = stripVTControlCharacters(formatOutput(JSON.stringify([busyPoll, busyWrite]), themeModule.theme));
+  assert.match(arrayCards, /\[0\]  ◐ #7 busy · 0\.2s · another call is collecting output · nothing read/);
+  assert.match(arrayCards, /\[1\]  ◐ #7 busy · 0\.2s · another call is collecting output · nothing read · input not sent/);
+
+  const vetoed = formatNestedCall({ id: "veto-1", name: "terminal_io", args: JSON.stringify({ session_id: 7, chars: "\x03", interrupt: false }), status: "error" }, themeModule.theme);
+  assert.doesNotMatch(vetoed.args, /\^C interrupt/);
+  assert.match(vetoed.args, /\^C/);
 });

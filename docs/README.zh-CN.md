@@ -208,7 +208,7 @@ pi install npm:pi-prime
 
 ## 安装与更新
 
-**0.1.38 更新** — 一条安装命令即可启用原生终端。npm 按操作系统和 CPU 选择对应的程序，即使禁用安装脚本也能使用。
+**0.1.39 更新** — 完整适配 Pi 1.11–1.12（含 `gemini-helium`、`directCallError` 与干净的 Unicode/`@` 图片路径），同步升级交互式终端 ANSI 渲染与零阻塞缓冲、结构化锁竞争/未发送输入回执及原子化的 `read(forEdit)`。
 
 **从 0.1.34 之前的 Windows 版本升级** — 如果旧版装过文件系统服务，请先在旧版中执行 `/terminal fs uninstall`，再更新扩展。更新不会自动卸载已有服务。
 

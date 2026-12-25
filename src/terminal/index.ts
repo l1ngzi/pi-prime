@@ -17,7 +17,7 @@ import {
 const waitTime = (description: string) => Type.Optional(Type.Integer({ minimum: 0, description }));
 const budget = Type.Optional(Type.Integer({
   minimum: 0,
-  description: `Approximate per-call output budget (default ${DEFAULT_OUTPUT_TOKENS} tokens). Truncation keeps the head and tail. Use 0 for status only. Later polls skip output consumed by this call, even if omitted. Consult full_output_path for the log when available.`,
+  description: `Visible output budget including truncation markers (4 bytes/token, default ${DEFAULT_OUTPUT_TOKENS}, max 1 MiB). original_token_count includes controls. Keeps both ends when space permits. 0 discards collected output. Use terminal_sessions to check status without consuming output.`,
 }));
 const reloadKey = Symbol.for("pi-prime.terminal.reload");
 const processState = globalThis as typeof globalThis & {
@@ -48,6 +48,8 @@ function result(output: TerminalOutput) {
   let status: string;
   if (output.detached_pid !== undefined) {
     status = `Detached · PID ${output.detached_pid} · check readiness separately`;
+  } else if (output.read_in_progress) {
+    status = `Another call is collecting output · session_id=${output.session_id} · nothing read by this call`;
   } else if (output.session_id !== undefined) {
     const state = output.cancelled ? "Wait cancelled; session available" : "Running";
     status = `${state} · session_id=${output.session_id}`;
@@ -57,6 +59,9 @@ function result(output: TerminalOutput) {
     status = `Exit ${output.exit_code}`;
   }
   if (output.interrupt_sent && !output.termination_reason) status += " · Ctrl+C sent";
+  if (output.input_sent === false) status += output.read_in_progress ? " · input not sent" : " · process exited before input was sent";
+  if (output.input_sent) status += " · terminal accepted input";
+  if (output.preempted) status += " · wait yielded to pending input";
   if (output.stdin_pending_bytes) status += ` · ${output.stdin_pending_bytes} stdin bytes pending`;
   const display = getModelDisplay(output);
   const text = [
@@ -178,18 +183,18 @@ export default function betterTerminal(pi: ExtensionAPI): void {
     description: [
       "Exchange I/O with a managed command by session_id. Each call collects new output and returns exit_code on completion or session_id for further calls. Omit both chars and interrupt to poll.",
       "A TTY application may handle Ctrl+C and continue. Without a TTY, interruption forcibly terminates the managed process tree (termination_reason='ctrl_c'). Use the application's shutdown mechanism when cleanup matters.",
-      "cancelled=true applies only to this wait. Submitted input may already have taken effect. Resume polling with the same session_id. When available, consult full_output_path for output consumed before cancellation.",
+      "cancelled=true stops the wait. preempted=true yields to another input. Neither retracts queued input. With input_sent=true the terminal accepted your input. Resume polling with the same session_id without resending. When available, consult full_output_path for output consumed before cancellation.",
     ].join("\n"),
     promptSnippet: "Collect output, send input, or interrupt a terminal session",
     parameters: Type.Object({
       session_id: Type.Integer({ minimum: 1, maximum: Number.MAX_SAFE_INTEGER, description: "Managed session ID from exec_command, terminal_io, or terminal_sessions." }),
-      chars: Type.Optional(Type.String({ maxLength: 131_072, description: "TTY input. Append a newline to submit a line. stdin_pending_bytes counts bytes still queued for delivery." })),
-      interrupt: Type.Optional(Type.Boolean({ description: "Request Ctrl+C with chars omitted. interrupt_sent=true acknowledges the request. Check exit_code for completion. After exit, this call simply collects any remaining output and status." })),
+      chars: Type.Optional(Type.String({ maxLength: 131_072, description: "TTY input. Append a newline to submit a line. A standalone newline presses Enter. input_sent reports terminal acceptance. stdin_pending_bytes counts bytes still queued for delivery. Neither confirms the application processed the input." })),
+      interrupt: Type.Optional(Type.Boolean({ description: "Use true without chars to request Ctrl+C. A lone Ctrl+C also interrupts if this flag is omitted. Never mix Ctrl+C with other input. interrupt_sent confirms the request, exit_code confirms completion. After exit, this call simply collects any remaining output and status." })),
       yield_time_ms: waitTime([
-        `Output wait in milliseconds, capped at ${MAX_WAIT_MS}.`,
-        `Defaults to ${DEFAULT_IO_WAIT_MS.pipe} for pipe polls, ${DEFAULT_IO_WAIT_MS.tty} for TTY polls, and ${DEFAULT_IO_WAIT_MS.input} after input or an interrupt.`,
+        `Wait in milliseconds including time behind another call, capped at ${MAX_WAIT_MS}.`,
+        `Defaults to ${DEFAULT_IO_WAIT_MS.pipe} for pipe polls, ${DEFAULT_IO_WAIT_MS.tty} for TTY polls, and ${DEFAULT_IO_WAIT_MS.input} for input or an interrupt.`,
         "Only a default TTY wait can end early on a pause in visible output.",
-        "Set 0 to collect what is ready now.",
+        "Set 0 to collect immediately. If busy, read_in_progress=true means nothing was read or typed. Ctrl+C can preempt a wait.",
       ].join(" ")),
       max_output_tokens: budget,
     }, { additionalProperties: false }),

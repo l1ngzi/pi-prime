@@ -368,7 +368,9 @@ test("native output uses terminal head/tail truncation and retains the full byte
   assert.ok(short.full_output_path);
   assert.equal((await readFile(short.full_output_path, "utf8")).replaceAll("\r\n", "\n"), all.output);
   assert.equal(short.original_token_count, all.original_token_count);
-  assert.match(short.output, /output truncated/);
+  assert.ok(Buffer.byteLength(short.output) <= 5 * 4);
+  const [head, tail] = short.output.split("…");
+  assert.ok(head && tail && all.output.startsWith(head) && all.output.endsWith(tail));
   assert.deepEqual(r.list(), []);
   await r.dispose();
   assert.ok(existsSync(short.full_output_path));

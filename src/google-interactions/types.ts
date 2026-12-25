@@ -62,9 +62,17 @@ export function subcontent(blocks: (TextContent | ImageContent)[], vision: boole
 	return result;
 }
 
+const VERSIONLESS_GEMINI_3_PLUS = /^gemini-(?:helium|(?:pro|flash(?:-lite)?)-latest)(?:$|[^a-z0-9])/i;
+
 export function geminiMajorVersion(model: ChatModel): number | undefined {
 	const version = /gemini(?:-live)?-(\d+)/i.exec(model.id);
 	return version ? Number(version[1]) : undefined;
+}
+
+export function isGemini3OrLater(model: ChatModel): boolean {
+	const compat = model.compat as { requiresToolCallId?: boolean } | undefined;
+	if (compat?.requiresToolCallId !== undefined) return compat.requiresToolCallId;
+	return (geminiMajorVersion(model) ?? 0) >= 3 || VERSIONLESS_GEMINI_3_PLUS.test(normalizedModelKey(model.id));
 }
 
 const CLIENT_TOOL_SEARCH_MODELS = new Set([
