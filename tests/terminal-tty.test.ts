@@ -823,6 +823,53 @@ test("terminal capacity never evicts a live command", async () => {
   } finally { await runtime.dispose(); }
 });
 
+test("cancelling a launch during eviction prevents spawn and leaves the slot usable", async t => {
+  const runtime = new TerminalRuntime();
+  t.after(() => runtime.dispose());
+  const gate = join(cwd, randomUUID());
+  const initial = await runtime.exec({ cwd, yield_time_ms: 0, cmd: node(`
+    const timer = setInterval(() => {
+      if (require("node:fs").existsSync(${JSON.stringify(gate)})) clearInterval(timer);
+    }, 10);
+  `) });
+  assert.ok(initial.session_id);
+  await writeFile(gate, "");
+  const victim = runtime.sessions.get(initial.session_id)!;
+  const deadline = performance.now() + 10_000;
+  while (victim.exitCode === null && performance.now() < deadline) await delay(10);
+  assert.equal(victim.exitCode, 0);
+  for (let id = 1; id < 64; id++) {
+    runtime.sessions.set(id, { ...victim, id, exitCode: null });
+  }
+
+  const controller = new AbortController();
+  const reason = new Error("cancelled during eviction");
+  const close = runtime.close.bind(runtime);
+  const eviction = t.mock.method(runtime, "close", (id: number) => {
+    assert.equal(id, victim.id);
+    const closing = close(id);
+    controller.abort(reason);
+    return closing;
+  });
+  const updates: TerminalOutput[] = [];
+  await assert.rejects(runtime.exec({
+    cwd, cmd: node(""), yield_time_ms: 0, signal: controller.signal,
+    update: output => updates.push(output),
+  }), error => error === reason);
+  assert.equal(eviction.mock.callCount(), 1);
+  assert.deepEqual(updates, []);
+  assert.equal(runtime.list().length, 63);
+
+  const afterLaunch = new AbortController();
+  const retry = await runtime.exec({
+    cwd, cmd: node("setTimeout(() => {}, 30000)"), yield_time_ms: 0,
+    signal: afterLaunch.signal, update: () => afterLaunch.abort(),
+  });
+  assert.equal(retry.cancelled, true);
+  assert.ok(retry.session_id);
+  assert.equal(runtime.list().length, 64);
+});
+
 test("quiet exec and terminal_io emit live heartbeats while zero-yield stays silent and PYTHONUNBUFFERED defaults to 1", async t => {
   const runtime = new TerminalRuntime();
   t.after(() => runtime.dispose());

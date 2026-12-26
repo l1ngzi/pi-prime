@@ -346,8 +346,10 @@ export class TerminalRuntime {
     for (const wake of this.sessions.get(id)?.waiters ?? []) wake();
   }
 
-  private async request<T>(operation: Request): Promise<T> {
-    await this.ready;
+  private async request<T>(operation: Request, signal?: AbortSignal): Promise<T> {
+    await this.waitReady(signal);
+    // Honor cancellation up to dispatch, then wait for the bridge's reply.
+    signal?.throwIfAborted();
     if (this.stopped || this.failure) throw this.failure ?? new Error("terminal session has ended");
     const id = ++this.requestId;
     return new Promise<T>((resolve, reject) => {
@@ -399,11 +401,12 @@ export class TerminalRuntime {
         // A yielded command may have finished without anyone polling its output.
         this.pinSessionLog(victim);
         await this.close(victim.id);
+        signal?.throwIfAborted();
       }
       const id = this.allocId();
       const direct =
         !tty && process.env.PI_PRIME_FAST_PATH !== "0" ? (planDirectExec(cmd, cwd) ?? undefined) : undefined;
-      await this.request({ op: "spawn", session_id: id, cmd, cwd, tty, ...(direct ? { direct } : {}) });
+      await this.request({ op: "spawn", session_id: id, cmd, cwd, tty, ...(direct ? { direct } : {}) }, signal);
       const session: Session = {
         id,
         cmd,
