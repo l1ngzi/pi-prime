@@ -7,7 +7,7 @@ import { test } from "node:test";
 import { pathToFileURL } from "node:url";
 import { Check } from "typebox/value";
 import { createWriteToolDefinition, type ExtensionAPI, type ExtensionToolContext, type ToolDefinition } from "@earendil-works/pi-coding-agent";
-import { mutateFile } from "../src/file-contract.ts";
+import { beginFileRead, mutateFile } from "../src/file-contract.ts";
 import edit, { type Edit } from "../src/edit.ts";
 import { editSession } from "../src/edit-history.ts";
 import read from "../src/read.ts";
@@ -856,6 +856,37 @@ test("concurrent edits across hardlinks serialize via file identity", async t =>
 	releaseFirst();
 	await Promise.all([c1, c2]);
 	assert.deepEqual(createOrder, ["start-link", "end-link", "real"]);
+});
+
+test("a read through the real directory waits while an alias writer creates parent directories", async t => {
+	const { ctx } = await fixture(t, "");
+	const alias = join(ctx.cwd, "alias");
+	const real = join(ctx.cwd, "real");
+	await mkdir(real);
+	await symlink(real, alias, process.platform === "win32" ? "junction" : "dir");
+	const path = join(alias, "nested", "new.txt");
+	let markStarted!: () => void;
+	const started = new Promise<void>(resolve => { markStarted = resolve; });
+	let releaseWriter!: () => void;
+	const finish = new Promise<void>(resolve => { releaseWriter = resolve; });
+	const writer = mutateFile(path, async () => {
+		await mkdir(join(alias, "nested"));
+		markStarted();
+		await finish;
+		await writeFile(path, "complete");
+	});
+	await Promise.race([started, writer]);
+	const reader = beginFileRead(join(real, "nested", "new.txt"));
+	try {
+		assert.ok(reader.ready, "reader must wait for the active writer");
+		releaseWriter();
+		await reader.ready;
+		assert.equal(await readFile(reader.path, "utf8"), "complete");
+	} finally {
+		reader.release();
+		releaseWriter();
+		await writer;
+	}
 });
 
 test("a partial write failure reports uncertain file state instead of promising no changes", async t => {

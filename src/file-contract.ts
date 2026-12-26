@@ -1,5 +1,5 @@
 import { AsyncLocalStorage } from "node:async_hooks";
-import { constants, statSync, type BigIntStats, type Stats } from "node:fs";
+import { constants, realpathSync, statSync, type BigIntStats, type Stats } from "node:fs";
 import { open, writeFile, type FileHandle } from "node:fs/promises";
 import { basename, dirname, join, resolve } from "node:path";
 import { homedir } from "node:os";
@@ -51,8 +51,11 @@ function resolveLockKeysSync(path: string): string[] {
 	const tail = [basename(path)];
 	while (true) {
 		const anc = statSyncOrMissing(probe);
-		if (anc && anc.ino !== 0n) {
-			keys.add(`create:${anc.dev}:${anc.ino}:${normalizeKeySegment(tail.reverse().join("/"))}`);
+		if (anc?.isDirectory()) {
+			tail.reverse();
+			// mkdir changes the nearest ancestor's inode, but aliases still resolve to the same destination.
+			keys.add(`path:${normalizeKeySegment(join(realpathSync.native(probe), ...tail))}`);
+			if (anc.ino !== 0n) keys.add(`create:${anc.dev}:${anc.ino}:${normalizeKeySegment(tail.join("/"))}`);
 			break;
 		}
 		const parent = dirname(probe);
