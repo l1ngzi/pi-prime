@@ -42,11 +42,23 @@ function anchors(text: string, quoted: Set<string>, pairs: string[]): string[] {
 	return best;
 }
 
+// Unicode lowercasing can expand a character (for example, İ to i + combining dot).
+// Match against the folded string, but slice and report offsets in the original.
+function originalOffset(text: string, lower: string, offset: number): number {
+	if (text.length === lower.length || !Number.isFinite(offset)) return offset;
+	let source = 0, folded = 0;
+	for (const char of text) {
+		const next = folded + char.toLowerCase().length;
+		if (offset < next) return source;
+		source += char.length;
+		folded = next;
+	}
+	return text.length;
+}
+
 function excerptStart(text: string, terms: string[], focus: string[], clues: Set<string>, length: number): number {
 	if (text.length <= length) return 0;
-	const lower = text.toLowerCase();
-	// A very long quoted phrase can straddle every window. Still show its start.
-	let best = Math.min(text.length - length, ...terms.map(term => lower.indexOf(term)).filter(at => at >= 0));
+	let best: { start: number; from: number; original: string; window: string; first: number } | undefined;
 	let support = 0, matches = 0, score = 0;
 	const stride = Math.max(1, Math.floor(length / 3));
 	for (let start = 0; ; start = Math.min(start + stride, text.length - length)) {
@@ -58,8 +70,9 @@ function excerptStart(text: string, terms: string[], focus: string[], clues: Set
 		if (/\d/.test(text.charAt(to))) {
 			while (to > from && /\d/.test(text[to - 1])) to--;
 		}
-		const window = text.slice(from, to).toLowerCase();
-		let local = 0, hits = 0, density = 0, first = length;
+		const original = text.slice(from, to);
+		const window = original.toLowerCase();
+		let local = 0, hits = 0, density = 0, first = window.length;
 		// The same label may appear both in the outline and on the line
 		// containing the requested detail. Use the surrounding text to break ties.
 		if (focus.some(term => findTerm(window, term) >= 0)) {
@@ -72,20 +85,28 @@ function excerptStart(text: string, terms: string[], focus: string[], clues: Set
 			let count = 0;
 			const position = findTerm(window, term);
 			if (position < 0) continue;
-			first = Math.min(first, position + from - start);
+			first = Math.min(first, position);
 			for (let at = position; at >= 0; at = findTerm(window, term, at + term.length)) count++;
 			hits++;
 			density += count / (count + 1.2);
 		}
 		if (local > support || (local === support && (hits > matches || (hits === matches && density > score)))) {
-			// Keep some context before the first hit and use the rest for what follows.
-			best = Math.min(text.length - length, start + Math.max(0, first - stride));
+			best = { start, from, original, window, first };
 			support = local;
 			matches = hits;
 			score = density;
 		}
-		if (start + length >= text.length) return best;
+		if (start + length >= text.length) break;
 	}
+	if (best) {
+		// Lowercasing preserves hit order. Map only the winning window's first hit.
+		const hit = best.from + originalOffset(best.original, best.window, best.first);
+		return Math.min(text.length - length, Math.max(best.start, hit - stride));
+	}
+	// A very long quoted phrase can straddle every window. Still show its start.
+	const lower = text.toLowerCase();
+	const earliest = Math.min(...terms.map(term => lower.indexOf(term)).filter(at => at >= 0));
+	return Math.min(text.length - length, originalOffset(text, lower, earliest));
 }
 
 type Passage = { start: number; end: number; text: string; split?: boolean };

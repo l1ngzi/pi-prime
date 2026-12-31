@@ -615,3 +615,32 @@ test("malformed checkpoints cannot retarget a number, cite a retained turn or re
 	await assert.rejects(open(3), /Unknown citation/);
 	await assert.rejects(open(4), /changed/);
 });
+
+test("recall uses original offsets when Unicode lowercasing expands text", async () => {
+	const { tool } = setupRecall();
+	const session = SessionManager.inMemory();
+	const phrase = "DistinctiveBeginning" + "a".repeat(4100) + " exact end";
+	const prefix = "İstanbul diagnostics and notes.\n".repeat(200);
+	session.appendMessage({ role: "user", content: prefix + phrase + "\n" + "tail\n".repeat(1400), timestamp: 1 });
+	const result = await tool.execute("recall", { query: '"' + phrase + '"' }, undefined, undefined, { sessionManager: session } as never);
+	assert.ok(textOf(result).includes(phrase), "a fitting quoted phrase must retain its complete original text");
+});
+
+test("recall excerpt windows preserve source-relative context after Unicode expansion", async () => {
+	const { tool } = setupRecall();
+	const recall = async (prefix: string, query = "UNIQUE-HIT") => {
+		const session = SessionManager.inMemory();
+		const content = prefix.repeat(2000) + " UNIQUE-HIT " + "x".repeat(400) + " LATER " + "x".repeat(4500);
+		session.appendMessage({ role: "user", content, timestamp: 1 });
+		const result = await tool.execute("recall", { query }, undefined, undefined, { sessionManager: session } as never);
+		const text = textOf(result);
+		assert.match(text, /UNIQUE-HIT/);
+		const range = text.match(/excerpt at chars (\d+)–(\d+) \/ \d+/);
+		assert.ok(range, "expected a bounded excerpt");
+		return [Number(range[1]), Number(range[2])];
+	};
+	const expected = await recall("I");
+	assert.deepEqual(await recall("İ"), expected);
+	// Both folded positions exceed the source window length. The earlier hit comes second in the query.
+	assert.deepEqual(await recall("İ", "LATER UNIQUE-HIT"), expected);
+});
